@@ -11,12 +11,12 @@
 //! in response to `ConnectionLost`. Virtual-mic and native session flows live in
 //! the sibling `virtual_mic` and `native` modules.
 
-use super::Inner;
+use super::{Inner, CROWN_DISMISS_GRACE};
 use crate::protocol::messages::{
     build_native_assistant_control_frame, build_notification_frame, build_prompt_exit_frame,
-    PROMPT_TYPE_AUDIO, PROMPT_TYPE_EXIT, PROMPT_TYPE_RESULT,
+    parse_crown_telemetry, PROMPT_TYPE_AUDIO, PROMPT_TYPE_EXIT, PROMPT_TYPE_RESULT,
 };
-use crate::protocol::{PROTO_NATIVE_ASSISTANT, PROTO_PROMPT};
+use crate::protocol::{PROTO_LAUNCHER, PROTO_NATIVE_ASSISTANT, PROTO_PROMPT};
 use crate::types::{
     now_unix_ms, AudioEngine, AudioMode, BridgeError, GlassesTransport, InboundEvent,
     RemoteMessage, TransportDiagnostics, VirtualAudioDeviceInfo,
@@ -45,6 +45,8 @@ pub struct SessionCoordinator {
     pub(super) audio: Arc<dyn AudioEngine>,
     pub(super) prompt_accept_timeout: Duration,
     pub(super) duration_unit: Duration,
+    pub(super) prompt_duration_unit: Duration,
+    pub(super) crown_grace: Duration,
     sequence: AtomicU16,
     inner: Mutex<Inner>,
     /// Serializes session start/stop frame sequences. Held only across the brief
@@ -63,6 +65,8 @@ impl SessionCoordinator {
             audio,
             prompt_accept_timeout,
             duration_unit: Duration::from_secs(1),
+            prompt_duration_unit: Duration::from_secs(1),
+            crown_grace: CROWN_DISMISS_GRACE,
             sequence: AtomicU16::new(SEQUENCE_START),
             inner: Mutex::new(Inner::default()),
             wire_op_lock: tokio::sync::Mutex::new(()),
@@ -81,6 +85,20 @@ impl SessionCoordinator {
     #[cfg(test)]
     pub(crate) fn with_duration_unit(mut self, unit: Duration) -> Self {
         self.duration_unit = unit;
+        self
+    }
+
+    /// Test hook: overrides the Smart Crown dismissal startup grace window.
+    #[cfg(test)]
+    pub(crate) fn with_crown_grace(mut self, grace: Duration) -> Self {
+        self.crown_grace = grace;
+        self
+    }
+
+    /// Test hook: scales `PromptAlert` / `clear_after_ms` durations (`unit` per 1000 ms).
+    #[cfg(test)]
+    pub(crate) fn with_prompt_duration_scale(mut self, unit: Duration) -> Self {
+        self.prompt_duration_unit = unit;
         self
     }
 
@@ -234,6 +252,7 @@ impl SessionCoordinator {
     /// Stops any active session and the audio engine (daemon shutdown).
     pub async fn shutdown(&self) {
         self.stop_virtual_mic().await;
+        let _ = self.stop_prompt_alert().await;
         let _ = self.stop_native(None).await;
         let mut inner = self.lock();
         self.force_stop_audio(&mut inner);
@@ -247,8 +266,28 @@ impl SessionCoordinator {
             InboundEvent::RemoteMessage(msg) => match msg.protocol_id {
                 PROTO_PROMPT => self.handle_prompt(&msg),
                 PROTO_NATIVE_ASSISTANT => self.handle_native(&msg),
+                PROTO_LAUNCHER => self.handle_launcher(&msg),
                 _ => {}
             },
+        }
+    }
+
+    fn handle_launcher(&self, msg: &RemoteMessage) {
+        if parse_crown_telemetry(msg).is_none() {
+            return;
+        }
+        let mut inner = self.lock();
+        if !matches!(inner.state, SessionState::PromptAlert(_)) || !inner.alert.accepted {
+            return;
+        }
+        let Some(opened_at) = inner.alert.opened_at else {
+            return;
+        };
+        if opened_at.elapsed() < self.crown_grace {
+            return;
+        }
+        if let Some(tx) = inner.alert.dismiss_tx.take() {
+            let _ = tx.send(());
         }
     }
 

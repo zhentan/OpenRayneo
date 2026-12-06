@@ -14,13 +14,20 @@
 
 pub mod coordinator;
 mod native;
+pub mod prompt_alert;
 mod virtual_mic;
+#[cfg(test)]
+mod prompt_alert_tests;
 #[cfg(test)]
 mod race_tests;
 #[cfg(test)]
 mod tests;
 
 pub use coordinator::SessionCoordinator;
+pub use prompt_alert::{
+    NotificationOutcome, CROWN_DISMISS_GRACE, DEFAULT_PROMPT_ALERT_MS, MAX_PROMPT_ALERT_MS,
+    MIN_PROMPT_ALERT_MS,
+};
 
 use crate::protocol::messages::{NATIVE_TYPE_EXIT, NATIVE_TYPE_NEXT_ROUND, NATIVE_TYPE_WAKE};
 use crate::types::{now_unix_ms, AudioStatus, BridgeError, RemoteMessage};
@@ -41,6 +48,7 @@ pub enum SessionState {
     NativeWakeReady(String),
     VirtualMic(String),
     NativeCapturing(String),
+    PromptAlert(String),
     Stopping,
 }
 
@@ -73,10 +81,24 @@ struct NativeData {
 }
 
 #[derive(Default)]
+struct PromptAlertData {
+    sid: Option<String>,
+    accepted: bool,
+    start_sent: bool,
+    gen: u64,
+    opened_at: Option<Instant>,
+    pending: Option<(String, oneshot::Sender<AcceptResult>)>,
+    dismiss_tx: Option<oneshot::Sender<()>>,
+    clear_timer: Option<JoinHandle<()>>,
+    clear_rev: u64,
+}
+
+#[derive(Default)]
 struct Inner {
     state: SessionState,
     vm: VirtualMicData,
     native: NativeData,
+    alert: PromptAlertData,
     timer: Option<JoinHandle<()>>,
     audio_owner: u64,
     session_audio: Option<u64>,
@@ -99,6 +121,46 @@ impl Inner {
     fn cancel_pending(&mut self, err: BridgeError) {
         if let Some((_, tx)) = self.vm.pending.take() {
             let _ = tx.send(Err(err));
+        }
+    }
+
+    pub(super) fn cancel_clear_timer(&mut self) {
+        if let Some(handle) = self.alert.clear_timer.take() {
+            handle.abort();
+        }
+        self.alert.clear_rev = self.alert.clear_rev.wrapping_add(1);
+    }
+
+    pub(super) fn clear_alert_local(&mut self, from_timer: bool, err: BridgeError) {
+        self.clear_timer(from_timer);
+        self.cancel_clear_timer();
+        if let Some((_, tx)) = self.alert.pending.take() {
+            let _ = tx.send(Err(err));
+        }
+        self.alert.sid = None;
+        self.alert.accepted = false;
+        self.alert.start_sent = false;
+        self.alert.opened_at = None;
+        self.alert.dismiss_tx = None;
+        self.alert.gen = self.alert.gen.wrapping_add(1);
+    }
+
+    pub(super) fn abort_alert_to_idle(&mut self, sid: &str, expected_gen: u64, reason: &str) {
+        if self.state == SessionState::PromptAlert(sid.to_string())
+            && self.alert.gen == expected_gen
+        {
+            self.state = self.idle_or_wake();
+            self.clear_alert_local(false, BridgeError::conflict(reason));
+        }
+    }
+
+    pub(super) fn confirmed_0x17_sid(&self) -> Option<&str> {
+        match &self.state {
+            SessionState::VirtualMic(sid) if self.vm.start_sent && self.vm.pending.is_none() => {
+                Some(sid.as_str())
+            }
+            SessionState::PromptAlert(sid) if self.alert.accepted => Some(sid.as_str()),
+            _ => None,
         }
     }
 
@@ -146,8 +208,8 @@ impl Inner {
     fn connection_lost(&mut self, reason: &str) {
         self.state = SessionState::Idle;
         let err = BridgeError::service_unavailable(format!("glasses connection lost: {reason}"));
-        self.cancel_pending(err);
-        self.clear_timer(false);
+        self.cancel_pending(err.clone());
+        self.clear_alert_local(false, err);
         self.vm.sid = None;
         self.vm.start_sent = false;
         self.native.start_sent = false;
@@ -158,9 +220,15 @@ impl Inner {
     /// Glasses `0x17 type=2` start result for the pending sid.
     fn resolve_prompt_start(&mut self, msg: &RemoteMessage) {
         let sid = json_str(msg, "sid");
+        let code = msg.json.as_ref().and_then(|j| j.get("code")).and_then(Value::as_i64);
         if matches!(&self.vm.pending, Some((s, _)) if Some(s.as_str()) == sid) {
-            let code = msg.json.as_ref().and_then(|j| j.get("code")).and_then(Value::as_i64);
             if let Some((_, tx)) = self.vm.pending.take() {
+                let _ = tx.send(Ok(code.unwrap_or(-1)));
+            }
+            return;
+        }
+        if matches!(&self.alert.pending, Some((s, _)) if Some(s.as_str()) == sid) {
+            if let Some((_, tx)) = self.alert.pending.take() {
                 let _ = tx.send(Ok(code.unwrap_or(-1)));
             }
         }
@@ -175,8 +243,14 @@ impl Inner {
                 self.vm.sid = None;
                 self.vm.start_sent = false;
                 self.clear_timer(false);
+                self.cancel_clear_timer();
                 self.cancel_pending(BridgeError::conflict("glasses closed the prompt"));
                 true
+            }
+            SessionState::PromptAlert(s) if sid.is_none_or(|x| x == s) => {
+                self.state = SessionState::Idle;
+                self.clear_alert_local(false, BridgeError::conflict("glasses closed the prompt"));
+                false
             }
             _ => false,
         }
@@ -188,6 +262,12 @@ impl Inner {
         let kind = match msg_type {
             NATIVE_TYPE_WAKE => {
                 stop_audio = self.end_native_capture();
+                if matches!(self.state, SessionState::PromptAlert(_)) {
+                    self.clear_alert_local(
+                        false,
+                        BridgeError::conflict("preempted by native assistant wake"),
+                    );
+                }
                 let id = uuid::Uuid::new_v4().to_string();
                 let wake = msg.json.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
                 let can_activate = !self.vm_holds_mic();

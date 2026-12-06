@@ -26,19 +26,28 @@ impl SessionCoordinator {
         language: Option<&str>,
     ) -> Result<Value, BridgeError> {
         self.require_connected()?;
+        let duration = duration.unwrap_or(3_600);
+        if !(10..=21_600).contains(&duration) {
+            return Err(BridgeError::bad_request(
+                "duration must be between 10 and 21600 seconds",
+            ));
+        }
+        let needs_preempt = {
+            let inner = self.lock();
+            matches!(inner.state, SessionState::PromptAlert(_))
+                || (inner.state == SessionState::Stopping && inner.alert.sid.is_some())
+        };
+        if needs_preempt {
+            self.preempt_prompt_alert().await;
+            self.require_connected()?;
+        }
         let sid = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        let duration = {
+        {
             let mut inner = self.lock();
             if !matches!(inner.state, SessionState::Idle | SessionState::NativeWakeReady(_)) {
                 return Err(BridgeError::conflict(
                     "An audio session is running or its page is still closing",
-                ));
-            }
-            let duration = duration.unwrap_or(3_600);
-            if !(10..=21_600).contains(&duration) {
-                return Err(BridgeError::bad_request(
-                    "duration must be between 10 and 21600 seconds",
                 ));
             }
             if matches!(inner.state, SessionState::NativeWakeReady(_)) {
@@ -51,8 +60,7 @@ impl SessionCoordinator {
                 pending: Some((sid.clone(), tx)),
                 ..VirtualMicData::default()
             };
-            duration
-        };
+        }
 
         let language = language.unwrap_or("en-US");
         let frame = match build_prompt_start_frame(self.next_sequence(), &sid, language) {
@@ -187,6 +195,7 @@ impl SessionCoordinator {
             if let Some(err) = send_err {
                 inner.vm.error = Some(err.message);
             }
+            inner.cancel_clear_timer();
             inner.state = SessionState::Idle;
             inner.vm.sid = None;
             inner.vm.start_sent = false;
@@ -213,6 +222,7 @@ impl SessionCoordinator {
                         && expected_owner.is_none_or(|o| inner.session_audio == Some(o)) =>
                 {
                     inner.clear_timer(from_timer);
+                    inner.cancel_clear_timer();
                     inner.cancel_pending(BridgeError::conflict("virtual microphone stopped"));
                     if !inner.vm.start_sent {
                         inner.state = SessionState::Idle;
