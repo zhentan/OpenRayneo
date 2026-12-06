@@ -99,7 +99,7 @@ systemctl --user daemon-reload && systemctl --user enable --now openrayneo-linux
 ```
 
 - 令牌自动以 `0600` 写入 `~/.config/openrayneo/token`（或 `$XDG_CONFIG_HOME/openrayneo/token`）。`GET /health` 额外返回 `dataChannelReady` 与 `transport: "ble"`（纯 BLE 模式下 `rfcommConnected` 如实为 `false`）。
-- 切换到 Mac 使用前调用 `POST /v1/device/recovery/suspend` 暂停 Linux 自动重连；桌面通知脚本 `linux/contrib/desktop-glue/rayneo_notify.py` 支持本地 `8765` 断开时自动回退至 Mac 反向 SSH 隧道（`ssh -N -R 8766:127.0.0.1:8765 <ubuntu-host>`，设置 `OPENRAYNEO_FALLBACK_URL=http://127.0.0.1:8766` 与 `0600` 权限的 `~/.config/openrayneo/fallback_token`）。
+- 切换到 Mac 使用前调用 `POST /v1/device/recovery/suspend` 暂停 Linux 自动重连；桌面通知脚本 `linux/contrib/desktop-glue/rayneo_notify.py` 支持本地 `8765` 断开时自动回退至 Mac 反向 SSH 隧道（`ssh -N -R 8766:127.0.0.1:8765 <ubuntu-host>`，设置 `OPENRAYNEO_FALLBACK_URL=http://127.0.0.1:8766` 与 `0600` 权限的 `~/.config/openrayneo/fallback_token`）。默认以 `mode: "prompt"`（15 秒实时提词浮窗）发送并在繁忙或超时时自动回退为 `0x15` toast，支持在 300 ms 宽限期后通过 Smart Crown 单击或旋转提前关闭（可用 `--mode toast` 切回纯 toast）。
 - 语音听写脚本 `linux/contrib/desktop-glue/rayneo_dictate.py` 支持 GNOME 自定义快捷键（`--toggle-ptt`）与 250 ms 表冠 `0x0d` 轮询（`--daemon`），通过 PipeWire `openrayneo.channel1`、本地 GPU `faster-whisper` 与 `wl-copy`/`ydotool` 上屏；`ydotool` 权限与钩子示例见脚本 `--help` 与 `linux/contrib/desktop-glue/hooks/`。
 
 ## 数据与远端开发

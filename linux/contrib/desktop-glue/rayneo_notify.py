@@ -26,6 +26,8 @@ Configuration (CLI flags override environment; config directory is
 - ``OPENRAYNEO_FALLBACK_TOKEN`` / ``--fallback-token``, else
   ``$XDG_CONFIG_HOME/openrayneo/fallback_token`` (default
   ``~/.config/openrayneo/fallback_token``; no token = no fallback)
+- ``OPENRAYNEO_NOTIFY_MODE`` / ``--mode`` (``prompt`` or ``toast``; default ``prompt``)
+- ``OPENRAYNEO_NOTIFY_DURATION_MS`` / ``--duration-ms`` (1000-60000; default ``15000``)
 
 Mac fallback via SSH reverse tunnel (run on the Mac, keep it alive with
 autossh or a launchd agent; Tailscale hostnames work)::
@@ -67,6 +69,11 @@ import urllib.request
 from pathlib import Path
 
 DEFAULT_PRIMARY_URL = "http://127.0.0.1:8765"
+DEFAULT_NOTIFY_MODE = "prompt"
+DEFAULT_DURATION_MS = 15_000
+MIN_DURATION_MS = 1_000
+MAX_DURATION_MS = 60_000
+NOTIFY_MODES = ("prompt", "toast")
 MAX_TITLE_CHARS = 60
 MAX_BODY_CHARS = 240
 HOOK_KINDS = ("antigravity", "claude", "codex")
@@ -82,10 +89,12 @@ routing:
   exits 0 (fail open). Proxies and redirects are never followed.
 
 environment ($CONFIG = $XDG_CONFIG_HOME/openrayneo, default ~/.config/openrayneo):
-  OPENRAYNEO_PRIMARY_URL     primary bridge (default http://127.0.0.1:8765)
-  OPENRAYNEO_TOKEN           primary token (else $CONFIG/token)
-  OPENRAYNEO_FALLBACK_URL    fallback bridge, e.g. http://127.0.0.1:8766 (unset = none)
-  OPENRAYNEO_FALLBACK_TOKEN  fallback token (else $CONFIG/fallback_token; required)
+  OPENRAYNEO_PRIMARY_URL         primary bridge (default http://127.0.0.1:8765)
+  OPENRAYNEO_TOKEN               primary token (else $CONFIG/token)
+  OPENRAYNEO_FALLBACK_URL        fallback bridge, e.g. http://127.0.0.1:8766 (unset = none)
+  OPENRAYNEO_FALLBACK_TOKEN      fallback token (else $CONFIG/fallback_token; required)
+  OPENRAYNEO_NOTIFY_MODE         prompt (default, 15s HUD prompt) or toast (0x15)
+  OPENRAYNEO_NOTIFY_DURATION_MS  live prompt lifetime in ms (1000-60000, default 15000)
 
 mac fallback (SSH reverse tunnel, run on the Mac):
   ssh -N -R 8766:127.0.0.1:8765 <ubuntu-host>
@@ -118,9 +127,19 @@ def build_notification_payload(
     app_name: str = "OpenRayneo",
     app_id: str | None = None,
     subtitle: str | None = None,
+    mode: str = DEFAULT_NOTIFY_MODE,
+    duration_ms: int | None = DEFAULT_DURATION_MS,
 ) -> dict:
     """Build a ``POST /v1/notifications`` body matching the frozen contract."""
-    payload: dict = {"title": str(title), "body": str(body), "appName": str(app_name)}
+    normalized_mode = mode if mode in NOTIFY_MODES else DEFAULT_NOTIFY_MODE
+    payload: dict = {
+        "title": str(title),
+        "body": str(body),
+        "appName": str(app_name),
+        "mode": normalized_mode,
+    }
+    if normalized_mode == "prompt" and duration_ms is not None:
+        payload["duration_ms"] = int(duration_ms)
     if app_id is not None:
         payload["appId"] = str(app_id)
     if subtitle is not None:
@@ -192,6 +211,8 @@ def route_notification(
     app_name: str = "OpenRayneo",
     app_id: str | None = None,
     subtitle: str | None = None,
+    mode: str = DEFAULT_NOTIFY_MODE,
+    duration_ms: int | None = DEFAULT_DURATION_MS,
     primary_url: str = DEFAULT_PRIMARY_URL,
     primary_token: str = "",
     fallback_url: str | None = None,
@@ -202,15 +223,17 @@ def route_notification(
     """Deliver a HUD notification; returns ``"local"``, ``"fallback"`` or ``"dropped"``.
 
     ``primary_timeout_s`` bounds the health probe; the local POST itself gets at
-    least 1 s because the bridge answers only after queueing the BLE frame. The
-    fallback is tried only when both ``fallback_url`` and ``fallback_token`` are
-    set, so an unconfigured fallback port never receives notification text.
+    least 4 s so prompt mode covers the daemon's 2.5 s accept wait before 0x15
+    fallback. The fallback is tried only when both ``fallback_url`` and
+    ``fallback_token`` are set, so an unconfigured fallback port never receives
+    notification text.
     """
     payload = build_notification_payload(
-        title, body, app_name=app_name, app_id=app_id, subtitle=subtitle
+        title, body, app_name=app_name, app_id=app_id, subtitle=subtitle,
+        mode=mode, duration_ms=duration_ms,
     )
     if primary_url and health_ready(primary_url, primary_timeout_s):
-        if post_notification(primary_url, primary_token, payload, max(primary_timeout_s, 1.0)):
+        if post_notification(primary_url, primary_token, payload, max(primary_timeout_s, 4.0)):
             return "local"
     if fallback_url and fallback_token and fallback_token.strip():
         if post_notification(fallback_url, fallback_token, payload, fallback_timeout_s):
@@ -241,14 +264,41 @@ def _read_token_file(name: str, env: dict | None = None) -> str:
         return ""
 
 
+def _parse_mode(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip().lower()
+    return value if value in NOTIFY_MODES else None
+
+
+def _parse_duration_ms(raw: object) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if MIN_DURATION_MS <= value <= MAX_DURATION_MS else None
+
+
 def resolve_config(args: argparse.Namespace | None = None,
                    env: dict | None = None) -> dict:
-    """Resolve URLs and tokens from CLI flags, environment, then token files."""
+    """Resolve URLs, tokens, and prompt-mode defaults from CLI flags, env, then token files."""
     env = os.environ if env is None else env
 
     def pick(flag: str, key: str) -> str | None:
         value = getattr(args, flag, None) if args is not None else None
         return value if value else (env.get(key) or None)
+
+    mode = _parse_mode(getattr(args, "mode", None) if args is not None else None)
+    if mode is None:
+        mode = _parse_mode(env.get("OPENRAYNEO_NOTIFY_MODE")) or DEFAULT_NOTIFY_MODE
+    arg_dur = getattr(args, "duration_ms", None) if args is not None else None
+    duration_ms = _parse_duration_ms(arg_dur)
+    if duration_ms is None and arg_dur is None:
+        duration_ms = _parse_duration_ms(env.get("OPENRAYNEO_NOTIFY_DURATION_MS"))
+    if duration_ms is None:
+        duration_ms = DEFAULT_DURATION_MS
 
     return {
         "primary_url": pick("primary_url", "OPENRAYNEO_PRIMARY_URL") or DEFAULT_PRIMARY_URL,
@@ -257,6 +307,8 @@ def resolve_config(args: argparse.Namespace | None = None,
         "fallback_url": pick("fallback_url", "OPENRAYNEO_FALLBACK_URL"),
         "fallback_token": pick("fallback_token", "OPENRAYNEO_FALLBACK_TOKEN")
         or _read_token_file("fallback_token", env) or None,
+        "mode": mode,
+        "duration_ms": duration_ms,
     }
 
 
@@ -346,8 +398,13 @@ def spawn_detached_delivery(notice: dict, config: dict, popen=subprocess.Popen):
     URLs travel on argv; tokens travel through the child environment so they do
     not appear in ``ps`` output.
     """
+    mode = _parse_mode(config.get("mode")) or DEFAULT_NOTIFY_MODE
+    duration_ms = _parse_duration_ms(config.get("duration_ms"))
+    if duration_ms is None:
+        duration_ms = DEFAULT_DURATION_MS
     argv = [sys.executable, os.path.abspath(__file__), "--quiet",
-            "--app-name", notice["app_name"], "--primary-url", config["primary_url"]]
+            "--app-name", notice["app_name"], "--primary-url", config["primary_url"],
+            "--mode", mode, "--duration-ms", str(duration_ms)]
     if notice.get("app_id"):
         argv += ["--app-id", notice["app_id"]]
     if config.get("fallback_url"):
@@ -387,6 +444,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--primary-token", help="default $OPENRAYNEO_TOKEN or token file")
     parser.add_argument("--fallback-url", help="default $OPENRAYNEO_FALLBACK_URL")
     parser.add_argument("--fallback-token", help="default $OPENRAYNEO_FALLBACK_TOKEN or file")
+    parser.add_argument("--mode", choices=NOTIFY_MODES,
+                        help="delivery mode: prompt (default, 15s live prompt) or toast")
+    parser.add_argument("--duration-ms", type=int,
+                        help="live prompt duration in ms (1000-60000, default 15000)")
     parser.add_argument("--quiet", action="store_true", help="do not print the route result")
     return parser
 
@@ -410,7 +471,10 @@ def run_hook(kind: str, config: dict, stdin=None, stdout=None, popen=subprocess.
     if notice is not None:
         route_notification(
             notice["title"], notice["body"], app_name=notice["app_name"],
-            app_id=notice["app_id"], primary_url=config["primary_url"],
+            app_id=notice["app_id"],
+            mode=config.get("mode", DEFAULT_NOTIFY_MODE),
+            duration_ms=config.get("duration_ms", DEFAULT_DURATION_MS),
+            primary_url=config["primary_url"],
             primary_token=config["primary_token"], fallback_url=config["fallback_url"],
             fallback_token=config["fallback_token"],
         )
@@ -428,7 +492,8 @@ def main(argv: list[str] | None = None) -> int:
     started = time.monotonic()
     result = route_notification(
         args.title, args.body or "", app_name=args.app_name, app_id=args.app_id,
-        subtitle=args.subtitle, primary_url=config["primary_url"],
+        subtitle=args.subtitle, mode=config["mode"], duration_ms=config["duration_ms"],
+        primary_url=config["primary_url"],
         primary_token=config["primary_token"], fallback_url=config["fallback_url"],
         fallback_token=config["fallback_token"],
     )

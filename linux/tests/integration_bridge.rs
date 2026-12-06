@@ -8,8 +8,13 @@
 use openrayneo_linux::audio::FakeAudioEngine;
 use openrayneo_linux::http::server::{bind_and_serve, ServerHandle};
 use openrayneo_linux::protocol::codec::StreamParser;
-use openrayneo_linux::protocol::{PROTO_NATIVE_ASSISTANT, PROTO_NOTIFICATION, PROTO_PROMPT};
-use openrayneo_linux::session::SessionCoordinator;
+use openrayneo_linux::protocol::messages::{
+    LAUNCHER_TYPE_ANALYTICS, PROMPT_TYPE_EXIT, PROMPT_TYPE_START, PROMPT_TYPE_TEXT,
+};
+use openrayneo_linux::protocol::{
+    PROTO_LAUNCHER, PROTO_NATIVE_ASSISTANT, PROTO_NOTIFICATION, PROTO_PROMPT,
+};
+use openrayneo_linux::session::{SessionCoordinator, SessionState};
 use openrayneo_linux::transport::FakeTransport;
 use openrayneo_linux::types::{now_unix_ms, AudioEngine, AudioMode, RemoteMessage};
 use serde_json::{json, Value};
@@ -24,6 +29,7 @@ use tokio::net::TcpStream;
 struct TestHarness {
     transport: Arc<FakeTransport>,
     audio: Arc<FakeAudioEngine>,
+    coordinator: Arc<SessionCoordinator>,
     handle: ServerHandle,
     inbound_task: tokio::task::JoinHandle<()>,
     token: String,
@@ -41,12 +47,13 @@ impl TestHarness {
         ));
         let inbound_task = coordinator.spawn_inbound_loop();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let handle = bind_and_serve(addr, coordinator, token.to_string())
+        let handle = bind_and_serve(addr, coordinator.clone(), token.to_string())
             .await
             .expect("bind loopback server");
         Self {
             transport,
             audio,
+            coordinator,
             handle,
             inbound_task,
             token: token.to_string(),
@@ -355,6 +362,7 @@ import rayneo_dictate as rd
 p_url, p_tok, f_url, f_tok = sys.argv[2:6]
 route = rn.route_notification(
     "Rust-Py", "Local route OK",
+    mode="toast",
     primary_url=p_url, primary_token=p_tok,
     fallback_url=f_url, fallback_token=f_tok,
 )
@@ -417,6 +425,7 @@ import rayneo_notify as rn
 p_url, p_tok, f_url, f_tok = sys.argv[2:6]
 route = rn.route_notification(
     "Rust-Py", "Mac tunnel fallback OK",
+    mode="toast",
     primary_url=p_url, primary_token=p_tok,
     fallback_url=f_url, fallback_token=f_tok,
 )
@@ -456,4 +465,112 @@ print("FALLBACK_OK")
     let _ = wake_injector.await;
     primary.shutdown().await;
     fallback.shutdown().await;
+}
+
+#[tokio::test]
+async fn composed_prompt_alert_crown_dismiss_and_loopback_notify() {
+    let h = TestHarness::start("prompt-secret", true).await;
+    let transport = h.transport.clone();
+    let auto_accept = tokio::spawn(async move {
+        let mut replied = false;
+        for _ in 0..300 {
+            if !replied {
+                let mut parser = StreamParser::new();
+                for frame in transport.sent_frames() {
+                    for msg in parser.feed(&frame) {
+                        if msg.protocol_id == PROTO_PROMPT
+                            && msg.message_type == Some(PROMPT_TYPE_START)
+                        {
+                            let sid = msg.json.unwrap()["sid"].as_str().unwrap().to_string();
+                            transport.emit_inbound(inbound_msg(
+                                PROTO_PROMPT,
+                                2,
+                                Some(json!({"sid": sid, "code": 1})),
+                                None,
+                            ));
+                            replied = true;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("contrib/desktop-glue/rayneo_notify.py");
+    let url = h.base_url();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new("python3")
+            .arg(&script)
+            .args([
+                "--primary-url",
+                &url,
+                "--primary-token",
+                "prompt-secret",
+                "PromptTitle",
+                "PromptBody",
+            ])
+            .env_remove("OPENRAYNEO_FALLBACK_URL")
+            .env_remove("OPENRAYNEO_NOTIFY_MODE")
+            .env_remove("OPENRAYNEO_NOTIFY_DURATION_MS")
+            .output()
+            .expect("spawn rayneo_notify.py")
+    })
+    .await
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "rayneo_notify.py failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).starts_with("local"),
+        "expected local route, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let sent = h.decode_sent_frames();
+    let text_msg = sent
+        .iter()
+        .find(|m| m.protocol_id == PROTO_PROMPT && m.message_type == Some(PROMPT_TYPE_TEXT))
+        .expect("expected 0x17 type=5 text frame");
+    let text_json = text_msg.json.as_ref().unwrap();
+    let sid = text_json["sid"].as_str().unwrap().to_string();
+    assert_eq!(text_json["content"]["source_transcript"], json!("PromptTitle"));
+    assert_eq!(text_json["content"]["target_translation"], json!("PromptBody"));
+    assert_eq!(h.coordinator.state(), SessionState::PromptAlert(sid.clone()));
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    h.transport.emit_inbound(inbound_msg(
+        PROTO_LAUNCHER,
+        LAUNCHER_TYPE_ANALYTICS,
+        Some(json!({
+            "cmd": "analytics_log",
+            "payload": {"data": {"extras": {"event_name": "KEY_PRESS"}}}
+        })),
+        None,
+    ));
+
+    let mut dismissed = false;
+    for _ in 0..50 {
+        let frames = h.decode_sent_frames();
+        let has_exit = frames.iter().any(|m| {
+            m.protocol_id == PROTO_PROMPT
+                && m.message_type == Some(PROMPT_TYPE_EXIT)
+                && m.json.as_ref().is_some_and(|j| {
+                    j["sid"] == json!(sid) && j["reason_code"] == json!(2)
+                })
+        });
+        if has_exit && h.coordinator.state() == SessionState::Idle {
+            dismissed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(dismissed, "prompt alert was not dismissed back to Idle after KEY_PRESS");
+
+    auto_accept.abort();
+    h.shutdown().await;
 }

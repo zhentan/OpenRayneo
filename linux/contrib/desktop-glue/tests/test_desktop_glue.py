@@ -24,7 +24,7 @@ import rayneo_notify  # noqa: E402
 
 NOTIFY_SCRIPT = str(GLUE_DIR / "rayneo_notify.py")
 NOTIFICATION_KEYS = {"title", "body", "appName", "appId", "subtitle", "notificationUID",
-                     "timestamp", "category"}
+                     "timestamp", "category", "mode", "duration_ms"}
 HEALTH_KEYS = {"ok", "bleReady", "rfcommConnected", "dataChannelReady", "transport"}
 VIRTUAL_MIC_KEYS = {"running", "audioState", "source", "engine", "stopping", "sid",
                     "audioPackets", "decodedSeconds", "decodeErrors", "audioRMS", "recording",
@@ -157,7 +157,16 @@ class NotifyRoutingTests(unittest.TestCase):
         self.assertEqual(result, "local")
         post = local.posts()[0]
         self.assertEqual(post["headers"]["Authorization"], "Bearer tok")
-        self.assertEqual(post["json"], {"title": "Build", "body": "green", "appName": "OpenRayneo"})
+        self.assertEqual(
+            post["json"],
+            {
+                "title": "Build",
+                "body": "green",
+                "appName": "OpenRayneo",
+                "mode": "prompt",
+                "duration_ms": 15000,
+            },
+        )
         self.assertEqual(fallback.requests, [])
 
     def test_local_8765_hit_via_macos_rfcomm_connected(self):
