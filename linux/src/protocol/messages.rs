@@ -9,8 +9,10 @@
 
 use super::codec::build_data_frame;
 use super::protobuf::{encode_canonical_json, encode_field_bytes, encode_field_varint};
-use super::{PROTO_CAPABILITIES, PROTO_NATIVE_ASSISTANT, PROTO_NOTIFICATION, PROTO_PROMPT};
-use crate::types::BridgeError;
+use super::{
+    PROTO_CAPABILITIES, PROTO_LAUNCHER, PROTO_NATIVE_ASSISTANT, PROTO_NOTIFICATION, PROTO_PROMPT,
+};
+use crate::types::{BridgeError, RemoteMessage};
 use serde_json::{json, Value};
 
 /// `0x15` notification envelope type.
@@ -23,6 +25,10 @@ pub const PROMPT_TYPE_RESULT: u64 = 2;
 pub const PROMPT_TYPE_EXIT: u64 = 3;
 /// `0x17` glasses → host stereo Opus packet in field 4.
 pub const PROMPT_TYPE_AUDIO: u64 = 4;
+/// `0x17` host → glasses HUD prompt text / clear (`mode=4`).
+pub const PROMPT_TYPE_TEXT: u64 = 5;
+/// `0x0f` glasses → host analytics telemetry (`analytics_log` / `analytics_log_bulk`).
+pub const LAUNCHER_TYPE_ANALYTICS: u64 = 76;
 /// `0x0d` glasses → host Smart Crown wake (`{rc, mode, linkType}`).
 pub const NATIVE_TYPE_WAKE: u64 = 1;
 /// `0x0d` host → glasses control (`{rc:1}` start, `{rc:2}` stop).
@@ -90,6 +96,75 @@ pub fn build_prompt_start_frame(
 pub fn build_prompt_exit_frame(sequence: u16, sid: &str) -> Result<Vec<u8>, BridgeError> {
     let body = json!({"sid": sid, "reason_code": 2, "text": ""});
     build_display_frame(PROTO_PROMPT, sequence, PROMPT_TYPE_EXIT, &body)
+}
+
+/// `0x17 type=5` HUD prompt text (`mode=4`, `status=1` final / `0` intermediate).
+pub fn build_prompt_text_frame(
+    sequence: u16,
+    sid: &str,
+    text: &str,
+    translation: Option<&str>,
+    is_final: bool,
+) -> Result<Vec<u8>, BridgeError> {
+    let mut content = serde_json::Map::new();
+    content.insert("source_transcript".to_string(), json!(text));
+    if let Some(translation) = translation {
+        content.insert("target_translation".to_string(), json!(translation));
+    }
+    content.insert("keyword_info".to_string(), Value::Null);
+    content.insert("label".to_string(), json!(0));
+    let body = json!({
+        "sid": sid,
+        "mode": 4,
+        "status": i32::from(is_final),
+        "content": Value::Object(content),
+    });
+    build_display_frame(PROTO_PROMPT, sequence, PROMPT_TYPE_TEXT, &body)
+}
+
+/// `0x17 type=5` full-width blank clear frame (retains session, clears HUD grid).
+pub fn build_prompt_clear_frame(sequence: u16, sid: &str) -> Result<Vec<u8>, BridgeError> {
+    build_prompt_text_frame(sequence, sid, "\u{3000}", Some("\u{3000}"), true)
+}
+
+/// Real-time Smart Crown input classified from `0x0f type=76` `analytics_log`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrownTelemetry {
+    Click,
+    Scroll,
+}
+
+/// Classifies real-time Smart Crown `0x0f type=76` `analytics_log` telemetry,
+/// ignoring historical `analytics_log_bulk` batches and unrelated events.
+pub fn parse_crown_telemetry(msg: &RemoteMessage) -> Option<CrownTelemetry> {
+    if msg.is_ack
+        || msg.protocol_id != PROTO_LAUNCHER
+        || msg.message_type != Some(LAUNCHER_TYPE_ANALYTICS)
+    {
+        return None;
+    }
+    let json = msg.json.as_ref()?;
+    if json.get("cmd").and_then(Value::as_str) != Some("analytics_log") {
+        return None;
+    }
+    let data_val = json.get("payload")?.get("data")?;
+    let parsed_data: Value;
+    let data = match data_val {
+        Value::String(raw) => {
+            parsed_data = serde_json::from_str(raw).ok()?;
+            &parsed_data
+        }
+        Value::Object(_) => data_val,
+        _ => return None,
+    };
+    let extras = data.get("extras")?;
+    if extras.get("event_name").and_then(Value::as_str) == Some("KEY_PRESS") {
+        return Some(CrownTelemetry::Click);
+    }
+    if extras.get("action_type").and_then(Value::as_str) == Some("scroll") {
+        return Some(CrownTelemetry::Scroll);
+    }
+    None
 }
 
 /// `0x0d` native assistant control envelope (v1 uses `type=2` `{rc:1|2}`).
@@ -162,5 +237,149 @@ mod tests {
             hex::encode(display.unwrap()),
             "aa550022002a0017080110051a187b22736964223a22616263222c22737461747573223a317db22c"
         );
+    }
+
+    #[test]
+    fn prompt_text_and_clear_frames_match_display_contract() {
+        let frame =
+            build_prompt_text_frame(0x4005, "sid-1", "Antigravity", Some("Build passed"), true)
+                .unwrap();
+        let decoded = decode_data_frame(&frame).unwrap();
+        assert_eq!(decoded.protocol_id, PROTO_PROMPT);
+        assert_eq!(decoded.sequence, 0x4005);
+        assert_eq!(decoded.version, Some(1));
+        assert_eq!(decoded.message_type, Some(PROMPT_TYPE_TEXT));
+        let body = decoded.json.unwrap();
+        assert_eq!(body["sid"], "sid-1");
+        assert_eq!(body["mode"], 4);
+        assert_eq!(body["status"], 1);
+        assert_eq!(body["content"]["source_transcript"], "Antigravity");
+        assert_eq!(body["content"]["target_translation"], "Build passed");
+        assert!(body["content"]["keyword_info"].is_null());
+        assert_eq!(body["content"]["label"], 0);
+
+        let partial = build_prompt_text_frame(0x4007, "sid-1", "Working...", None, false).unwrap();
+        let decoded_partial = decode_data_frame(&partial).unwrap();
+        let partial_body = decoded_partial.json.unwrap();
+        assert_eq!(partial_body["status"], 0);
+        assert_eq!(partial_body["mode"], 4);
+        assert_eq!(partial_body["content"]["source_transcript"], "Working...");
+        assert!(partial_body["content"].get("target_translation").is_none());
+        assert!(partial_body["content"]["keyword_info"].is_null());
+        assert_eq!(partial_body["content"]["label"], 0);
+
+        let clear = build_prompt_clear_frame(0x4006, "sid-1").unwrap();
+        let decoded_clear = decode_data_frame(&clear).unwrap();
+        assert_eq!(decoded_clear.protocol_id, PROTO_PROMPT);
+        assert_eq!(decoded_clear.sequence, 0x4006);
+        assert_eq!(decoded_clear.message_type, Some(PROMPT_TYPE_TEXT));
+        let clear_body = decoded_clear.json.unwrap();
+        assert_eq!(clear_body["sid"], "sid-1");
+        assert_eq!(clear_body["mode"], 4);
+        assert_eq!(clear_body["status"], 1);
+        assert_eq!(clear_body["content"]["source_transcript"], "\u{3000}");
+        assert_eq!(clear_body["content"]["target_translation"], "\u{3000}");
+        assert!(clear_body["content"]["keyword_info"].is_null());
+        assert_eq!(clear_body["content"]["label"], 0);
+    }
+
+    #[test]
+    fn crown_telemetry_detects_live_click_and_scroll_and_ignores_bulk() {
+        let make_msg =
+            |protocol_id: u8, message_type: Option<u64>, body: Value| crate::types::RemoteMessage {
+                is_ack: false,
+                protocol_id,
+                sequence: 1,
+                flags: 0,
+                received_at_ms: 0,
+                raw_payload: Vec::new(),
+                version: Some(1),
+                message_type,
+                json: Some(body),
+                audio_data: None,
+            };
+
+        let click_msg = make_msg(
+            super::super::PROTO_LAUNCHER,
+            Some(LAUNCHER_TYPE_ANALYTICS),
+            json!({
+                "cmd": "analytics_log",
+                "payload": {
+                    "data": json!({"extras": {"event_name": "KEY_PRESS"}}).to_string()
+                }
+            }),
+        );
+        assert_eq!(
+            parse_crown_telemetry(&click_msg),
+            Some(CrownTelemetry::Click)
+        );
+
+        let scroll_msg = make_msg(
+            super::super::PROTO_LAUNCHER,
+            Some(LAUNCHER_TYPE_ANALYTICS),
+            json!({
+                "cmd": "analytics_log",
+                "payload": {
+                    "data": json!({"extras": {"action_type": "scroll"}}).to_string()
+                }
+            }),
+        );
+        assert_eq!(
+            parse_crown_telemetry(&scroll_msg),
+            Some(CrownTelemetry::Scroll)
+        );
+
+        let bulk_msg = make_msg(
+            super::super::PROTO_LAUNCHER,
+            Some(LAUNCHER_TYPE_ANALYTICS),
+            json!({
+                "cmd": "analytics_log_bulk",
+                "payload": {
+                    "data": json!([
+                        {"extras": {"event_name": "KEY_PRESS"}},
+                        {"extras": {"action_type": "scroll"}}
+                    ]).to_string()
+                }
+            }),
+        );
+        assert_eq!(parse_crown_telemetry(&bulk_msg), None);
+
+        let raise_head_msg = make_msg(
+            super::super::PROTO_LAUNCHER,
+            Some(LAUNCHER_TYPE_ANALYTICS),
+            json!({
+                "cmd": "analytics_log",
+                "payload": {
+                    "data": json!({"extras": {"action_type": "raise_head"}}).to_string()
+                }
+            }),
+        );
+        assert_eq!(parse_crown_telemetry(&raise_head_msg), None);
+
+        let malformed_msg = make_msg(
+            super::super::PROTO_LAUNCHER,
+            Some(LAUNCHER_TYPE_ANALYTICS),
+            json!({
+                "cmd": "analytics_log",
+                "payload": {
+                    "data": "{not-valid-json"
+                }
+            }),
+        );
+        assert_eq!(parse_crown_telemetry(&malformed_msg), None);
+
+        let wrong_proto = make_msg(
+            PROTO_PROMPT,
+            Some(LAUNCHER_TYPE_ANALYTICS),
+            click_msg.json.clone().unwrap(),
+        );
+        assert_eq!(parse_crown_telemetry(&wrong_proto), None);
+
+        let wrong_type = make_msg(
+            super::super::PROTO_LAUNCHER,
+            Some(24),
+            click_msg.json.clone().unwrap(),
+        );
+        assert_eq!(parse_crown_telemetry(&wrong_type), None);
     }
 }

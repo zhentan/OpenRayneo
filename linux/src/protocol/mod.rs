@@ -31,6 +31,8 @@ pub const MAX_FRAME_PAYLOAD: usize = 65_531;
 pub const PROTO_CAPABILITIES: u8 = 0x06;
 /// Native assistant (Smart Crown wake + mono Opus).
 pub const PROTO_NATIVE_ASSISTANT: u8 = 0x0d;
+/// Launcher, settings, dashboard, and analytics telemetry.
+pub const PROTO_LAUNCHER: u8 = 0x0f;
 /// Connection pairing / authentication.
 pub const PROTO_PAIRING: u8 = 0x10;
 /// HUD notification.
