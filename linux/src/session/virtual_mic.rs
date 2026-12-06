@@ -32,34 +32,43 @@ impl SessionCoordinator {
                 "duration must be between 10 and 21600 seconds",
             ));
         }
-        let needs_preempt = {
-            let inner = self.lock();
-            matches!(inner.state, SessionState::PromptAlert(_))
-                || (inner.state == SessionState::Stopping && inner.alert.sid.is_some())
-        };
-        if needs_preempt {
-            self.preempt_prompt_alert().await;
-            self.require_connected()?;
-        }
         let sid = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        {
-            let mut inner = self.lock();
-            if !matches!(inner.state, SessionState::Idle | SessionState::NativeWakeReady(_)) {
-                return Err(BridgeError::conflict(
-                    "An audio session is running or its page is still closing",
-                ));
-            }
-            if matches!(inner.state, SessionState::NativeWakeReady(_)) {
-                inner.invalidate_wake();
-            }
-            inner.state = SessionState::VirtualMic(sid.clone());
-            inner.vm = VirtualMicData {
-                sid: Some(sid.clone()),
-                start_sent: false,
-                pending: Some((sid.clone(), tx)),
-                ..VirtualMicData::default()
+        let mut pending_tx = Some(tx);
+        loop {
+            let need_preempt = {
+                let mut inner = self.lock();
+                match &inner.state {
+                    SessionState::PromptAlert(_) => true,
+                    SessionState::Stopping if inner.alert.sid.is_some() => true,
+                    SessionState::Idle | SessionState::NativeWakeReady(_) => {
+                        if matches!(inner.state, SessionState::NativeWakeReady(_)) {
+                            inner.invalidate_wake();
+                        }
+                        inner.state = SessionState::VirtualMic(sid.clone());
+                        inner.vm = VirtualMicData {
+                            sid: Some(sid.clone()),
+                            start_sent: false,
+                            pending: Some((
+                                sid.clone(),
+                                pending_tx.take().expect("virtual-mic tx"),
+                            )),
+                            ..VirtualMicData::default()
+                        };
+                        false
+                    }
+                    _ => {
+                        return Err(BridgeError::conflict(
+                            "An audio session is running or its page is still closing",
+                        ));
+                    }
+                }
             };
+            if !need_preempt {
+                break;
+            }
+            self.preempt_prompt_alert().await;
+            self.require_connected()?;
         }
 
         let language = language.unwrap_or("en-US");

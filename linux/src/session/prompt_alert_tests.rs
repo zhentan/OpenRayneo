@@ -524,3 +524,69 @@ async fn direct_prompt_text_and_clear_work_on_active_0x17_session() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(!t.frames().iter().any(|m| m.protocol_id == PR && m.message_type == Some(5)));
 }
+
+#[tokio::test]
+async fn oversized_prompt_text_413_never_wedges_state_or_drops_clear_timer() {
+    let (c, t, _a) = alert_harness(1000, 40, 50);
+    let huge = "x".repeat(70_000);
+    assert_eq!(
+        c.post_prompt_notification(&huge, "b", None, &Map::new()).await.unwrap_err().status,
+        413
+    );
+    assert_eq!(c.state(), SessionState::Idle);
+    assert!(t.raw_frames().is_empty());
+
+    // Direct `send_alert_display` failure on initial open must send `0x17 type=3` and reset Idle.
+    let gen = {
+        let mut inner = c.lock();
+        inner.state = SessionState::PromptAlert("oversize-sid".into());
+        inner.alert.sid = Some("oversize-sid".into());
+        inner.alert.start_sent = true;
+        inner.alert.gen += 1;
+        inner.alert.gen
+    };
+    let err = c
+        .send_alert_display(Some(("oversize-sid", gen)), &huge, "b", 15_000, &Map::new())
+        .await
+        .unwrap_err();
+    assert_eq!((err.status, c.state()), (413, SessionState::Idle));
+    assert_eq!(t.wait_frame(PR, 3).await.json.unwrap()["sid"], json!("oversize-sid"));
+
+    // Oversized in-place update keeps active alert and preserves scheduled `clear_after_ms`.
+    t.clear();
+    let sid = open_alert(&c, &t, "Init", "Body", Some(20_000)).await;
+    c.send_prompt_text(None, "Timed", None, true, Some(1_000)).await.unwrap();
+    t.clear();
+    assert_eq!(
+        c.post_prompt_notification("T", &huge, None, &Map::new()).await.unwrap_err().status,
+        413
+    );
+    assert_eq!(c.state(), SessionState::PromptAlert(sid));
+    let clear_msg = t.wait_frame(PR, 5).await.json.unwrap();
+    assert_eq!(clear_msg["content"]["source_transcript"], json!("\u{3000}"));
+    assert!(c.stop_prompt_alert().await);
+}
+
+#[tokio::test]
+async fn virtual_mic_preemption_loop_handles_stopping_and_concurrent_prompt_alert() {
+    let (c, t, _a) = alert_harness(1000, 40, 50);
+    open_alert(&c, &t, "Alert", "Body", Some(10_000)).await;
+    t.clear();
+
+    // Stopping `PromptAlert` holds `Stopping` behind gated `0x17 type=3`; `start_virtual_mic`
+    // must wait & loop into `VirtualMic` instead of returning `409 Conflict`.
+    let gate = t.gate_protocol(PR);
+    let stop_task = tokio::spawn({ let c = c.clone(); async move { c.stop_prompt_alert().await } });
+    t.wait_frame(PR, 3).await;
+    assert_eq!(c.state(), SessionState::Stopping);
+    let vm_task = tokio::spawn({ let c = c.clone(); async move { c.start_virtual_mic(None, None).await } });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    t.clear_gate();
+    gate.add_permits(1);
+    assert!(stop_task.await.unwrap());
+    let vm_start = t.wait_frame(PR, 1).await.json.unwrap();
+    let vm_sid = vm_start["sid"].as_str().unwrap().to_string();
+    c.handle_inbound(inbound(PR, 2, Some(json!({"sid": vm_sid, "code": 1})), None));
+    assert_eq!(vm_task.await.unwrap().unwrap()["sid"], json!(vm_sid));
+    c.stop_virtual_mic().await;
+}

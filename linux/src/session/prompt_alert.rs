@@ -130,6 +130,14 @@ impl SessionCoordinator {
                 "duration_ms must be between {MIN_PROMPT_ALERT_MS} and {MAX_PROMPT_ALERT_MS}"
             )));
         }
+        // Validate `0x17 type=5` payload limit before opening `0x17` or mutating timers.
+        build_prompt_text_frame(
+            0,
+            "00000000-0000-0000-0000-000000000000",
+            title,
+            Some(body),
+            true,
+        )?;
 
         let action = {
             let inner = self.lock();
@@ -292,7 +300,7 @@ impl SessionCoordinator {
     }
 
     /// Sends `0x17 type=5` for initial display (`expected = Some(...)`) or in-place update (`None`).
-    async fn send_alert_display(
+    pub(super) async fn send_alert_display(
         self: &Arc<Self>,
         expected: Option<(&str, u64)>,
         title: &str,
@@ -304,7 +312,7 @@ impl SessionCoordinator {
         let outcome = {
             let _wire_guard = self.wire_op_lock.lock().await;
             let target = {
-                let mut inner = self.lock();
+                let inner = self.lock();
                 match (&inner.state, expected) {
                     (SessionState::PromptAlert(s), Some((exp_sid, exp_gen)))
                         if s == exp_sid && inner.alert.gen == exp_gen =>
@@ -312,10 +320,7 @@ impl SessionCoordinator {
                         Some((s.clone(), exp_gen))
                     }
                     (SessionState::PromptAlert(s), None) if inner.alert.accepted => {
-                        let s = s.clone();
-                        let gen = inner.alert.gen;
-                        inner.cancel_clear_timer();
-                        Some((s, gen))
+                        Some((s.clone(), inner.alert.gen))
                     }
                     _ => None,
                 }
@@ -323,13 +328,21 @@ impl SessionCoordinator {
             match target {
                 None => DisplaySendOutcome::Fallback("prompt alert closed before display".into()),
                 Some((sid, expected_gen)) => {
-                    let frame = build_prompt_text_frame(
+                    let frame = match build_prompt_text_frame(
                         self.next_sequence(),
                         &sid,
                         title,
                         Some(body),
                         true,
-                    )?;
+                    ) {
+                        Ok(frame) => frame,
+                        Err(err) => {
+                            if !updated {
+                                self.finish_failed_display_locked(&sid, expected_gen).await;
+                            }
+                            return Err(err);
+                        }
+                    };
                     if let Err(err) = self.transport.send_frame(frame).await {
                         self.finish_failed_display_locked(&sid, expected_gen).await;
                         DisplaySendOutcome::Fallback(err.message)
@@ -341,6 +354,7 @@ impl SessionCoordinator {
                         if !valid {
                             DisplaySendOutcome::Fallback("prompt alert closed during display".into())
                         } else {
+                            inner.cancel_clear_timer();
                             if !updated {
                                 inner.alert.accepted = true;
                                 inner.alert.opened_at = Some(Instant::now());
