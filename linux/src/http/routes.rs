@@ -6,7 +6,7 @@
 
 use super::auth::{is_allowed_host_header, is_valid_bearer_header};
 use super::server::Request;
-use crate::session::SessionCoordinator;
+use crate::session::{NotificationOutcome, SessionCoordinator};
 use crate::types::{BridgeError, TransportDiagnostics};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
@@ -66,6 +66,24 @@ fn optional_int(body: &Map<String, Value>, key: &str) -> Result<Option<i64>, Bri
     }
 }
 
+fn optional_u64(body: &Map<String, Value>, key: &str) -> Result<Option<u64>, BridgeError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| BridgeError::bad_request(format!("{key} must be a non-negative integer"))),
+    }
+}
+
+fn optional_bool(body: &Map<String, Value>, key: &str) -> Result<Option<bool>, BridgeError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(BridgeError::bad_request(format!("{key} must be a boolean"))),
+    }
+}
+
 fn optional_str<'a>(body: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, BridgeError> {
     match body.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -93,8 +111,34 @@ async fn dispatch(c: &Arc<SessionCoordinator>, request: &Request) -> Result<(u16
             let (Some(title), Some(text)) = (field("title"), field("body")) else {
                 return Err(BridgeError::bad_request("title and body are required"));
             };
-            c.post_notification(title, text, &body).await?;
-            (202, json!({ "ok": true, "sent": "notification" }))
+            match optional_str(&body, "mode")? {
+                None | Some("toast") => {
+                    c.post_notification(title, text, &body).await?;
+                    (202, json!({ "ok": true, "sent": "notification" }))
+                }
+                Some("prompt") => {
+                    let duration_ms = optional_u64(&body, "duration_ms")?;
+                    let payload = match c
+                        .post_prompt_notification(title, text, duration_ms, &body)
+                        .await?
+                    {
+                        NotificationOutcome::Toast => json!({ "ok": true, "sent": "notification" }),
+                        NotificationOutcome::Prompt { sid, duration_ms, updated } => json!({
+                            "ok": true,
+                            "sent": "prompt",
+                            "sid": sid,
+                            "duration_ms": duration_ms,
+                            "updated": updated,
+                        }),
+                        NotificationOutcome::ToastFallback { reason } => {
+                            tracing::debug!("prompt notification fell back to toast: {reason}");
+                            json!({ "ok": true, "sent": "notification", "fallback": true })
+                        }
+                    };
+                    (202, payload)
+                }
+                Some(_) => return Err(BridgeError::bad_request("mode must be 'toast' or 'prompt'")),
+            }
         }
         ("GET", "/v1/virtual-mic") => (200, c.virtual_mic_status()),
         ("GET", "/v1/virtual-mic/devices") => (200, json!({ "devices": c.audio_devices() })),
@@ -102,8 +146,24 @@ async fn dispatch(c: &Arc<SessionCoordinator>, request: &Request) -> Result<(u16
             let (duration, language) = (optional_int(&body, "duration")?, optional_str(&body, "language")?);
             (200, c.start_virtual_mic(duration, language).await?)
         }
-        ("POST", "/v1/virtual-mic/stop") | ("POST", "/v1/prompts/stop") => {
+        ("POST", "/v1/virtual-mic/stop") => (200, c.stop_virtual_mic().await),
+        ("POST", "/v1/prompts/stop") => {
+            let _ = c.stop_prompt_alert().await;
             (200, c.stop_virtual_mic().await)
+        }
+        ("POST", "/v1/prompts/text") => {
+            let Some(text) = optional_str(&body, "text")?.filter(|s| !s.is_empty()) else {
+                return Err(BridgeError::bad_request("text must be a non-empty string"));
+            };
+            let sid = optional_str(&body, "sid")?;
+            let translation = optional_str(&body, "translation")?;
+            let is_final = optional_bool(&body, "final")?.unwrap_or(false);
+            let clear_after_ms = optional_u64(&body, "clear_after_ms")?;
+            (202, c.send_prompt_text(sid, text, translation, is_final, clear_after_ms).await?)
+        }
+        ("POST", "/v1/prompts/clear") => {
+            let sid = optional_str(&body, "sid")?;
+            (202, c.clear_prompt_text(sid).await?)
         }
         ("POST", "/v1/prompts/start") => {
             if body.get("microphone_enabled") != Some(&Value::Bool(true)) {

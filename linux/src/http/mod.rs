@@ -213,7 +213,9 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::server::{bind_and_serve, ServerHandle};
-    use crate::protocol::{PROTO_NATIVE_ASSISTANT as NA, PROTO_PROMPT as PR};
+    use crate::protocol::{
+        PROTO_NATIVE_ASSISTANT as NA, PROTO_NOTIFICATION as NT, PROTO_PROMPT as PR,
+    };
     use super::test_support::{inbound, TestAudio, TestTransport};
     use crate::session::SessionCoordinator;
     use serde_json::{json, Value};
@@ -496,5 +498,64 @@ mod tests {
         assert_eq!((status, snap["capturing"].clone(), snap["audioPackets"].clone()), (200, json!(false), json!(1)));
         assert_eq!(t.frames().pop().unwrap().json, Some(json!({"rc": 2})));
         assert_eq!(call(addr, "POST", "/v1/assistant/native/stop", Some(json!({}))).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn notification_prompt_mode_and_prompt_text_clear_routes() {
+        let (server, c, t, _a) = serve().await;
+        let addr = server.addr;
+
+        // Bare and explicit toast modes stay 0x15 notifications.
+        assert_eq!(call(addr, "POST", "/v1/notifications", Some(json!({"title": "A", "body": "B"}))).await, (202, json!({"ok": true, "sent": "notification"})));
+        assert_eq!(t.frames().pop().unwrap().protocol_id, NT);
+        assert_eq!(call(addr, "POST", "/v1/notifications", Some(json!({"title": "A", "body": "B", "mode": "toast"}))).await, (202, json!({"ok": true, "sent": "notification"})));
+        assert_eq!(t.frames().pop().unwrap().protocol_id, NT);
+
+        // Invalid mode / duration_ms -> 400; text/clear while idle -> 409.
+        for bad in [
+            json!({"title": "T", "body": "B", "mode": "banner"}),
+            json!({"title": "T", "body": "B", "mode": 123}),
+            json!({"title": "T", "body": "B", "mode": "prompt", "duration_ms": 500}),
+            json!({"title": "T", "body": "B", "mode": "prompt", "duration_ms": -1}),
+            json!({"title": "T", "body": "B", "mode": "prompt", "duration_ms": "15000"}),
+        ] {
+            assert_eq!(call(addr, "POST", "/v1/notifications", Some(bad)).await.0, 400);
+        }
+        assert_eq!(call(addr, "POST", "/v1/prompts/text", Some(json!({"text": "hi"}))).await.0, 409);
+        assert_eq!(call(addr, "POST", "/v1/prompts/clear", None).await.0, 409);
+
+        // Prompt mode opens 0x17, sends type=5, and supports in-place update.
+        let body = json!({"title": "T", "body": "B", "mode": "prompt", "duration_ms": 15000});
+        let (status, res) = accepted_start(addr, &c, &t, "/v1/notifications", body).await;
+        let sid = res["sid"].as_str().unwrap().to_string();
+        assert_eq!((status, res["ok"].clone(), res["sent"].clone(), res["duration_ms"].clone(), res["updated"].clone()), (202, json!(true), json!("prompt"), json!(15000), json!(false)));
+        let text_frame = t.frames().pop().unwrap();
+        assert_eq!((text_frame.protocol_id, text_frame.message_type), (PR, Some(5)));
+        assert_eq!(text_frame.json.unwrap()["content"]["source_transcript"], json!("T"));
+        let (status, res) = call(addr, "POST", "/v1/notifications", Some(json!({"title": "T2", "body": "B2", "mode": "prompt"}))).await;
+        assert_eq!((status, res["sid"].as_str(), res["duration_ms"].clone(), res["updated"].clone()), (202, Some(sid.as_str()), json!(15000), json!(true)));
+
+        // /v1/prompts/text validation + 202 on active 0x17 + /v1/prompts/clear + /v1/prompts/stop.
+        for bad in [json!({}), json!({"text": ""}), json!({"text": 9}), json!({"text": "x", "final": "yes"}), json!({"text": "x", "clear_after_ms": -5}), json!({"text": "x", "sid": 1})] {
+            assert_eq!(call(addr, "POST", "/v1/prompts/text", Some(bad)).await.0, 400);
+        }
+        assert_eq!(call(addr, "POST", "/v1/prompts/text", Some(json!({"text": "x", "sid": "other"}))).await.0, 409);
+        let (status, res) = call(addr, "POST", "/v1/prompts/text", Some(json!({"sid": sid, "text": "Line", "translation": "Sub", "final": true, "clear_after_ms": 5000}))).await;
+        assert_eq!((status, res["sent"].clone(), res["clear_after_ms"].clone()), (202, json!("text"), json!(5000)));
+        assert_eq!(call(addr, "POST", "/v1/prompts/clear", Some(json!({"sid": 9}))).await.0, 400);
+        assert_eq!(call(addr, "POST", "/v1/prompts/clear", Some(json!({"sid": "other"}))).await.0, 409);
+        let (status, res) = call(addr, "POST", "/v1/prompts/clear", Some(json!({"sid": sid}))).await;
+        assert_eq!((status, res["sent"].clone(), res["session_kept"].clone()), (202, json!("clear"), json!(true)));
+        t.clear();
+        let (status, vm) = call(addr, "POST", "/v1/prompts/stop", None).await;
+        assert_eq!((status, vm["running"].clone()), (200, json!(false)));
+        assert_eq!(t.wait_frame(PR, 3).await.protocol_id, PR);
+        assert_eq!(call(addr, "POST", "/v1/prompts/clear", None).await.0, 409);
+
+        // Busy VirtualMic falls back to 0x15 toast with fallback: true.
+        assert_eq!(accepted_start(addr, &c, &t, "/v1/virtual-mic/start", json!({})).await.0, 200);
+        t.clear();
+        assert_eq!(call(addr, "POST", "/v1/notifications", Some(json!({"title": "Busy", "body": "Toast", "mode": "prompt"}))).await, (202, json!({"ok": true, "sent": "notification", "fallback": true})));
+        assert_eq!(t.frames().pop().unwrap().protocol_id, NT);
     }
 }
