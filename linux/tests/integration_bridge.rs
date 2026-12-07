@@ -141,6 +141,7 @@ fn inbound_msg(
         sequence: 1,
         flags: 0,
         received_at_ms: now_unix_ms(),
+        received_order: 0,
         raw_payload: Vec::new(),
         version: Some(1),
         message_type: Some(message_type),

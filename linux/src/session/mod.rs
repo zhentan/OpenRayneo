@@ -12,8 +12,11 @@
 //! - Every `0x17` / `0x0d` start/stop frame sequence runs under the coordinator's
 //!   async `wire_op_lock`, so a stop is never sent before the start it cancels.
 
+pub mod captions;
 pub mod coordinator;
+pub mod glasses;
 mod native;
+pub mod native_reply;
 pub mod prompt_alert;
 mod virtual_mic;
 #[cfg(test)]
@@ -39,6 +42,7 @@ use tokio::task::JoinHandle;
 
 /// Native assistant event history cap (matches upstream).
 pub const MAX_NATIVE_EVENTS: usize = 64;
+const MAX_RETIRED_REPLY_SIDS: usize = 16;
 
 /// Session contention state (see the frozen contention matrix).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -49,6 +53,7 @@ pub enum SessionState {
     VirtualMic(String),
     NativeCapturing(String),
     PromptAlert(String),
+    Captions(String),
     Stopping,
 }
 
@@ -70,6 +75,7 @@ struct NativeData {
     wake_id: Option<String>,
     wake: Map<String, Value>,
     capture_id: Option<String>,
+    pub(super) capture_gen: u64,
     start_sent: bool,
     audio_packets: u64,
     audio_bytes: u64,
@@ -77,7 +83,30 @@ struct NativeData {
     error: Option<String>,
     events: VecDeque<Value>,
     sequence: u64,
+    pub(super) last_reply_sid: Option<String>,
     last_advanced_sid: Option<String>,
+    retired_reply_sids: VecDeque<String>,
+    pub(super) vad_active: bool,
+}
+
+impl NativeData {
+    fn retire_reply_sid(&mut self, sid: String) {
+        if let Some(pos) = self.retired_reply_sids.iter().position(|s| s == &sid) {
+            self.retired_reply_sids.remove(pos);
+        }
+        self.retired_reply_sids.push_back(sid);
+        while self.retired_reply_sids.len() > MAX_RETIRED_REPLY_SIDS {
+            self.retired_reply_sids.pop_front();
+        }
+    }
+
+    pub(super) fn set_last_reply_sid(&mut self, sid: String) {
+        if let Some(prev) = self.last_reply_sid.replace(sid) {
+            if self.last_reply_sid.as_deref() != Some(prev.as_str()) {
+                self.retire_reply_sid(prev);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -93,12 +122,83 @@ struct PromptAlertData {
     clear_rev: u64,
 }
 
+pub(super) struct LauncherWaiter {
+    pub(super) id: u64,
+    pub(super) reply_type: u64,
+    pub(super) match_cmd: Option<String>,
+    pub(super) match_field: Option<&'static str>,
+    pub(super) accept_ai_sync: bool,
+    pub(super) min_received_order: u64,
+    pub(super) tx: oneshot::Sender<Result<Value, BridgeError>>,
+}
+
+pub(super) struct UnsettledLauncherReply {
+    pub(super) reply_type: u64,
+    pub(super) match_cmd: Option<String>,
+    pub(super) match_field: Option<&'static str>,
+    pub(super) accept_ai_sync: bool,
+    pub(super) min_received_order: u64,
+    pub(super) expires_at: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct LauncherStore {
+    pub(super) next_waiter_id: u64,
+    pub(super) link_epoch: u64,
+    pub(super) latest_status: Option<Value>,
+    pub(super) latest_settings: Option<Value>,
+    pub(super) changes: VecDeque<Value>,
+    pub(super) waiters: Vec<LauncherWaiter>,
+    pub(super) unsettled: Vec<UnsettledLauncherReply>,
+}
+
+pub(super) struct CaptionData {
+    pub(super) sid: Option<String>,
+    pub(super) phase: &'static str,
+    pub(super) accepted: bool,
+    pub(super) start_sent: bool,
+    pub(super) gen: u64,
+    pub(super) opened_at: Option<Instant>,
+    pub(super) crown_dismiss: bool,
+    pub(super) rendered_once: bool,
+    pub(super) effective_config: Option<Value>,
+    pub(super) pending_start: Option<(String, oneshot::Sender<AcceptResult>)>,
+    pub(super) pending_layout: Option<(String, oneshot::Sender<Result<Value, BridgeError>>)>,
+    pub(super) dismiss_tx: Option<oneshot::Sender<()>>,
+    pub(super) clear_timer: Option<JoinHandle<()>>,
+    pub(super) clear_rev: u64,
+}
+
+impl Default for CaptionData {
+    fn default() -> Self {
+        Self {
+            sid: None,
+            phase: "idle",
+            accepted: false,
+            start_sent: false,
+            gen: 0,
+            opened_at: None,
+            crown_dismiss: false,
+            rendered_once: false,
+            effective_config: None,
+            pending_start: None,
+            pending_layout: None,
+            dismiss_tx: None,
+            clear_timer: None,
+            clear_rev: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     state: SessionState,
+    pub(super) shutting_down: bool,
     vm: VirtualMicData,
     native: NativeData,
     alert: PromptAlertData,
+    launcher: LauncherStore,
+    caption: CaptionData,
     timer: Option<JoinHandle<()>>,
     audio_owner: u64,
     session_audio: Option<u64>,
@@ -176,6 +276,7 @@ impl Inner {
         if matches!(self.state, SessionState::NativeCapturing(_)) {
             self.state = SessionState::Idle;
             self.native.start_sent = false;
+            self.native.capture_gen = self.native.capture_gen.wrapping_add(1);
             self.clear_timer(false);
             return true;
         }
@@ -191,17 +292,69 @@ impl Inner {
         }
     }
 
-    /// Drops the Crown wake so neither the snapshot nor `next_round` can revive it.
-    fn invalidate_wake(&mut self) {
+    /// Drops the Crown wake so neither the snapshot nor `next_round` can revive it,
+    /// while retiring prior reply SIDs so delayed `type=11` frames cannot kill a future wake.
+    pub(super) fn invalidate_wake(&mut self) {
         let n = &mut self.native;
-        (n.active, n.wake_id, n.wake, n.last_advanced_sid) = (false, None, Map::new(), None);
+        if let Some(sid) = n.last_reply_sid.take() {
+            n.retire_reply_sid(sid);
+        }
+        if let Some(sid) = n.last_advanced_sid.take() {
+            n.retire_reply_sid(sid);
+        }
+        (n.active, n.wake_id, n.wake, n.vad_active) = (false, None, Map::new(), false);
     }
 
-    /// Moves to `NativeWakeReady(id)` unless a virtual-mic or closing session holds the lock.
+    /// True while the current native assistant round matches `wake_id` and daemon is live.
+    pub(super) fn native_turn_matches(&self, wake_id: &str) -> bool {
+        !self.shutting_down
+            && self.native.active
+            && self.native.wake_id.as_deref() == Some(wake_id)
+    }
+
+    /// Moves to `NativeWakeReady(id)` unless a virtual-mic, captions, or closing session holds the lock.
     fn offer_wake(&mut self, id: &str) {
-        if !matches!(self.state, SessionState::VirtualMic(_) | SessionState::Stopping) {
+        if !matches!(
+            self.state,
+            SessionState::VirtualMic(_) | SessionState::Captions(_) | SessionState::Stopping
+        ) {
             self.state = SessionState::NativeWakeReady(id.to_string());
         }
+    }
+
+    pub(super) fn cancel_caption_clear_timer(&mut self) {
+        if let Some(handle) = self.caption.clear_timer.take() {
+            handle.abort();
+        }
+        self.caption.clear_rev = self.caption.clear_rev.wrapping_add(1);
+    }
+
+    pub(super) fn clear_caption_local(&mut self, err: BridgeError) {
+        self.cancel_caption_clear_timer();
+        if let Some((_, tx)) = self.caption.pending_start.take() {
+            let _ = tx.send(Err(err.clone()));
+        }
+        if let Some((_, tx)) = self.caption.pending_layout.take() {
+            let _ = tx.send(Err(err));
+        }
+        self.caption.sid = None;
+        self.caption.phase = "idle";
+        self.caption.accepted = false;
+        self.caption.start_sent = false;
+        self.caption.opened_at = None;
+        self.caption.crown_dismiss = false;
+        self.caption.rendered_once = false;
+        self.caption.effective_config = None;
+        self.caption.dismiss_tx = None;
+        self.caption.gen = self.caption.gen.wrapping_add(1);
+    }
+
+    pub(super) fn cancel_launcher_waiters(&mut self, err: &BridgeError) {
+        self.launcher.link_epoch = self.launcher.link_epoch.wrapping_add(1);
+        for waiter in self.launcher.waiters.drain(..) {
+            let _ = waiter.tx.send(Err(err.clone()));
+        }
+        self.launcher.unsettled.clear();
     }
 
     /// Resets to `Idle`; the caller force-stops the decoder.
@@ -209,12 +362,17 @@ impl Inner {
         self.state = SessionState::Idle;
         let err = BridgeError::service_unavailable(format!("glasses connection lost: {reason}"));
         self.cancel_pending(err.clone());
-        self.clear_alert_local(false, err);
+        self.clear_alert_local(false, err.clone());
+        self.clear_caption_local(err.clone());
+        self.cancel_launcher_waiters(&err);
         self.vm.sid = None;
         self.vm.start_sent = false;
         self.native.start_sent = false;
         self.native.capture_id = None;
+        self.native.capture_gen = self.native.capture_gen.wrapping_add(1);
+        self.native.vad_active = false;
         self.invalidate_wake();
+        self.native.retired_reply_sids.clear();
     }
 
     /// Glasses `0x17 type=2` start result for the pending sid.
@@ -258,15 +416,25 @@ impl Inner {
 
     /// Applies `0x0d` wake / exit / next_round. `None` = ignored, else whether audio must stop.
     fn apply_native_event(&mut self, msg_type: u64, msg: &RemoteMessage) -> Option<bool> {
+        if self.shutting_down {
+            return None;
+        }
         let stop_audio;
         let kind = match msg_type {
             NATIVE_TYPE_WAKE => {
                 stop_audio = self.end_native_capture();
                 if matches!(self.state, SessionState::PromptAlert(_)) {
+                    self.state = SessionState::Idle;
                     self.clear_alert_local(
                         false,
                         BridgeError::conflict("preempted by native assistant wake"),
                     );
+                }
+                if matches!(self.state, SessionState::Captions(_)) {
+                    self.state = SessionState::Idle;
+                    self.clear_caption_local(BridgeError::conflict(
+                        "preempted by native assistant wake",
+                    ));
                 }
                 let id = uuid::Uuid::new_v4().to_string();
                 let wake = msg.json.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
@@ -274,7 +442,13 @@ impl Inner {
                 let n = &mut self.native;
                 (n.active, n.wake_id, n.wake, n.error) = (can_activate, Some(id.clone()), wake, None);
                 (n.audio_packets, n.audio_bytes, n.decoded_seconds) = (0, 0, 0.0);
-                n.last_advanced_sid = None;
+                if let Some(prev) = n.last_reply_sid.take() {
+                    n.retire_reply_sid(prev);
+                }
+                if let Some(prev) = n.last_advanced_sid.take() {
+                    n.retire_reply_sid(prev);
+                }
+                n.vad_active = false;
                 if can_activate {
                     self.offer_wake(&id);
                 }
@@ -283,6 +457,7 @@ impl Inner {
             NATIVE_TYPE_EXIT => {
                 stop_audio = self.end_native_capture();
                 self.native.active = false;
+                self.native.vad_active = false;
                 if matches!(self.state, SessionState::NativeWakeReady(_)) {
                     self.state = SessionState::Idle;
                 }
@@ -293,7 +468,11 @@ impl Inner {
                     return None;
                 }
                 if let Some(sid) = json_str(msg, "sid").filter(|s| !s.is_empty()) {
-                    if self.native.last_advanced_sid.as_deref() == Some(sid) {
+                    if self.native.last_reply_sid.as_deref().is_some_and(|last| last != sid)
+                        || self.native.last_advanced_sid.as_deref() == Some(sid)
+                        || (self.native.last_reply_sid.is_none()
+                            && self.native.retired_reply_sids.iter().any(|s| s == sid))
+                    {
                         return None;
                     }
                     self.native.last_advanced_sid = Some(sid.to_string());
@@ -301,6 +480,7 @@ impl Inner {
                 stop_audio = self.end_native_capture();
                 let id = uuid::Uuid::new_v4().to_string();
                 self.native.wake_id = Some(id.clone());
+                self.native.vad_active = false;
                 self.offer_wake(&id);
                 "next_round"
             }
@@ -337,6 +517,7 @@ impl Inner {
             "error": n.error,
             "events": n.events,
             "sequence": n.sequence,
+            "lastReplySID": n.last_reply_sid,
             "officialCloudEnabled": false,
         })
     }

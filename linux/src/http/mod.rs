@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod routes;
 pub mod server;
+pub mod v2_routes;
 
 /// Local trait fakes so HTTP bridge tests run without BlueZ or PipeWire.
 #[cfg(test)]
@@ -201,6 +202,7 @@ pub(crate) mod test_support {
             sequence: 7,
             flags: 1,
             received_at_ms: 1_700_000_000_000,
+            received_order: 0,
             raw_payload: Vec::new(),
             version: Some(1),
             message_type: Some(msg_type),

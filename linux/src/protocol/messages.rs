@@ -292,6 +292,7 @@ mod tests {
                 sequence: 1,
                 flags: 0,
                 received_at_ms: 0,
+                received_order: 0,
                 raw_payload: Vec::new(),
                 version: Some(1),
                 message_type,

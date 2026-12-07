@@ -16,7 +16,7 @@ use crate::protocol::messages::{
     build_native_assistant_control_frame, build_notification_frame, build_prompt_exit_frame,
     parse_crown_telemetry, PROMPT_TYPE_AUDIO, PROMPT_TYPE_EXIT, PROMPT_TYPE_RESULT,
 };
-use crate::protocol::{PROTO_LAUNCHER, PROTO_NATIVE_ASSISTANT, PROTO_PROMPT};
+use crate::protocol::{PROTO_CAPTIONS, PROTO_LAUNCHER, PROTO_NATIVE_ASSISTANT, PROTO_PROMPT};
 use crate::types::{
     now_unix_ms, AudioEngine, AudioMode, BridgeError, GlassesTransport, InboundEvent,
     RemoteMessage, TransportDiagnostics, VirtualAudioDeviceInfo,
@@ -44,14 +44,23 @@ pub struct SessionCoordinator {
     pub(super) transport: Arc<dyn GlassesTransport>,
     pub(super) audio: Arc<dyn AudioEngine>,
     pub(super) prompt_accept_timeout: Duration,
+    pub(super) caption_accept_timeout: Duration,
     pub(super) duration_unit: Duration,
     pub(super) prompt_duration_unit: Duration,
     pub(super) crown_grace: Duration,
+    pub(super) caption_settle: Duration,
+    pub(super) launcher_read_timeout: Duration,
+    pub(super) launcher_cmd_timeout: Duration,
+    pub(super) launcher_stale_grace: Duration,
+    pub(super) client_id: String,
     sequence: AtomicU16,
     inner: Mutex<Inner>,
     /// Serializes session start/stop frame sequences. Held only across the brief
     /// `send_frame` calls, never across the `0x17 type=2` accept wait.
     pub(super) wire_op_lock: tokio::sync::Mutex<()>,
+    /// Single-flight serialization for `0x0f` launcher reads & commands so
+    /// concurrent calls cannot misattribute replies.
+    pub(super) launcher_op_lock: tokio::sync::Mutex<()>,
 }
 
 impl SessionCoordinator {
@@ -64,12 +73,19 @@ impl SessionCoordinator {
             transport,
             audio,
             prompt_accept_timeout,
+            caption_accept_timeout: Duration::from_secs(8),
             duration_unit: Duration::from_secs(1),
             prompt_duration_unit: Duration::from_secs(1),
             crown_grace: CROWN_DISMISS_GRACE,
+            caption_settle: Duration::from_millis(500),
+            launcher_read_timeout: Duration::from_secs(5),
+            launcher_cmd_timeout: Duration::from_secs(3),
+            launcher_stale_grace: Duration::from_secs(3),
+            client_id: uuid::Uuid::new_v4().simple().to_string(),
             sequence: AtomicU16::new(SEQUENCE_START),
             inner: Mutex::new(Inner::default()),
             wire_op_lock: tokio::sync::Mutex::new(()),
+            launcher_op_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -85,6 +101,36 @@ impl SessionCoordinator {
     #[cfg(test)]
     pub(crate) fn with_duration_unit(mut self, unit: Duration) -> Self {
         self.duration_unit = unit;
+        self
+    }
+
+    /// Test hook: overrides the `0x13` accept (`type=2` / `type=8`) timeout.
+    #[cfg(test)]
+    pub(crate) fn with_caption_accept_timeout(mut self, timeout: Duration) -> Self {
+        self.caption_accept_timeout = timeout;
+        self
+    }
+
+    /// Test hook: overrides the `0x13` post-layout settle delay.
+    #[cfg(test)]
+    pub(crate) fn with_caption_settle(mut self, settle: Duration) -> Self {
+        self.caption_settle = settle;
+        self
+    }
+
+    /// Test hook: overrides `0x0f` read and command timeouts independently.
+    #[cfg(test)]
+    pub(crate) fn with_launcher_timeouts(mut self, read: Duration, cmd: Duration) -> Self {
+        self.launcher_read_timeout = read;
+        self.launcher_cmd_timeout = cmd;
+        self.launcher_stale_grace = cmd;
+        self
+    }
+
+    /// Test hook: overrides the `0x0f` unsettled late-reply grace window.
+    #[cfg(test)]
+    pub(crate) fn with_launcher_stale_grace(mut self, grace: Duration) -> Self {
+        self.launcher_stale_grace = grace;
         self
     }
 
@@ -139,6 +185,9 @@ impl SessionCoordinator {
     }
 
     pub(super) fn require_connected(&self) -> Result<(), BridgeError> {
+        if self.lock().shutting_down {
+            return Err(BridgeError::service_unavailable("daemon is shutting down"));
+        }
         if self.transport.diagnostics().data_channel_ready {
             Ok(())
         } else {
@@ -251,10 +300,19 @@ impl SessionCoordinator {
 
     /// Stops any active session and the audio engine (daemon shutdown).
     pub async fn shutdown(&self) {
+        {
+            let mut inner = self.lock();
+            inner.shutting_down = true;
+            let err = BridgeError::service_unavailable("daemon is shutting down");
+            inner.cancel_launcher_waiters(&err);
+        }
         self.stop_virtual_mic().await;
         let _ = self.stop_prompt_alert().await;
+        self.stop_captions_any().await;
         let _ = self.stop_native(None).await;
         let mut inner = self.lock();
+        let err = BridgeError::service_unavailable("daemon is shutting down");
+        inner.cancel_launcher_waiters(&err);
         self.force_stop_audio(&mut inner);
     }
 
@@ -263,32 +321,48 @@ impl SessionCoordinator {
         match event {
             InboundEvent::ConnectionLost { reason } => self.connection_lost(&reason),
             InboundEvent::RemoteMessage(msg) if msg.is_ack => {}
-            InboundEvent::RemoteMessage(msg) => match msg.protocol_id {
-                PROTO_PROMPT => self.handle_prompt(&msg),
-                PROTO_NATIVE_ASSISTANT => self.handle_native(&msg),
-                PROTO_LAUNCHER => self.handle_launcher(&msg),
-                _ => {}
-            },
+            InboundEvent::RemoteMessage(msg) => {
+                if msg.audio_data.is_none() {
+                    let cmd = msg.json.as_ref().and_then(|j| j.get("cmd")).and_then(Value::as_str);
+                    let rc = msg.json.as_ref().and_then(|j| j.get("rc")).and_then(Value::as_i64);
+                    tracing::debug!(
+                        proto = format_args!("0x{:02x}", msg.protocol_id),
+                        msg_type = ?msg.message_type,
+                        seq = msg.sequence,
+                        ?cmd,
+                        ?rc,
+                        "inbound glasses message"
+                    );
+                }
+                match msg.protocol_id {
+                    PROTO_PROMPT => self.handle_prompt(&msg),
+                    PROTO_CAPTIONS => self.handle_captions_inbound(&msg),
+                    PROTO_NATIVE_ASSISTANT => self.handle_native(&msg),
+                    PROTO_LAUNCHER => self.handle_launcher(&msg),
+                    _ => {}
+                }
+            }
         }
     }
 
     fn handle_launcher(&self, msg: &RemoteMessage) {
+        self.handle_launcher_inbound(msg);
         if parse_crown_telemetry(msg).is_none() {
             return;
         }
         let mut inner = self.lock();
-        if !matches!(inner.state, SessionState::PromptAlert(_)) || !inner.alert.accepted {
+        if matches!(inner.state, SessionState::PromptAlert(_)) && inner.alert.accepted {
+            if let Some(opened_at) = inner.alert.opened_at {
+                if opened_at.elapsed() >= self.crown_grace {
+                    if let Some(tx) = inner.alert.dismiss_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
             return;
         }
-        let Some(opened_at) = inner.alert.opened_at else {
-            return;
-        };
-        if opened_at.elapsed() < self.crown_grace {
-            return;
-        }
-        if let Some(tx) = inner.alert.dismiss_tx.take() {
-            let _ = tx.send(());
-        }
+        drop(inner);
+        let _ = self.trigger_captions_crown_dismiss();
     }
 
     fn connection_lost(&self, reason: &str) {
