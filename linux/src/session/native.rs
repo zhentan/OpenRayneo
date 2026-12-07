@@ -4,11 +4,126 @@
 //! `0x0d` native-assistant capture lifecycle and inbound routing on [`SessionCoordinator`].
 
 use super::coordinator::{SessionCoordinator, NATIVE_TYPE_STATE};
-use super::SessionState;
+use super::{Inner, SessionState};
 use crate::protocol::messages::{NATIVE_TYPE_AUDIO, NATIVE_TYPE_CONTROL};
 use crate::types::{AudioMode, BridgeError, RemoteMessage};
 use serde_json::Value;
 use std::sync::{Arc, Weak};
+
+struct NativeStartGuard<'a> {
+    coordinator: Arc<SessionCoordinator>,
+    id: String,
+    capture_gen: u64,
+    owner_id: Option<u64>,
+    control_sent: bool,
+    _wire_guard: Option<tokio::sync::MutexGuard<'a, ()>>,
+    armed: bool,
+}
+
+impl NativeStartGuard<'_> {
+    fn rollback(&mut self, inner: &mut Inner, err_msg: Option<&str>) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let owns_reservation = inner.state == SessionState::NativeCapturing(self.id.clone())
+            && inner.native.capture_gen == self.capture_gen;
+        let owns_audio = self.owner_id.is_some_and(|owner| inner.audio_owner == owner);
+        if let Some(owner) = self.owner_id {
+            self.coordinator.release_audio(inner, owner);
+        }
+        if owns_reservation || owns_audio {
+            if let Some(msg) = err_msg {
+                inner.native.error = Some(msg.to_string());
+            }
+            if owns_reservation {
+                inner.native.capture_gen = inner.native.capture_gen.wrapping_add(1);
+                inner.native.start_sent = false;
+                if inner.native.capture_id.as_deref() == Some(self.id.as_str()) {
+                    inner.native.capture_id = None;
+                }
+                inner.state = inner.idle_or_wake();
+            }
+        }
+    }
+}
+
+impl Drop for NativeStartGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let coordinator = Arc::clone(&self.coordinator);
+        let mut inner = coordinator.lock();
+        let still_owner = self.control_sent
+            && inner.state == SessionState::NativeCapturing(self.id.clone())
+            && inner.native.capture_gen == self.capture_gen
+            && self.owner_id.is_some_and(|owner| inner.audio_owner == owner);
+        if still_owner {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                self.armed = false;
+                let id = self.id.clone();
+                let owner_id = self.owner_id;
+                drop(inner);
+                handle.spawn(async move {
+                    let _ = coordinator.stop_native_inner(Some(&id), owner_id, false).await;
+                });
+                return;
+            }
+        }
+        self.rollback(&mut inner, None);
+    }
+}
+
+struct NativeStopGuard<'a> {
+    coordinator: &'a SessionCoordinator,
+    cid: String,
+    owner_id: Option<u64>,
+    armed: bool,
+}
+
+impl NativeStopGuard<'_> {
+    fn finish(&mut self, inner: &mut Inner, send_err: Option<&BridgeError>) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if let Some(owner) = self.owner_id {
+            if inner.audio_owner == owner {
+                if let Some(err) = send_err {
+                    inner.native.error = Some(err.message.clone());
+                }
+                self.coordinator.release_audio(inner, owner);
+                inner.native.start_sent = false;
+                if inner.native.capture_id.as_deref() == Some(self.cid.as_str()) {
+                    inner.native.capture_id = None;
+                }
+                if inner.state == SessionState::Stopping {
+                    inner.state = inner.idle_or_wake();
+                }
+            }
+        } else if inner.state == SessionState::Stopping {
+            if let Some(err) = send_err {
+                inner.native.error = Some(err.message.clone());
+            }
+            inner.native.start_sent = false;
+            if inner.native.capture_id.as_deref() == Some(self.cid.as_str()) {
+                inner.native.capture_id = None;
+            }
+            inner.state = inner.idle_or_wake();
+        }
+    }
+}
+
+impl Drop for NativeStopGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut inner = self.coordinator.lock();
+        self.finish(&mut inner, None);
+    }
+}
 
 impl SessionCoordinator {
     /// `POST /v1/assistant/native/start`: requires `NativeWakeReady(wakeID)` and `rc` 1..=6.
@@ -18,8 +133,11 @@ impl SessionCoordinator {
         duration: Option<i64>,
     ) -> Result<Value, BridgeError> {
         self.require_connected()?;
-        let (id, duration) = {
+        let (id, duration, capture_gen) = {
             let mut inner = self.lock();
+            if inner.shutting_down {
+                return Err(BridgeError::service_unavailable("daemon is shutting down"));
+            }
             let id = match (&inner.state, wake_id) {
                 (SessionState::NativeWakeReady(id), Some(w)) if id == w => id.clone(),
                 _ => {
@@ -40,77 +158,121 @@ impl SessionCoordinator {
                     "duration must be between 10 and 600 seconds",
                 ));
             }
+            inner.native.capture_gen = inner.native.capture_gen.wrapping_add(1);
+            let capture_gen = inner.native.capture_gen;
             inner.state = SessionState::NativeCapturing(id.clone());
             inner.native.capture_id = Some(id.clone());
             inner.native.start_sent = false;
             inner.native.error = None;
-            (id, duration)
+            (id, duration, capture_gen)
         };
 
-        let _wire_guard = self.wire_op_lock.lock().await;
+        let mut guard = NativeStartGuard {
+            coordinator: Arc::clone(self),
+            id: id.clone(),
+            capture_gen,
+            owner_id: None,
+            control_sent: false,
+            _wire_guard: None,
+            armed: true,
+        };
+        guard._wire_guard = Some(self.wire_op_lock.lock().await);
         let owner_id = {
             let mut inner = self.lock();
-            if inner.state != SessionState::NativeCapturing(id.clone()) {
+            if inner.shutting_down
+                || inner.state != SessionState::NativeCapturing(id.clone())
+                || inner.native.capture_gen != capture_gen
+            {
+                guard.rollback(&mut inner, None);
                 return Err(BridgeError::service_unavailable("native capture ended before start"));
             }
             match self.start_audio(&mut inner, AudioMode::Mono48k) {
                 Ok(owner) => {
                     inner.native.start_sent = true;
+                    guard.owner_id = Some(owner);
                     owner
                 }
                 Err(err) => {
-                    inner.native.error = Some(err.message.clone());
-                    if inner.native.capture_id.as_deref() == Some(id.as_str()) {
-                        inner.native.capture_id = None;
-                    }
-                    inner.state = inner.idle_or_wake();
+                    guard.rollback(&mut inner, Some(&err.message));
                     return Err(err);
                 }
             }
         };
 
-        let mut control_sent = false;
+        guard.control_sent = true;
         let sent = match self.send_native(NATIVE_TYPE_CONTROL, 1).await {
             Ok(()) => {
-                control_sent = true;
-                self.send_native(NATIVE_TYPE_STATE, 1).await
+                let abort_err = {
+                    let mut inner = self.lock();
+                    if inner.shutting_down {
+                        Some(BridgeError::service_unavailable("daemon is shutting down"))
+                    } else if inner.state != SessionState::NativeCapturing(id.clone())
+                        || inner.native.capture_gen != capture_gen
+                        || inner.audio_owner != owner_id
+                    {
+                        guard.rollback(&mut inner, None);
+                        Some(BridgeError::service_unavailable(
+                            "native capture ended before start",
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(err) = abort_err {
+                    Err(err)
+                } else {
+                    self.send_native(NATIVE_TYPE_STATE, 1).await
+                }
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                guard.control_sent = false;
+                Err(err)
+            }
         };
         if let Err(err) = sent {
             let still_owner = {
                 let inner = self.lock();
                 inner.audio_owner == owner_id
                     && inner.state == SessionState::NativeCapturing(id.clone())
+                    && inner.native.capture_gen == capture_gen
             };
-            if still_owner && control_sent {
+            if still_owner && guard.control_sent {
                 if let Err(stop_err) = self.send_native(NATIVE_TYPE_CONTROL, 2).await {
                     tracing::warn!("native cleanup rc:2 failed: {stop_err}");
                 }
             }
             let mut inner = self.lock();
-            if inner.audio_owner == owner_id {
-                self.release_audio(&mut inner, owner_id);
-                inner.native.error = Some(err.message.clone());
-                inner.native.start_sent = false;
-                if inner.native.capture_id.as_deref() == Some(id.as_str()) {
-                    inner.native.capture_id = None;
+            guard.rollback(&mut inner, Some(&err.message));
+            return Err(err);
+        }
+
+        let post_err = {
+            let mut inner = self.lock();
+            if inner.shutting_down {
+                Some(BridgeError::service_unavailable("daemon is shutting down"))
+            } else if inner.state != SessionState::NativeCapturing(id.clone())
+                || inner.native.capture_gen != capture_gen
+                || inner.audio_owner != owner_id
+            {
+                guard.rollback(&mut inner, None);
+                Some(BridgeError::service_unavailable("native capture ended before start"))
+            } else {
+                None
+            }
+        };
+        if let Some(err) = post_err {
+            if guard.armed {
+                if let Err(stop_err) = self.send_native(NATIVE_TYPE_CONTROL, 2).await {
+                    tracing::warn!("native shutdown cleanup rc:2 failed: {stop_err}");
                 }
-                if inner.state == SessionState::NativeCapturing(id.clone()) {
-                    inner.state = inner.idle_or_wake();
-                }
+                let mut inner = self.lock();
+                guard.rollback(&mut inner, Some(&err.message));
             }
             return Err(err);
         }
 
-        {
+        let snapshot = {
             let mut inner = self.lock();
-            if inner.state != SessionState::NativeCapturing(id.clone())
-                || inner.audio_owner != owner_id
-            {
-                self.release_audio(&mut inner, owner_id);
-                return Err(BridgeError::service_unavailable("native capture ended before start"));
-            }
             let weak = Arc::downgrade(self);
             let delay = self.duration_unit * duration as u32;
             let expected = id.clone();
@@ -121,8 +283,10 @@ impl SessionCoordinator {
                     let _ = me.stop_native_inner(Some(&expected), Some(owner_id), true).await;
                 }
             }));
-        }
-        Ok(self.native_snapshot())
+            guard.armed = false;
+            inner.native_json()
+        };
+        Ok(snapshot)
     }
 
     /// `POST /v1/assistant/native/stop`: `rc:2`, audio stop, back to wake-ready.
@@ -137,6 +301,18 @@ impl SessionCoordinator {
         from_timer: bool,
     ) -> Result<Value, BridgeError> {
         let _wire_guard = self.wire_op_lock.lock().await;
+        self.stop_native_locked(wake_id, expected_owner, from_timer, false).await
+    }
+
+    /// Stops an active native capture while the caller already holds `wire_op_lock`.
+    /// When `propagate_send_err` is true, cleans up local state/audio and returns any `rc:2` send error.
+    pub(super) async fn stop_native_locked(
+        &self,
+        wake_id: Option<&str>,
+        expected_owner: Option<u64>,
+        from_timer: bool,
+        propagate_send_err: bool,
+    ) -> Result<Value, BridgeError> {
         let stop_target = {
             let mut inner = self.lock();
             match inner.state.clone() {
@@ -148,6 +324,7 @@ impl SessionCoordinator {
                         return Ok(inner.native_json());
                     }
                     inner.clear_timer(from_timer);
+                    inner.native.capture_gen = inner.native.capture_gen.wrapping_add(1);
                     if !inner.native.start_sent {
                         if inner.native.capture_id.as_deref() == Some(cid.as_str()) {
                             inner.native.capture_id = None;
@@ -163,28 +340,21 @@ impl SessionCoordinator {
             }
         };
         if let Some((cid, owner_id)) = stop_target {
+            let mut guard = NativeStopGuard {
+                coordinator: self,
+                cid,
+                owner_id,
+                armed: true,
+            };
             let send_err = self.send_native(NATIVE_TYPE_CONTROL, 2).await.err();
-            let mut inner = self.lock();
-            if let Some(owner) = owner_id {
-                if inner.audio_owner == owner {
-                    if let Some(err) = send_err {
-                        inner.native.error = Some(err.message);
-                    }
-                    self.release_audio(&mut inner, owner);
-                    inner.native.start_sent = false;
-                    if inner.native.capture_id.as_deref() == Some(cid.as_str()) {
-                        inner.native.capture_id = None;
-                    }
-                    if inner.state == SessionState::Stopping {
-                        inner.state = inner.idle_or_wake();
-                    }
+            {
+                let mut inner = self.lock();
+                guard.finish(&mut inner, send_err.as_ref());
+            }
+            if propagate_send_err {
+                if let Some(err) = send_err {
+                    return Err(err);
                 }
-            } else if inner.state == SessionState::Stopping {
-                inner.native.start_sent = false;
-                if inner.native.capture_id.as_deref() == Some(cid.as_str()) {
-                    inner.native.capture_id = None;
-                }
-                inner.state = inner.idle_or_wake();
             }
         }
         Ok(self.native_snapshot())

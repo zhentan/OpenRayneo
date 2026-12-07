@@ -182,8 +182,13 @@ impl Inner {
     /// Detaches the active link, marks it lost, and broadcasts `ConnectionLost`
     /// while still holding `active` so a concurrent replacement connect cannot
     /// reorder its `early_inbound` ahead of generation N's loss event.
-    fn detach_for_interrupt(&self, reason: &str) -> Option<ActiveLink> {
+    fn detach_for_interrupt(&self, reason: &str, expected_gen: Option<u64>) -> Option<ActiveLink> {
         let mut active = self.active.lock().unwrap();
+        if let Some(expected) = expected_gen {
+            if active.as_ref().is_none_or(|link| link.generation != expected) {
+                return None;
+            }
+        }
         let link = active.take()?;
         {
             let mut diag = self.diag.lock().unwrap();
@@ -382,9 +387,28 @@ impl GlassesTransport for BleTransport {
     /// one-shot recovery burst, even before the first successful connect.
     /// The 60s steady-state retry stays gated on `has_ever_connected`.
     async fn interrupt_data_channel(&self) {
+        self.interrupt_inner(None).await;
+    }
+
+    async fn interrupt_data_channel_if_generation(&self, expected_gen: u64) {
+        self.interrupt_inner(Some(expected_gen)).await;
+    }
+
+    async fn suspend_recovery(&self) {
+        self.inner.supervisor.lock().unwrap().suspend();
+        self.inner.cancel.notify_waiters();
+    }
+
+    fn diagnostics(&self) -> TransportDiagnostics {
+        self.inner.snapshot()
+    }
+}
+
+impl BleTransport {
+    async fn interrupt_inner(&self, expected_gen: Option<u64>) {
         match self
             .inner
-            .detach_for_interrupt("Data channel interrupted for recovery")
+            .detach_for_interrupt("Data channel interrupted for recovery", expected_gen)
         {
             Some(link) => {
                 link.reader.abort();
@@ -398,18 +422,11 @@ impl GlassesTransport for BleTransport {
                     self.inner.spawn_recovery();
                 }
             }
-            None if !self.inner.is_suspended() => self.inner.spawn_recovery(),
+            None if expected_gen.is_none() && !self.inner.is_suspended() => {
+                self.inner.spawn_recovery();
+            }
             None => {}
         }
-    }
-
-    async fn suspend_recovery(&self) {
-        self.inner.supervisor.lock().unwrap().suspend();
-        self.inner.cancel.notify_waiters();
-    }
-
-    fn diagnostics(&self) -> TransportDiagnostics {
-        self.inner.snapshot()
     }
 }
 

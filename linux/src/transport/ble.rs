@@ -14,7 +14,7 @@ use crate::protocol::tlv::{
     TLV_ECDH_PUBLIC_KEY,
 };
 use crate::protocol::{PROTO_CAPABILITIES, PROTO_PAIRING};
-use crate::types::{now_unix_ms, BridgeError, InboundEvent, RemoteMessage};
+use crate::types::{next_receive_order, now_unix_ms, BridgeError, InboundEvent, RemoteMessage};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use std::pin::Pin;
@@ -130,6 +130,7 @@ impl BleProtocolProcessor {
 
     fn handle(&mut self, mut message: RemoteMessage, out: &mut ProcessorOutput) {
         message.received_at_ms = now_unix_ms();
+        message.received_order = next_receive_order();
         if message.is_ack {
             return;
         }

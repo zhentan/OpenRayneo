@@ -5,8 +5,11 @@
 //! ([`codec`]), protobuf/JSON envelopes ([`protobuf`]), `0x10` pairing TLV +
 //! SHA-256 auth ([`tlv`]), and v1 business messages ([`messages`]).
 
+pub mod captions;
 pub mod codec;
+pub mod launcher;
 pub mod messages;
+pub mod native;
 pub mod protobuf;
 pub mod tlv;
 
@@ -35,6 +38,8 @@ pub const PROTO_NATIVE_ASSISTANT: u8 = 0x0d;
 pub const PROTO_LAUNCHER: u8 = 0x0f;
 /// Connection pairing / authentication.
 pub const PROTO_PAIRING: u8 = 0x10;
+/// Live captions / fixed-width `20x5` display.
+pub const PROTO_CAPTIONS: u8 = 0x13;
 /// HUD notification.
 pub const PROTO_NOTIFICATION: u8 = 0x15;
 /// Live prompt (stereo Opus audio capture).

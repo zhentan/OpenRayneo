@@ -4,8 +4,11 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
+
+static RECEIVE_ORDER: AtomicU64 = AtomicU64::new(1);
 
 /// Current wall-clock time as Unix epoch milliseconds.
 pub fn now_unix_ms() -> u64 {
@@ -13,6 +16,12 @@ pub fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Strictly monotonic order token shared by inbound transport stamping and
+/// launcher request barriers so same-millisecond pushes never satisfy a newer GET.
+pub fn next_receive_order() -> u64 {
+    RECEIVE_ORDER.fetch_add(1, Ordering::SeqCst)
 }
 
 /// Unified HTTP-mapped error used across protocol, transport, audio, session, and HTTP layers.
@@ -91,6 +100,7 @@ pub struct RemoteMessage {
     pub sequence: u16,
     pub flags: u8,
     pub received_at_ms: u64,
+    pub received_order: u64,
     pub raw_payload: Vec<u8>,
     pub version: Option<u64>,
     pub message_type: Option<u64>,
@@ -216,6 +226,12 @@ pub trait GlassesTransport: Send + Sync {
     async fn send_frame(&self, frame: Vec<u8>) -> Result<(), BridgeError>;
     fn subscribe_inbound(&self) -> broadcast::Receiver<InboundEvent>;
     async fn interrupt_data_channel(&self);
+    /// Interrupts the data channel only while the active link matches `expected_gen`.
+    async fn interrupt_data_channel_if_generation(&self, expected_gen: u64) {
+        if self.diagnostics().connection_generation == expected_gen {
+            self.interrupt_data_channel().await;
+        }
+    }
     async fn suspend_recovery(&self);
     fn diagnostics(&self) -> TransportDiagnostics;
 }

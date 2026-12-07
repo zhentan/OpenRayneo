@@ -51,7 +51,7 @@ fn json_object(body: &[u8]) -> Result<Map<String, Value>, BridgeError> {
     }
     match serde_json::from_slice::<Value>(body) {
         Ok(Value::Object(object)) => Ok(object),
-        Ok(_) => Ok(Map::new()),
+        Ok(_) => Err(BridgeError::bad_request("JSON body must be an object")),
         Err(e) => Err(BridgeError::bad_request(format!("invalid JSON body: {e}"))),
     }
 }
@@ -182,7 +182,10 @@ async fn dispatch(c: &Arc<SessionCoordinator>, request: &Request) -> Result<(u16
         ("POST", "/v1/assistant/native/stop") => {
             (200, c.stop_native(optional_str(&body, "wakeID")?).await?)
         }
-        _ => return Err(BridgeError::not_found("route not found")),
+        _ => match super::v2_routes::dispatch_v2(c, request.method.as_str(), request.path.as_str(), &body).await {
+            Some(result) => return result,
+            None => return Err(BridgeError::not_found("route not found")),
+        },
     };
     Ok(response)
 }

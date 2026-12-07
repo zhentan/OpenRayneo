@@ -35,12 +35,22 @@ impl SessionCoordinator {
         let sid = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         let mut pending_tx = Some(tx);
+        enum Preempt {
+            None,
+            Alert,
+            Captions,
+        }
         loop {
-            let need_preempt = {
+            let preempt = {
                 let mut inner = self.lock();
+                if inner.shutting_down {
+                    return Err(BridgeError::service_unavailable("daemon is shutting down"));
+                }
                 match &inner.state {
-                    SessionState::PromptAlert(_) => true,
-                    SessionState::Stopping if inner.alert.sid.is_some() => true,
+                    SessionState::PromptAlert(_) => Preempt::Alert,
+                    SessionState::Stopping if inner.alert.sid.is_some() => Preempt::Alert,
+                    SessionState::Captions(_) => Preempt::Captions,
+                    SessionState::Stopping if inner.caption.sid.is_some() => Preempt::Captions,
                     SessionState::Idle | SessionState::NativeWakeReady(_) => {
                         if matches!(inner.state, SessionState::NativeWakeReady(_)) {
                             inner.invalidate_wake();
@@ -55,7 +65,7 @@ impl SessionCoordinator {
                             )),
                             ..VirtualMicData::default()
                         };
-                        false
+                        Preempt::None
                     }
                     _ => {
                         return Err(BridgeError::conflict(
@@ -64,10 +74,11 @@ impl SessionCoordinator {
                     }
                 }
             };
-            if !need_preempt {
-                break;
+            match preempt {
+                Preempt::None => break,
+                Preempt::Alert => self.preempt_prompt_alert().await,
+                Preempt::Captions => self.preempt_captions().await,
             }
-            self.preempt_prompt_alert().await;
             self.require_connected()?;
         }
 

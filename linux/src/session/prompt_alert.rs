@@ -152,6 +152,7 @@ impl SessionCoordinator {
                 SessionState::NativeCapturing(_) => {
                     PromptAction::Fallback("native capture active".into())
                 }
+                SessionState::Captions(_) => PromptAction::Fallback("captions active".into()),
                 SessionState::Stopping => PromptAction::Fallback("session stopping".into()),
             }
         };
@@ -178,6 +179,9 @@ impl SessionCoordinator {
         let (tx, mut rx) = oneshot::channel();
         let reserved = {
             let mut inner = self.lock();
+            if inner.shutting_down {
+                return Err(BridgeError::service_unavailable("daemon is shutting down"));
+            }
             if inner.state != SessionState::Idle {
                 None
             } else {
@@ -398,9 +402,29 @@ impl SessionCoordinator {
     }
 
     async fn send_exit_and_finish(&self, sid: &str, stop_gen: u64) {
+        struct PromptStopGuard<'a> {
+            coordinator: &'a SessionCoordinator,
+            sid: &'a str,
+            stop_gen: u64,
+            armed: bool,
+        }
+        impl Drop for PromptStopGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                self.coordinator.finish_prompt_stopping(self.sid, self.stop_gen);
+            }
+        }
+        let mut guard = PromptStopGuard { coordinator: self, sid, stop_gen, armed: true };
         if let Err(err) = self.send_prompt_exit(sid).await {
             tracing::warn!("prompt alert exit failed: {err}");
         }
+        self.finish_prompt_stopping(sid, stop_gen);
+        guard.armed = false;
+    }
+
+    fn finish_prompt_stopping(&self, sid: &str, stop_gen: u64) {
         let mut inner = self.lock();
         if inner.state == SessionState::Stopping
             && inner.alert.sid.as_deref() == Some(sid)
