@@ -19,6 +19,7 @@ for p in (str(TESTS_DIR), str(GLUE_DIR)):
 
 from test_desktop_glue import FakeClient, MockBridge, event, native  # noqa: E402
 import dictate_backends  # noqa: E402
+import rayneo_notify  # noqa: E402
 import rayneo_voice_agent  # noqa: E402
 import voice_agent_responder  # noqa: E402
 
@@ -119,10 +120,7 @@ class VoiceAgentUxTests(unittest.TestCase):
         agent.wait(5.0)
 
         asrs = [c for c in client.calls if c[0] == "post_native_asr"]
-        self.assertEqual(asrs, [
-            ("post_native_asr", "w1", "...", False),
-            ("post_native_asr", "w1", "ping", True),
-        ])
+        self.assertEqual(asrs, [("post_native_asr", "w1", "ping", True)])
 
         texts = [(text, is_final) for _, text, is_final in client.reply_events]
         # Sent Thinking... once, then non-overlapping deltas, then non-empty final tail "!".
@@ -220,11 +218,50 @@ class VoiceAgentUxTests(unittest.TestCase):
         self.assertEqual(client.exit_calls, [])
         self.assertEqual(len(agent.history), 1)
 
-        # Saying "bye" on next_round immediately dismisses via /exit and clears history.
+        # Saying "bye" on next_round immediately dismisses via /exit without premature stop_native.
+        stops_before = [c for c in client.calls if c[0] == "stop_native_assistant"]
         self.assertTrue(agent.start_turn(event(3, "next_round", "w3", rc=2)))
         agent.wait(5.0)
         self.assertEqual(client.exit_calls, ["w3"])
+        self.assertEqual([c for c in client.calls if c[0] == "stop_native_assistant"], stops_before)
         self.assertEqual(agent.history, [])
+
+    def test_voice_agent_marks_child_env_and_suppresses_self_notify_hooks(self):
+        env_responder = rayneo_voice_agent.AgentResponder(
+            [sys.executable, "-c", "import os; print(os.environ.get('OPENRAYNEO_VOICE_AGENT', ''))"],
+            timeout_s=5.0,
+        )
+        self.assertEqual(env_responder.respond("hi"), "1")
+
+        stream_env_responder = rayneo_voice_agent.AgentResponder(
+            [sys.executable, "-c",
+             "import json, os; print(json.dumps({'event':'result','result':{'response':os.environ.get('OPENRAYNEO_VOICE_AGENT','')}}))",
+             "--output-format", "stream-json"],
+            timeout_s=5.0,
+        )
+        self.assertEqual(stream_env_responder.respond("hi"), "1")
+
+        popen = mock.Mock()
+        cfg = {"primary_url": "http://127.0.0.1:1", "primary_token": "t",
+               "fallback_url": None, "fallback_token": None}
+        out = io.StringIO()
+        code = rayneo_notify.run_hook(
+            "antigravity", cfg, stdin=io.StringIO('{"lastUserInput":"hi"}'),
+            stdout=out, popen=popen, env={"OPENRAYNEO_VOICE_AGENT": "1"},
+        )
+        self.assertEqual((code, out.getvalue()), (0, "{}"))
+        popen.assert_not_called()
+
+        with mock.patch.object(rayneo_notify, "route_notification") as route:
+            for kind in ("claude", "codex"):
+                self.assertEqual(
+                    rayneo_notify.run_hook(
+                        kind, cfg, stdin=io.StringIO('{"last_assistant_message":"done"}'),
+                        stdout=io.StringIO(), popen=popen, env={"OPENRAYNEO_VOICE_AGENT": "1"},
+                    ),
+                    0,
+                )
+            route.assert_not_called()
 
     def test_dismiss_mode_and_empty_transcript_exit_native(self):
         client = StreamVoiceClient()

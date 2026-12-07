@@ -211,6 +211,12 @@ def _parse_stream_json_line(line: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _child_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["OPENRAYNEO_VOICE_AGENT"] = "1"
+    return env
+
+
 def _run_cancellable(
     argv: list[str], stdin_bytes: bytes | None, timeout_s: float,
     cancel_event: threading.Event, popen=subprocess.Popen,
@@ -220,7 +226,7 @@ def _run_cancellable(
             argv,
             stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            shell=False, start_new_session=True,
+            shell=False, start_new_session=True, env=_child_env(),
         )
     except OSError as error:
         raise AgentCommandError(f"failed to launch {argv[0]}: {error}") from None
@@ -260,7 +266,7 @@ def _run_stream_json(
             argv,
             stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            shell=False, start_new_session=True,
+            shell=False, start_new_session=True, env=_child_env(),
         )
     except OSError as error:
         raise AgentCommandError(f"failed to launch {argv[0]}: {error}") from None

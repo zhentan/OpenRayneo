@@ -300,29 +300,25 @@ class VoiceAgent:
         cancel_event: threading.Event, history_snapshot: list[tuple[str, str]],
     ) -> None:
         recorder = self.follow_up_recorder if kind == "next_round" else self.recorder
+        capture_stopped = False
         try:
             try:
-                try:
-                    pcm = _capture_pcm(recorder, stop_event)
-                finally:
-                    self._stop_native(wake_id)
+                pcm = _capture_pcm(recorder, stop_event)
             except Exception as error:
                 _log(f"recorder failed for {wake_id}: {error}")
+                capture_stopped = True
+                self._stop_native(wake_id)
                 self._post_error(wake_id, f"recorder failed: {error or type(error).__name__}", "", cancel_event)
                 return
             if cancel_event.is_set():
                 return
 
-            if self.show_thinking and pcm and kind != "next_round":
-                try:
-                    self.client.post_native_asr(wake_id, "...", final=False)
-                except BRIDGE_ERRORS:
-                    pass
-
             try:
                 transcript = _transcribe_pcm(self.transcriber, pcm).strip()
             except Exception as error:
                 _log(f"transcription failed for {wake_id}: {error}")
+                capture_stopped = True
+                self._stop_native(wake_id)
                 self._post_error(wake_id, f"transcription failed: {error or type(error).__name__}", "", cancel_event)
                 return
             if cancel_event.is_set():
@@ -330,6 +326,7 @@ class VoiceAgent:
             if not transcript:
                 if self.dismiss_on_empty and kind != "next_round":
                     _log(f"no speech on {kind}; closing native assistant")
+                    capture_stopped = True
                     self._exit_native(wake_id)
                 return
             self.last_transcript = transcript
@@ -339,8 +336,11 @@ class VoiceAgent:
                 with self._lock:
                     self._history.clear()
                     self._last_turn_at = None
+                capture_stopped = True
                 self._exit_native(wake_id)
                 return
+            capture_stopped = True
+            self._stop_native(wake_id)
 
             try:
                 self.client.post_native_asr(wake_id, transcript, final=True)
@@ -427,6 +427,8 @@ class VoiceAgent:
         except Exception as error:
             _log(f"voice turn failed: {error}")
         finally:
+            if not capture_stopped:
+                self._stop_native(wake_id)
             with self._lock:
                 if self._wake_id == wake_id:
                     self._wake_id = None

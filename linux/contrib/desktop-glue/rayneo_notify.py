@@ -452,8 +452,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_hook(kind: str, config: dict, stdin=None, stdout=None, popen=subprocess.Popen) -> int:
+def run_hook(
+    kind: str, config: dict, stdin=None, stdout=None, popen=subprocess.Popen,
+    env: dict | None = None,
+) -> int:
     stdout = sys.stdout if stdout is None else stdout
+    active_env = os.environ if env is None else env
+    if active_env.get("OPENRAYNEO_VOICE_AGENT") == "1":
+        if kind == "antigravity":
+            stdout.write("{}")
+            stdout.flush()
+        return 0
     payload = read_hook_stdin(stdin)
     try:
         notice = parse_hook_payload(kind, payload)
