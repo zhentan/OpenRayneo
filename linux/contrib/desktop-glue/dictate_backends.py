@@ -152,9 +152,11 @@ class PipeWireRecorder:
 
     def __init__(self, target: str = CHANNEL1_NODE, rate: int = SAMPLE_RATE,
                  silence_rms: float = 0.01, silence_s: float = 1.2, max_s: float = 120.0,
-                 backend: str | None = None, popen=subprocess.Popen):
+                 no_speech_s: float | None = None, backend: str | None = None,
+                 popen=subprocess.Popen):
         self.target, self.rate = target, rate
         self.silence_rms, self.silence_s, self.max_s = silence_rms, silence_s, max_s
+        self.no_speech_s = no_speech_s
         self.backend = backend or ("pw-record" if shutil.which("pw-record") else "parecord")
         self.popen = popen
 
@@ -169,8 +171,12 @@ class PipeWireRecorder:
                       stop_event: threading.Event) -> bytes:
         chunk_bytes = int(self.rate * 0.1) * 2  # 100 ms
         captured = bytearray()
-        heard_speech, silent_for, started = False, 0.0, time.monotonic()
+        heard_speech, silent_for, pre_speech_s = False, 0.0, 0.0
+        started = time.monotonic()
         while not stop_event.is_set() and time.monotonic() - started < self.max_s:
+            if not heard_speech and self.no_speech_s is not None:
+                if time.monotonic() - started >= self.no_speech_s:
+                    return b""
             chunk = read(chunk_bytes)
             if chunk is None:  # no PCM within the poll window; re-check stop/max
                 continue
@@ -184,12 +190,24 @@ class PipeWireRecorder:
                 silent_for += seconds
                 if silent_for >= self.silence_s:
                     break
+            elif self.no_speech_s is not None:
+                pre_speech_s += seconds
+                if pre_speech_s >= self.no_speech_s or time.monotonic() - started >= self.no_speech_s:
+                    return b""
         return bytes(captured[: len(captured) - len(captured) % 2])
 
     def record(self, stop_event: threading.Event) -> bytes:
         proc = self.popen(self.command(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
-            return self.record_stream(pipe_reader(proc.stdout), stop_event)
+            pcm = self.record_stream(pipe_reader(proc.stdout), stop_event)
+            if not pcm and not stop_event.is_set():
+                try:
+                    rc = proc.wait(timeout=0.05)
+                except subprocess.TimeoutExpired:
+                    rc = None
+                if isinstance(rc, int) and rc != 0:
+                    raise RuntimeError(f"{self.backend} exited with status {rc}")
+            return pcm
         finally:
             stop_process(proc)
             if proc.stdout is not None:

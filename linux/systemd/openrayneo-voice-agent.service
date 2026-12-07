@@ -1,0 +1,26 @@
+# OpenRayneo Linux native voice agent (systemd user unit).
+# Handles Smart Crown / "Hey RayNeo" (0x0d) -> Whisper ASR echo -> coding agent -> scrollable reply.
+# If you also run rayneo_dictate.py --daemon for hotkey PTT, pass --crown-mode off
+# (or set OPENRAYNEO_CROWN_MODE=off) so only this service polls 0x0d Smart Crown events.
+# Install:
+#   mkdir -p ~/.local/share/openrayneo/desktop-glue ~/.config/systemd/user
+#   cp linux/contrib/desktop-glue/{dictate_backends,rayneo_dictate,voice_agent_responder,rayneo_voice_agent}.py \
+#      ~/.local/share/openrayneo/desktop-glue/
+#   cp linux/systemd/openrayneo-voice-agent.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now openrayneo-voice-agent
+[Unit]
+Description=OpenRayneo native voice agent for RayNeo iO glasses
+After=openrayneo-linux.service pipewire.service
+Wants=openrayneo-linux.service pipewire.service
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env uv run --no-project --with faster-whisper --with nvidia-cublas-cu12 --with nvidia-cudnn-cu12 python %h/.local/share/openrayneo/desktop-glue/rayneo_voice_agent.py --preset agy
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

@@ -56,6 +56,7 @@ import socket
 import sys
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Callable
@@ -71,10 +72,12 @@ from dictate_backends import (  # noqa: E402,F401  (re-exported public API)
 )
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8765"
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_TIMEOUT_S = 8.0  # > bridge 5 s glasses accept window + decoder setup/BLE write
 POLL_INTERVAL_S = 0.25
 CONTROL_CLIENT_TIMEOUT_S = 1.0
 CROWN_ROUND_KINDS = ("wake", "next_round")
+CROWN_MODES = ("dictate", "off")
 
 HELP_EPILOG = "Triggers:" + __doc__.split("\nTriggers:", 1)[1]
 
@@ -109,6 +112,23 @@ def build_loopback_opener() -> urllib.request.OpenerDirector:
 _OPENER = build_loopback_opener()
 
 
+def validate_loopback_url(url: str) -> str:
+    """Validate ``url`` is ``http://`` on loopback with no userinfo, query, fragment, or path."""
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "http" or host not in LOOPBACK_HOSTS:
+        raise ValueError(f"bridge URL must use http:// on a loopback host, got {url!r}")
+    if (parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment or "?" in url or "#" in url):
+        raise ValueError(f"bridge URL must not contain credentials, query, or fragment: {url!r}")
+    if parsed.path not in ("", "/"):
+        raise ValueError(f"bridge URL must not contain a base path: {url!r}")
+    port = parsed.port  # raises ValueError on malformed or out-of-range port
+    if port == 0:
+        raise ValueError(f"bridge URL port must be in 1..65535: {url!r}")
+    return url.rstrip("/")
+
+
 def config_dir(env: dict | None = None) -> Path:
     """``$XDG_CONFIG_HOME/openrayneo``, else ``~/.config/openrayneo`` (as the daemon)."""
     env = os.environ if env is None else env
@@ -130,7 +150,7 @@ class BridgeClient:
 
     def __init__(self, base_url: str = DEFAULT_BASE_URL, token: str = "",
                  timeout_s: float = DEFAULT_TIMEOUT_S):
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_loopback_url(base_url)
         self.token = token
         self.timeout_s = timeout_s
 
@@ -445,10 +465,15 @@ def send_control(command: str, path: str, timeout_s: float = 2 * DEFAULT_TIMEOUT
 
 
 def run_daemon(dictator: Dictator, client: BridgeClient, socket_path: str,
-               stop: threading.Event | None = None, interval_s: float = POLL_INTERVAL_S):
+               stop: threading.Event | None = None, interval_s: float = POLL_INTERVAL_S,
+               crown_mode: str = "dictate"):
     stop = stop or threading.Event()
     threading.Thread(target=serve_control, args=(dictator, socket_path, None, stop),
                      name="rayneo-control", daemon=True).start()
+    if crown_mode == "off":
+        while not stop.is_set():
+            stop.wait(1.0)
+        return
 
     def on_wake(event: dict) -> bool:
         """Start a Crown capture; ``False`` (busy) makes the poller retry next tick."""
@@ -483,7 +508,13 @@ def _read_token(env: dict | None = None) -> str:
     return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _default_crown_mode(env: dict | None = None) -> str:
+    env = os.environ if env is None else env
+    return (env.get("OPENRAYNEO_CROWN_MODE") or "dictate").strip().lower()
+
+
+def build_parser(env: dict | None = None) -> argparse.ArgumentParser:
+    env = os.environ if env is None else env
     parser = argparse.ArgumentParser(
         prog="rayneo_dictate.py",
         description="RayNeo iO push-to-talk / Smart Crown dictation into the focused Wayland window.",
@@ -492,9 +523,13 @@ def build_parser() -> argparse.ArgumentParser:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--daemon", action="store_true", help="run Crown poller + PTT control socket")
     mode.add_argument("--toggle-ptt", action="store_true", help="toggle push-to-talk (hotkey)")
-    parser.add_argument("--base-url", default=os.environ.get("OPENRAYNEO_PRIMARY_URL", DEFAULT_BASE_URL))
+    parser.add_argument("--base-url", default=env.get("OPENRAYNEO_PRIMARY_URL", DEFAULT_BASE_URL))
     parser.add_argument("--socket", default=default_socket_path())
     parser.add_argument("--language", default="en-US", help="glasses session language")
+    parser.add_argument(
+        "--crown-mode", choices=CROWN_MODES, default=_default_crown_mode(env),
+        help="Smart Crown handling in --daemon mode: dictate or off (env: OPENRAYNEO_CROWN_MODE)",
+    )
     for flag, default in (("--model", "large-v3-turbo"), ("--device", "cuda"),
                           ("--compute-type", "float16")):
         parser.add_argument(flag, default=default)
@@ -505,14 +540,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.crown_mode not in CROWN_MODES:
+        parser.error(f"invalid OPENRAYNEO_CROWN_MODE {args.crown_mode!r}; expected dictate or off")
     if args.toggle_ptt and os.path.exists(args.socket):
         try:
             print(send_control("toggle", args.socket))
             return 0
         except OSError as error:
             _log(f"daemon socket unusable ({error}); running one-shot capture")
-    client = BridgeClient(args.base_url, _read_token())
+    try:
+        client = BridgeClient(args.base_url, _read_token())
+    except ValueError as error:
+        parser.error(str(error))
     transcriber = WhisperTranscriber(args.model, args.device, args.compute_type,
                                      args.whisper_language or None)
     dictator = Dictator(client, PipeWireRecorder(silence_s=args.silence_s), transcriber,
@@ -520,9 +561,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.daemon:
         if not args.no_preload:
             transcriber.preload()
-        _log(f"daemon ready (socket {args.socket}, bridge {args.base_url})")
+        _log(f"daemon ready (socket {args.socket}, bridge {args.base_url}, crown {args.crown_mode})")
         try:
-            run_daemon(dictator, client, args.socket)
+            run_daemon(dictator, client, args.socket, crown_mode=args.crown_mode)
         except KeyboardInterrupt:
             dictator.stop()
         return 0

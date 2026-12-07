@@ -1,0 +1,266 @@
+"""Hermetic tests for voice agent UX: single Thinking cue, incremental deltas, hold mode, TTL, no-speech."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+TESTS_DIR = Path(__file__).resolve().parent
+GLUE_DIR = TESTS_DIR.parent
+for p in (str(TESTS_DIR), str(GLUE_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from test_desktop_glue import FakeClient, MockBridge, event, native  # noqa: E402
+import dictate_backends  # noqa: E402
+import rayneo_voice_agent  # noqa: E402
+import voice_agent_responder  # noqa: E402
+
+
+class StreamVoiceClient(FakeClient):
+    def __init__(self, snapshots=()):
+        super().__init__(snapshots or [native()])
+        self.reply_events: list[tuple[str, str, bool]] = []
+        self.exit_calls: list[str | None] = []
+
+    def post_native_asr(self, wake_id, text, final=True):
+        self.calls.append(("post_native_asr", wake_id, text, final))
+        return {"sent": "asr", "wakeID": wake_id, "visible": "unverified"}
+
+    def post_native_reply(self, wake_id, text, query="", final=True):
+        self.calls.append(("post_native_reply", wake_id, text, query, final))
+        self.reply_events.append((wake_id, text, final))
+        return {"sent": "reply", "wakeID": wake_id, "sid": wake_id, "visible": "unverified"}
+
+    def exit_native(self, wake_id=None):
+        self.calls.append(("exit_native", wake_id))
+        self.exit_calls.append(wake_id)
+        return {"sent": "exit", "wakeID": wake_id, "wasActive": True}
+
+
+class VoiceAgentUxTests(unittest.TestCase):
+    def setUp(self):
+        self.servers = []
+
+    def tearDown(self):
+        for server in self.servers:
+            server.close()
+
+    def test_no_speech_timeout_returns_empty_on_silent_pcm_and_none_polls(self):
+        quiet = b"\x00\x00" * 1600  # 100 ms
+        chunks = [quiet] * 10
+        recorder = dictate_backends.PipeWireRecorder(silence_s=0.3, no_speech_s=0.3, backend="pw-record")
+        pcm = recorder.record_stream(lambda _n: chunks.pop(0) if chunks else b"", threading.Event())
+        self.assertEqual(pcm, b"")
+        self.assertEqual(len(chunks), 7, "should stop at 300ms of pre-speech silence")
+
+        wall_recorder = dictate_backends.PipeWireRecorder(silence_s=0.3, no_speech_s=0.12, backend="pw-record")
+        started = time.monotonic()
+        pcm2 = wall_recorder.record_stream(lambda _n: (time.sleep(0.03), None)[1], threading.Event())
+        self.assertEqual(pcm2, b"")
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_dismiss_phrases_and_single_thinking_text(self):
+        self.assertEqual(voice_agent_responder.THINKING_TEXT, "Thinking...\n")
+        for phrase in ("bye", "Bye!", "  close. ", "dismiss", "Never mind!", "exit", "cancel", "stop", "done"):
+            self.assertTrue(rayneo_voice_agent.is_dismiss_phrase(phrase), phrase)
+        for non_phrase in ("don't close this PR", "stop the docker container", "what time is it"):
+            self.assertFalse(rayneo_voice_agent.is_dismiss_phrase(non_phrase), non_phrase)
+
+    def test_stream_json_emits_deltas_and_preserves_stdout_error_on_nonzero(self):
+        stream_script = (
+            "import json, sys, time\n"
+            "for chunk in ('Hello ', 'world', '!'):\n"
+            "    print(json.dumps({'event': 'step_update', 'step_update': "
+            "{'step_type': 'agent_response', 'text_delta': chunk}}), flush=True)\n"
+            "    time.sleep(0.02)\n"
+            "print(json.dumps({'event': 'result', 'result': {'response': 'Hello world!'}}), flush=True)\n"
+        )
+        deltas: list[str] = []
+        responder = rayneo_voice_agent.AgentResponder(
+            [sys.executable, "-c", stream_script, "--output-format", "stream-json"], timeout_s=5.0,
+        )
+        answer = responder.respond("hi", on_delta=deltas.append)
+        self.assertEqual(answer, "Hello world!")
+        self.assertEqual(deltas, ["Hello ", "Hello world", "Hello world!"])
+
+        err_responder = rayneo_voice_agent.AgentResponder(
+            [sys.executable, "-c", "import sys; print('auth expired'); sys.exit(1)",
+             "--output-format=stream-json"],
+            timeout_s=5.0,
+        )
+        with self.assertRaisesRegex(rayneo_voice_agent.AgentCommandError, "exited 1: auth expired"):
+            err_responder.respond("hi")
+
+    def test_single_thinking_cue_and_non_duplicating_incremental_deltas(self):
+        client = StreamVoiceClient()
+        clock = [10.0]
+
+        def streaming_responder(prompt, _cancel, on_delta=None):
+            clock[0] += 1.0
+            on_delta("Hello ")
+            clock[0] += 0.1  # inside throttle window -> suppressed
+            on_delta("Hello brave ")
+            clock[0] += 0.5  # past throttle window -> sends incremental delta only
+            on_delta("Hello brave world!")
+            return "Hello brave world!"
+
+        agent = rayneo_voice_agent.VoiceAgent(
+            client, lambda _s: b"\x10\x00" * 4000, lambda _p: "ping", streaming_responder,
+            show_thinking=True, stream_replies=True, monotonic=lambda: clock[0],
+        )
+        self.assertTrue(agent.start_turn(event(1, "wake", "w1", rc=2)))
+        agent.wait(5.0)
+
+        asrs = [c for c in client.calls if c[0] == "post_native_asr"]
+        self.assertEqual(asrs, [
+            ("post_native_asr", "w1", "...", False),
+            ("post_native_asr", "w1", "ping", True),
+        ])
+
+        texts = [(text, is_final) for _, text, is_final in client.reply_events]
+        # Sent Thinking... once, then non-overlapping deltas, then non-empty final tail "!".
+        self.assertEqual(texts[0], ("Thinking...\n", False))
+        self.assertEqual([t for t, _ in texts].count("Thinking...\n"), 1)
+        self.assertTrue(all(len(t) > 0 for t, _ in texts), "all chunks must be non-empty for HTTP 400 contract")
+        self.assertTrue(texts[-1][1])
+        self.assertFalse(any(f for _, f in texts[:-1]))
+        # Concatenating all appended 0x0d type=32 chunks yields Thinking...\n + exact answer with zero duplication.
+        rendered = "".join(t for t, _ in texts)
+        self.assertEqual(rendered, "Thinking...\nHello brave world!")
+        # History stores the full answer, not just the final tail chunk.
+        self.assertEqual(agent.last_reply, "Hello brave world!")
+        self.assertEqual(agent.history, [("ping", "Hello brave world!")])
+
+    def test_hold_mode_keeps_display_on_next_round_and_ttl_carries_history_until_voice_dismiss(self):
+        bridge = MockBridge({
+            ("POST", "/v1/assistant/native/start"): (200, native(active=True, capturing=True, wake_id="w1"), 0),
+            ("POST", "/v1/assistant/native/stop"): (200, native(active=True, wake_id="w1"), 0),
+            ("POST", "/v1/assistant/native/asr"): (202, {"sent": "asr", "wakeID": "w1", "visible": "unverified"}, 0),
+            ("POST", "/v1/assistant/native/reply"): (202, {"sent": "reply", "wakeID": "w1", "sid": "w1", "visible": "unverified"}, 0),
+            ("POST", "/v1/assistant/native/exit"): (200, {"sent": "exit", "wakeID": "w4", "wasActive": True}, 0),
+        })
+        self.servers.append(bridge)
+        client = rayneo_voice_agent.VoiceBridgeClient(bridge.url, token="tok", timeout_s=2.0)
+        clock = [100.0]
+        prompts: list[str] = []
+        transcripts = iter(["turn one", "follow up", "bye", "fresh turn"])
+
+        agent = rayneo_voice_agent.VoiceAgent(
+            client, lambda _s: b"\x10\x00" * 4000, lambda _p: next(transcripts),
+            lambda p, _c: (prompts.append(p), f"ans {len(prompts)}")[1],
+            next_round_mode="hold", history_ttl_s=120.0, enable_voice_dismiss=True,
+            monotonic=lambda: clock[0],
+        )
+
+        # Turn 1 via Hey RayNeo wake.
+        self.assertTrue(agent.start_turn(event(1, "wake", "w1", rc=2)))
+        agent.wait(5.0)
+        self.assertEqual(prompts, ["turn one"])
+
+        # Automatic Strix OS type=11 next_round in hold mode neither exits nor starts capture.
+        starts_before = len(bridge.posts("/v1/assistant/native/start"))
+        self.assertTrue(agent.start_turn(event(2, "next_round", "w2", rc=2)))
+        self.assertEqual(bridge.posts("/v1/assistant/native/exit"), [])
+        self.assertEqual(len(bridge.posts("/v1/assistant/native/start")), starts_before)
+
+        # Follow-up Hey RayNeo within 120s retains rolling history.
+        clock[0] = 150.0
+        self.assertTrue(agent.start_turn(event(3, "wake", "w3", rc=2)))
+        agent.wait(5.0)
+        self.assertIn("User: turn one", prompts[1])
+        self.assertIn("Assistant: ans 1", prompts[1])
+        self.assertIn("User: follow up", prompts[1])
+
+        # Saying "bye" dismisses via /exit AND clears history so next conversation starts fresh.
+        clock[0] = 170.0
+        self.assertTrue(agent.start_turn(event(4, "wake", "w4", rc=2)))
+        agent.wait(5.0)
+        self.assertEqual([p["json"] for p in bridge.posts("/v1/assistant/native/exit")], [{"wakeID": "w4"}])
+        self.assertEqual(agent.history, [])
+
+        # Next wake right after "bye" starts with empty history.
+        clock[0] = 180.0
+        self.assertTrue(agent.start_turn(event(5, "wake", "w5", rc=2)))
+        agent.wait(5.0)
+        self.assertEqual(prompts[2], "fresh turn")
+
+    def test_follow_up_next_round_uses_follow_up_recorder_and_bye_dismisses_and_clears_history(self):
+        client = StreamVoiceClient()
+        used_recorders: list[str] = []
+        prompts: list[str] = []
+        transcripts = iter(["turn one", "", "bye"])
+
+        agent = rayneo_voice_agent.VoiceAgent(
+            client,
+            lambda _s: (used_recorders.append("wake"), b"\x10\x00" * 4000)[1],
+            lambda _p: next(transcripts),
+            lambda p, _c: (prompts.append(p), f"ans {len(prompts)}")[1],
+            next_round_mode="follow-up", history_ttl_s=600.0,
+            dismiss_on_empty=True, enable_voice_dismiss=True,
+            follow_up_recorder=lambda _s: (used_recorders.append("follow-up"), b"\x10\x00" * 4000)[1],
+        )
+
+        # Turn 1 via wake uses wake recorder.
+        self.assertTrue(agent.start_turn(event(1, "wake", "w1", rc=2)))
+        agent.wait(5.0)
+        self.assertEqual(used_recorders, ["wake"])
+        self.assertEqual(len(agent.history), 1)
+
+        # Silent next_round uses follow_up_recorder and does NOT dismiss or wipe history.
+        self.assertTrue(agent.start_turn(event(2, "next_round", "w2", rc=2)))
+        agent.wait(5.0)
+        self.assertEqual(used_recorders, ["wake", "follow-up"])
+        self.assertEqual(client.exit_calls, [])
+        self.assertEqual(len(agent.history), 1)
+
+        # Saying "bye" on next_round immediately dismisses via /exit and clears history.
+        self.assertTrue(agent.start_turn(event(3, "next_round", "w3", rc=2)))
+        agent.wait(5.0)
+        self.assertEqual(client.exit_calls, ["w3"])
+        self.assertEqual(agent.history, [])
+
+    def test_dismiss_mode_and_empty_transcript_exit_native(self):
+        client = StreamVoiceClient()
+        agent = rayneo_voice_agent.VoiceAgent(
+            client, lambda _s: b"\x10\x00" * 4000, lambda _p: "   ", mock.Mock(return_value="bad"),
+            next_round_mode="dismiss", dismiss_on_empty=True,
+        )
+        self.assertTrue(agent.start_turn(event(1, "next_round", "w-nr", rc=2)))
+        self.assertEqual(client.exit_calls, ["w-nr"])
+
+        self.assertTrue(agent.start_turn(event(2, "wake", "w-empty", rc=2)))
+        agent.wait(5.0)
+        self.assertEqual(client.exit_calls, ["w-nr", "w-empty"])
+        self.assertEqual(client.reply_events, [])
+
+    def test_cli_ux_defaults_and_negative_flag_validation(self):
+        args = rayneo_voice_agent.build_parser(env={}).parse_args([])
+        self.assertEqual(args.preset, "agy")
+        self.assertEqual(args.next_round_mode, "follow-up")
+        self.assertEqual(args.history_ttl_s, 600.0)
+        self.assertEqual(args.no_speech_s, 6.0)
+        self.assertEqual(args.silence_s, 0.7)
+        self.assertFalse(args.no_thinking)
+        self.assertFalse(args.no_stream)
+        self.assertIn("smart glasses HUD", args.system_prompt)
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            for bad in (
+                ["--history-ttl-s", "-1", "--no-preload"],
+                ["--no-speech-s", "nan", "--no-preload"],
+                ["--no-speech-s", "-0.5", "--no-preload"],
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    rayneo_voice_agent.main(bad)
+                self.assertEqual(ctx.exception.code, 2, bad)
+
+
+if __name__ == "__main__":
+    unittest.main()
