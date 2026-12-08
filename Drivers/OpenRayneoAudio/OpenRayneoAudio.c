@@ -25,7 +25,8 @@ enum {
     kSinkDevice2  = 8,
     kSinkStream2  = 9,
     kDeviceCount  = 4,
-    kClockDomainID = 0x4F524E41 // 'ORNA'
+    kClockDomainID = 0x4F524E41, // 'ORNA'
+    kOpenRayneoPropertyClientState = 0x4F524353 // 'ORCS'
 };
 
 static const double kRate = (double)kOpenRayneoSampleRate;
@@ -47,32 +48,20 @@ static _Atomic uint32_t gReferences = 1;
 static AudioServerPlugInHostRef gHost;
 static OpenRayneoTimebase gTimebase;
 static uint64_t gEpochTicks;
+static uint64_t gDriverEpoch;
+static OpenRayneoClientCounter gPrimaryCounter;
 static AudioServerPlugInDriverInterface gInterface;
 static AudioServerPlugInDriverInterface *gInterfacePointer = &gInterface;
 static AudioServerPlugInDriverRef gDriver = &gInterfacePointer;
 
-static Boolean isInputDevice(AudioObjectID object) {
-    return object == kInputDevice1 || object == kInputDevice2;
-}
-static Boolean isSinkDevice(AudioObjectID object) {
-    return object == kSinkDevice1 || object == kSinkDevice2;
-}
-static Boolean isDevice(AudioObjectID object) {
-    return isInputDevice(object) || isSinkDevice(object);
-}
-static Boolean isInputStream(AudioObjectID object) {
-    return object == kInputStream1 || object == kInputStream2;
-}
-static Boolean isSinkStream(AudioObjectID object) {
-    return object == kSinkStream1 || object == kSinkStream2;
-}
-static Boolean isStream(AudioObjectID object) {
-    return isInputStream(object) || isSinkStream(object);
-}
-static int channelIndex(AudioObjectID object) {
-    if (object >= kInputDevice1 && object <= kSinkStream1) return 0;
-    if (object >= kInputDevice2 && object <= kSinkStream2) return 1;
-    return -1;
+static Boolean isInputDevice(AudioObjectID o) { return o == kInputDevice1 || o == kInputDevice2; }
+static Boolean isSinkDevice(AudioObjectID o) { return o == kSinkDevice1 || o == kSinkDevice2; }
+static Boolean isDevice(AudioObjectID o) { return isInputDevice(o) || isSinkDevice(o); }
+static Boolean isInputStream(AudioObjectID o) { return o == kInputStream1 || o == kInputStream2; }
+static Boolean isSinkStream(AudioObjectID o) { return o == kSinkStream1 || o == kSinkStream2; }
+static Boolean isStream(AudioObjectID o) { return isInputStream(o) || isSinkStream(o); }
+static int channelIndex(AudioObjectID o) {
+    return (o >= kInputDevice1 && o <= kSinkStream1) ? 0 : (o >= kInputDevice2 && o <= kSinkStream2) ? 1 : -1;
 }
 static int deviceSlotIndex(AudioObjectID device) {
     switch (device) {
@@ -118,7 +107,7 @@ static CFStringRef deviceUID(AudioObjectID device) {
 static CFStringRef objectName(AudioObjectID object) {
     switch (object) {
         case kAudioObjectPlugInObject: return CFSTR("OpenRayneo Audio");
-        case kInputDevice1:            return CFSTR("OpenRayneo Microphone Channel 1");
+        case kInputDevice1:            return CFSTR("OpenRayneo iO Microphone");
         case kInputDevice2:            return CFSTR("OpenRayneo Microphone Channel 2");
         case kSinkDevice1:             return CFSTR("OpenRayneo Audio Sink Channel 1");
         case kSinkDevice2:             return CFSTR("OpenRayneo Audio Sink Channel 2");
@@ -163,6 +152,10 @@ static OSStatus initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
         .sampleRate = (uint32_t)kOpenRayneoSampleRate
     };
     gEpochTicks = mach_absolute_time();
+    gDriverEpoch = gEpochTicks ? gEpochTicks : 1ULL;
+    pthread_mutex_lock(&gStateLock);
+    openrayneo_counter_init(&gPrimaryCounter, gDriverEpoch);
+    pthread_mutex_unlock(&gStateLock);
     for (int ch = 0; ch < 2; ch++) {
         openRayneoRingClear(gChannels[ch].slots);
     }
@@ -232,6 +225,7 @@ static Boolean hasProperty(AudioServerPlugInDriverRef driver, AudioObjectID obje
             case kAudioDevicePropertyIsHidden:
             case kAudioDevicePropertyZeroTimeStampPeriod:
             case kAudioDevicePropertyClockIsStable: return true;
+            case kOpenRayneoPropertyClientState: return object == kInputDevice1 && address->mScope == kAudioObjectPropertyScopeGlobal;
         }
     } else if (isStream(object)) {
         switch (address->mSelector) {
@@ -306,8 +300,11 @@ static OSStatus propertySize(AudioServerPlugInDriverRef driver, AudioObjectID ob
             break;
         }
         case kAudioDevicePropertyRelatedDevices: *size = sizeof(AudioObjectID); break;
-        case kAudioObjectPropertyControlList:
         case kAudioObjectPropertyCustomPropertyInfoList:
+            *size = object == kInputDevice1 ? sizeof(AudioServerPlugInCustomPropertyInfo) : 0;
+            break;
+        case kOpenRayneoPropertyClientState: *size = sizeof(CFDictionaryRef); break;
+        case kAudioObjectPropertyControlList:
         case kAudioPlugInPropertyBoxList:
         case kAudioPlugInPropertyClockDeviceList: *size = 0; break;
         case kAudioDevicePropertyNominalSampleRate: *size = sizeof(Float64); break;
@@ -380,11 +377,34 @@ static OSStatus getProperty(AudioServerPlugInDriverRef driver, AudioObjectID obj
             break;
         }
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:
-            value = isInputDevice(object) && address->mScope == kAudioObjectPropertyScopeInput;
+            value = object == kInputDevice1 && address->mScope == kAudioObjectPropertyScopeInput;
             break;
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
         case kAudioDevicePropertySafetyOffset: value = 0; break;
-        case kAudioDevicePropertyIsHidden: value = isSinkDevice(object) ? 1 : 0; break;
+        case kAudioDevicePropertyIsHidden: value = (isSinkDevice(object) || object == kInputDevice2) ? 1 : 0; break;
+        case kAudioObjectPropertyCustomPropertyInfoList:
+            *(AudioServerPlugInCustomPropertyInfo *)output = (AudioServerPlugInCustomPropertyInfo){
+                .mSelector = kOpenRayneoPropertyClientState,
+                .mPropertyDataType = kAudioServerPlugInCustomPropertyDataTypeCFPropertyList,
+                .mQualifierDataType = kAudioServerPlugInCustomPropertyDataTypeNone
+            };
+            return noErr;
+        case kOpenRayneoPropertyClientState: {
+            pthread_mutex_lock(&gStateLock);
+            OpenRayneoClientCounter s = gPrimaryCounter;
+            pthread_mutex_unlock(&gStateLock);
+            CFStringRef k[5] = { CFSTR("runningClients"), CFSTR("zeroCrossings"), CFSTR("driverEpoch"), CFSTR("intervalStartTicks"), CFSTR("stateSeq") };
+            int64_t r[5] = { (int64_t)s.runningClients, (int64_t)s.zeroCrossings, (int64_t)s.driverEpoch, (int64_t)s.intervalStartTicks, (int64_t)s.stateSeq };
+            CFNumberRef v[5] = { 0 };
+            Boolean ok = true;
+            for (int i = 0; i < 5; i++) { v[i] = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &r[i]); if (!v[i]) ok = false; }
+            CFDictionaryRef dict = ok ? CFDictionaryCreate(kCFAllocatorDefault, (const void **)k, (const void **)v, 5,
+                &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+            for (int i = 0; i < 5; i++) { if (v[i]) CFRelease(v[i]); }
+            if (!dict) return kAudioHardwareUnspecifiedError;
+            *(CFDictionaryRef *)output = dict;
+            return noErr;
+        }
         // kAudioStreamPropertyLatency shares the same FourCC ('ltnc') as kAudioDevicePropertyLatency;
         // stream objects return false for isInputDevice(object) and therefore report 0 latency.
         case kAudioDevicePropertyLatency:
@@ -439,22 +459,34 @@ static OSStatus setProperty(AudioServerPlugInDriverRef driver, AudioObjectID obj
         ? noErr : kAudioHardwareIllegalOperationError;
 }
 
+static void notifyPrimaryClientState(void) {
+    if (!gHost || !gHost->PropertiesChanged) return;
+    const AudioObjectPropertyAddress addrs[2] = {
+        { kOpenRayneoPropertyClientState, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        { kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain }
+    };
+    gHost->PropertiesChanged(gHost, kInputDevice1, 2, addrs);
+}
+
 static OSStatus startIO(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client) {
     int slot = deviceSlotIndex(device);
     int ch = channelIndex(device);
     if (slot < 0 || ch < 0) return kAudioHardwareBadObjectError;
     DeviceClock *dev = &gDevices[slot];
     pthread_mutex_lock(&gStateLock);
+    uint64_t nowTicks = mach_absolute_time();
     if (atomic_load_explicit(&dev->runningClients, memory_order_relaxed) == 0) {
         if (isSinkDevice(device)) {
             openRayneoRingClear(gChannels[ch].slots);
         }
-        uint64_t base = openRayneoAlignBaseFrame(gEpochTicks, mach_absolute_time(), gTimebase);
+        uint64_t base = openRayneoAlignBaseFrame(gEpochTicks, nowTicks, gTimebase);
         atomic_store_explicit(&dev->baseFrame, base, memory_order_relaxed);
         atomic_fetch_add_explicit(&dev->seed, 1ULL, memory_order_release);
     }
     atomic_fetch_add_explicit(&dev->runningClients, 1u, memory_order_release);
+    if (device == kInputDevice1) { openrayneo_counter_start_io(&gPrimaryCounter, nowTicks); }
     pthread_mutex_unlock(&gStateLock);
+    if (device == kInputDevice1) { notifyPrimaryClientState(); }
     return noErr;
 }
 static OSStatus stopIO(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client) {
@@ -471,7 +503,9 @@ static OSStatus stopIO(AudioServerPlugInDriverRef driver, AudioObjectID device, 
             openRayneoRingClear(gChannels[ch].slots);
         }
     }
+    if (device == kInputDevice1) { openrayneo_counter_stop_io(&gPrimaryCounter); }
     pthread_mutex_unlock(&gStateLock);
+    if (device == kInputDevice1) { notifyPrimaryClientState(); }
     return noErr;
 }
 static OSStatus zeroTimestamp(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client,

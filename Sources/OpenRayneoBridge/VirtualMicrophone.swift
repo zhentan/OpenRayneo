@@ -6,6 +6,30 @@ import AVFoundation
 import CoreAudio
 import Foundation
 
+enum VirtualMicSourceMode: String, CaseIterable, Codable {
+    case wearer
+    case ambient
+    case mix
+}
+
+enum VirtualMicDemandMode: String, CaseIterable, Codable {
+    case auto
+    case off
+    case on
+}
+
+enum VirtualMicRouteBinding: Equatable {
+    case followConfigured
+    case pinned(VirtualMicSourceMode)
+
+    func resolvedSource(configured: VirtualMicSourceMode) -> VirtualMicSourceMode {
+        switch self {
+        case .followConfigured: return configured
+        case .pinned(let mode): return mode
+        }
+    }
+}
+
 struct VirtualAudioDevice: Identifiable {
     let deviceID: AudioDeviceID
     let outputDeviceID: AudioDeviceID
@@ -30,8 +54,48 @@ final class MicrophonePCMQueue {
     private var underrunFrames = 0
 
     func append(_ buffer: AVAudioPCMBuffer, channel: Int) {
-        let source = buffer.floatChannelData![channel]
+        let mode: VirtualMicSourceMode = channel == 1 ? .ambient : .wearer
+        _ = append(buffer, sourceMode: mode)
+    }
+
+    @discardableResult
+    func append(_ buffer: AVAudioPCMBuffer, sourceMode: VirtualMicSourceMode) -> Float {
+        let channelCount = Int(buffer.format.channelCount)
         let frames = Int(buffer.frameLength)
+        guard frames > 0, channelCount > 0, let channelData = buffer.floatChannelData else { return 0 }
+        let ch0 = channelData[0]
+        let ch1 = channelCount >= 2 ? channelData[1] : nil
+        var routed = [Float](repeating: 0, count: frames)
+        var squareSum: Float = 0
+        switch sourceMode {
+        case .wearer:
+            for i in 0..<frames {
+                let s = ch0[i]
+                routed[i] = s
+                squareSum += s * s
+            }
+        case .ambient:
+            let src = ch1 ?? ch0
+            for i in 0..<frames {
+                let s = src[i]
+                routed[i] = s
+                squareSum += s * s
+            }
+        case .mix:
+            if let ch1 {
+                for i in 0..<frames {
+                    let s = max(-1.0, min(1.0, 0.5 * ch0[i] + 0.5 * ch1[i]))
+                    routed[i] = s
+                    squareSum += s * s
+                }
+            } else {
+                for i in 0..<frames {
+                    let s = ch0[i]
+                    routed[i] = s
+                    squareSum += s * s
+                }
+            }
+        }
         lock.lock()
         defer { lock.unlock() }
         let kept = min(frames, samples.count)
@@ -40,9 +104,10 @@ final class MicrophonePCMQueue {
         count -= discarded
         droppedFrames += discarded + frames - kept
         for frame in (frames - kept)..<frames {
-            samples[(readIndex + count) % samples.count] = source[frame]
+            samples[(readIndex + count) % samples.count] = routed[frame]
             count += 1
         }
+        return sqrt(squareSum / Float(frames))
     }
 
     func render(into output: UnsafeMutablePointer<Float>, frames: Int) -> Bool {
@@ -84,22 +149,28 @@ final class MicrophonePCMQueue {
 /// Writes glasses PCM to the hidden sink (or loopback output side) of an installed virtual audio device.
 /// Its public input side is the microphone selected by Codex or another receiving app.
 final class VirtualMicrophone {
-    static let builtInDeviceUIDs = ["com.openrayneo.microphone.channel1", "com.openrayneo.microphone.channel2"]
+    static let primaryDeviceUID = "com.openrayneo.microphone.channel1"
+    static let legacySecondaryDeviceUID = "com.openrayneo.microphone.channel2"
+    static let builtInDeviceUIDs = [primaryDeviceUID]
     static let builtInSinkUIDs: [String: String] = [
         "com.openrayneo.microphone.channel1": "com.openrayneo.microphone.sink1",
         "com.openrayneo.microphone.channel2": "com.openrayneo.microphone.sink2"
     ]
 
-    static func builtInPair() throws -> [VirtualMicrophone] {
-        let installed = try availableDevices()
-        guard builtInDeviceUIDs.allSatisfy({ uid in installed.contains { $0.id == uid } }) else {
-            throw BridgeError(status: 503, message: "Install the bundled OpenRayneo Audio driver; both Channel 1 and Channel 2 must be available")
+    static func builtInPrimary(
+        routeBinding: VirtualMicRouteBinding = .followConfigured,
+        sourceProvider: @escaping () -> VirtualMicSourceMode = { .wearer }
+    ) throws -> [VirtualMicrophone] {
+        guard let device = resolveDevice(uid: primaryDeviceUID) else {
+            throw BridgeError(status: 503, message: "Install the bundled OpenRayneo Audio driver; OpenRayneo iO Microphone must be available")
         }
-        return try builtInDeviceUIDs.enumerated().map { try VirtualMicrophone(deviceUID: $0.element, channel: $0.offset + 1) }
+        return [VirtualMicrophone(resolved: device, routeBinding: routeBinding, sourceProvider: sourceProvider)]
     }
 
     private(set) var device: VirtualAudioDevice
-    let channel: Int
+    private let routeLock = NSLock()
+    private var storedRouteBinding: VirtualMicRouteBinding
+    private let sourceProvider: () -> VirtualMicSourceMode
     private var graph: AUGraph?
     private var outputUnit: AudioUnit?
     private let pcm = MicrophonePCMQueue()
@@ -109,20 +180,53 @@ final class VirtualMicrophone {
     private var outputError: String?
     private var outputSampleRate = 0.0
 
-    init(deviceUID: String, channel: Int) throws {
+    var routeBinding: VirtualMicRouteBinding {
+        routeLock.lock(); defer { routeLock.unlock() }
+        return storedRouteBinding
+    }
+
+    func setRouteBinding(_ binding: VirtualMicRouteBinding) {
+        routeLock.lock(); storedRouteBinding = binding; routeLock.unlock()
+    }
+
+    var activeSourceMode: VirtualMicSourceMode {
+        routeBinding.resolvedSource(configured: sourceProvider())
+    }
+
+    var channel: Int {
+        activeSourceMode == .ambient ? 2 : 1
+    }
+
+    private init(
+        resolved device: VirtualAudioDevice,
+        routeBinding: VirtualMicRouteBinding,
+        sourceProvider: @escaping () -> VirtualMicSourceMode
+    ) {
+        self.device = device
+        self.storedRouteBinding = routeBinding
+        self.sourceProvider = sourceProvider
+    }
+
+    init(
+        deviceUID: String,
+        channel: Int = 1,
+        routeBinding: VirtualMicRouteBinding? = nil,
+        sourceProvider: @escaping () -> VirtualMicSourceMode = { .wearer }
+    ) throws {
         guard (1...2).contains(channel) else {
             throw BridgeError(status: 400, message: "channel must be 1 (wearer) or 2 (forward)")
         }
-        guard let device = try Self.availableDevices().first(where: { $0.id == deviceUID }) else {
+        guard let device = Self.resolveDevice(uid: deviceUID) else {
             throw BridgeError(status: 400, message: "Virtual audio device is unavailable; install the bundled OpenRayneo Audio driver and refresh GET /v1/virtual-mic/devices")
         }
         self.device = device
-        self.channel = channel
+        self.storedRouteBinding = routeBinding ?? .pinned(channel == 2 ? .ambient : .wearer)
+        self.sourceProvider = sourceProvider
     }
 
     func start() throws {
         stopOutput()
-        guard let target = try Self.availableDevices().first(where: { $0.id == device.id }) else {
+        guard let target = Self.resolveDevice(uid: device.id) else {
             throw BridgeError(status: 503, message: "Virtual microphone is unavailable: \(device.name)")
         }
         device = target
@@ -211,8 +315,9 @@ final class VirtualMicrophone {
         maintainOutput()
     }
 
-    func append(_ stereo: AVAudioPCMBuffer) {
-        pcm.append(stereo, channel: channel - 1)
+    @discardableResult
+    func append(_ stereo: AVAudioPCMBuffer) -> Float {
+        pcm.append(stereo, sourceMode: activeSourceMode)
     }
 
     private var healthy: Bool {
@@ -301,40 +406,54 @@ final class VirtualMicrophone {
         }
         guard result == noErr else { throw BridgeError(status: 503, message: "Could not read audio devices: \(result)") }
         return ids.compactMap { id in
-            guard uintProperty(id, kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeVirtual,
-                  uintProperty(id, kAudioDevicePropertyDeviceIsAlive) == 1,
-                  let uid = stringProperty(id, kAudioDevicePropertyDeviceUID),
-                  let name = stringProperty(id, kAudioObjectPropertyName) else { return nil }
-            let inputs = channels(id, scope: kAudioDevicePropertyScopeInput)
-            guard inputs > 0 else { return nil }
-            if let sinkUID = builtInSinkUIDs[uid],
-               let sinkID = translateUIDToDevice(sinkUID),
-               uintProperty(sinkID, kAudioDevicePropertyDeviceIsAlive) == 1 {
-                let sinkOutputs = channels(sinkID, scope: kAudioDevicePropertyScopeOutput)
-                guard sinkOutputs > 0 else { return nil }
-                return VirtualAudioDevice(
-                    deviceID: id,
-                    outputDeviceID: sinkID,
-                    id: uid,
-                    name: name,
-                    inputChannels: inputs,
-                    outputChannels: sinkOutputs
-                )
-            }
-            let outputs = channels(id, scope: kAudioDevicePropertyScopeOutput)
-            guard outputs > 0 else { return nil }
-            return VirtualAudioDevice(
-                deviceID: id,
-                outputDeviceID: id,
-                id: uid,
-                name: name,
-                inputChannels: inputs,
-                outputChannels: outputs
-            )
+            guard (uintProperty(id, kAudioDevicePropertyIsHidden) ?? 0) == 0 else { return nil }
+            return inspectDevice(id)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    private static func translateUIDToDevice(_ uid: String) -> AudioDeviceID? {
+    static func resolveDevice(uid: String) -> VirtualAudioDevice? {
+        guard let id = translateUIDToDevice(uid) else { return nil }
+        return inspectDevice(id)
+    }
+
+    static func resolvePrimaryDeviceID() -> AudioDeviceID? {
+        translateUIDToDevice(primaryDeviceUID)
+    }
+
+    private static func inspectDevice(_ id: AudioDeviceID) -> VirtualAudioDevice? {
+        guard uintProperty(id, kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeVirtual,
+              uintProperty(id, kAudioDevicePropertyDeviceIsAlive) == 1,
+              let uid = stringProperty(id, kAudioDevicePropertyDeviceUID),
+              let name = stringProperty(id, kAudioObjectPropertyName) else { return nil }
+        let inputs = channels(id, scope: kAudioDevicePropertyScopeInput)
+        guard inputs > 0 else { return nil }
+        if let sinkUID = builtInSinkUIDs[uid] {
+            guard let sinkID = translateUIDToDevice(sinkUID),
+                  uintProperty(sinkID, kAudioDevicePropertyDeviceIsAlive) == 1 else { return nil }
+            let sinkOutputs = channels(sinkID, scope: kAudioDevicePropertyScopeOutput)
+            guard sinkOutputs > 0 else { return nil }
+            return VirtualAudioDevice(
+                deviceID: id,
+                outputDeviceID: sinkID,
+                id: uid,
+                name: name,
+                inputChannels: inputs,
+                outputChannels: sinkOutputs
+            )
+        }
+        let outputs = channels(id, scope: kAudioDevicePropertyScopeOutput)
+        guard outputs > 0 else { return nil }
+        return VirtualAudioDevice(
+            deviceID: id,
+            outputDeviceID: id,
+            id: uid,
+            name: name,
+            inputChannels: inputs,
+            outputChannels: outputs
+        )
+    }
+
+    static func translateUIDToDevice(_ uid: String) -> AudioDeviceID? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -359,7 +478,7 @@ final class VirtualMicrophone {
         return deviceID
     }
 
-    private static func uintProperty(_ device: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> UInt32? {
+    static func uintProperty(_ device: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> UInt32? {
         var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
                                                 mElement: kAudioObjectPropertyElementMain)
         var value: UInt32 = 0
