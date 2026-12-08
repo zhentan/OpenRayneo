@@ -810,6 +810,7 @@ dependencies = [
  "async-trait",
  "bluer",
  "clap",
+ "dbus",
  "futures",
  "hex",
  "libc",

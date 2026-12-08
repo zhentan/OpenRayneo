@@ -112,8 +112,9 @@ async fn vad_resets_on_wake_next_round_exit_and_disconnect() {
 
     // 4. ConnectionLost resets vad_active and invalidates wake.
     t.clear();
-    c.handle_inbound(InboundEvent::ConnectionLost { reason: "drop".into() });
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "drop".into() });
     assert_eq!(c.post_native_asr(&id4, "after drop", false).await.unwrap_err().status, 409);
+    c.handle_inbound(InboundEvent::LinkReady { generation: 1, handshake: vec![] });
     let id5 = wake(&c, 1);
     c.post_native_asr(&id5, "reconnected", false).await.unwrap();
     assert_eq!(t.frames()[0].message_type, Some(NATIVE_TYPE_VAD));
@@ -465,7 +466,8 @@ async fn stale_type11_from_previous_wake_rejected_before_first_reply_on_fresh_wa
     }
 
     // ConnectionLost clears retired SIDs.
-    c.handle_inbound(InboundEvent::ConnectionLost { reason: "reset".into() });
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "reset".into() });
+    c.handle_inbound(InboundEvent::LinkReady { generation: 1, handshake: vec![] });
     let id5 = wake(&c, 1);
     c.handle_inbound(inbound(NA, NATIVE_TYPE_NEXT_ROUND, Some(json!({"sid": sid_a})), None));
     assert_ne!(c.native_snapshot()["wakeID"], json!(id5));
@@ -528,7 +530,7 @@ async fn native_ownership_disconnect_and_shutdown_races() {
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
     t.set_ready(false);
-    c.handle_inbound(InboundEvent::ConnectionLost { reason: "ble drop".into() });
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "ble drop".into() });
     drop(wire_guard);
     assert_eq!(asr_q.await.unwrap().unwrap_err().status, 503);
     assert_eq!(reply_q.await.unwrap().unwrap_err().status, 503);

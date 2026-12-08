@@ -39,6 +39,10 @@ pub struct Request {
     pub path: String,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
+    /// Raw HTTP entity bytes BEFORE query-string folding.
+    pub raw_body: Vec<u8>,
+    /// True if the request target contained a `?` query delimiter.
+    pub has_query: bool,
 }
 
 impl Request {
@@ -51,6 +55,7 @@ impl Request {
 struct Head {
     method: String,
     path: String,
+    has_query: bool,
     query: Vec<(String, String)>,
     headers: HashMap<String, String>,
     content_length: usize,
@@ -189,6 +194,7 @@ pub async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Reques
 }
 
 fn finish_request(head: Head, data: &[u8]) -> Request {
+    let raw_body = data[head.body_offset..head.body_offset + head.content_length].to_vec();
     let body = if head.content_length == 0 && !head.query.is_empty() {
         let mut object = Map::new();
         for (key, value) in head.query {
@@ -197,9 +203,16 @@ fn finish_request(head: Head, data: &[u8]) -> Request {
         }
         serde_json::to_vec(&Value::Object(object)).unwrap_or_default()
     } else {
-        data[head.body_offset..head.body_offset + head.content_length].to_vec()
+        raw_body.clone()
     };
-    Request { method: head.method, path: head.path, headers: head.headers, body }
+    Request {
+        method: head.method,
+        path: head.path,
+        headers: head.headers,
+        body,
+        raw_body,
+        has_query: head.has_query,
+    }
 }
 
 fn parse_head(data: &[u8]) -> Result<Option<Head>, BridgeError> {
@@ -216,7 +229,10 @@ fn parse_head(data: &[u8]) -> Result<Option<Head>, BridgeError> {
     let malformed = || BridgeError::bad_request("malformed request line");
     let mut parts = lines.next().unwrap_or("").split(' ').filter(|p| !p.is_empty());
     let (method, target) = (parts.next().ok_or_else(malformed)?, parts.next().ok_or_else(malformed)?);
-    let (raw_path, raw_query) = target.split_once('?').unwrap_or((target, ""));
+    let (raw_path, raw_query, has_query) = match target.split_once('?') {
+        Some((p, q)) => (p, q, true),
+        None => (target, "", false),
+    };
     let raw_path = raw_path.split('#').next().unwrap_or("");
     if !raw_path.starts_with('/') {
         return Err(malformed());
@@ -259,6 +275,7 @@ fn parse_head(data: &[u8]) -> Result<Option<Head>, BridgeError> {
     Ok(Some(Head {
         method: method.to_string(),
         path: percent_decode(raw_path, false),
+        has_query,
         query,
         headers,
         content_length,
@@ -321,11 +338,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((req.method.as_str(), req.path.as_str(), req.body.as_slice()), ("POST", "/v1/x", &b"{}"[..]));
+        assert_eq!((req.raw_body.as_slice(), req.has_query), (&b"{}"[..], false));
         assert_eq!(req.header("host"), Some("localhost"));
         let req = parse(b"GET /v1/a%20b?duration=30&language=en%2DUS&q=a+b&flag HTTP/1.1\r\n\r\n")
             .await
             .unwrap();
         assert_eq!(req.path, "/v1/a b");
+        assert_eq!((req.raw_body.as_slice(), req.has_query), (&b""[..], true));
         let body: Value = serde_json::from_slice(&req.body).unwrap();
         assert_eq!(body, serde_json::json!({"duration": 30, "language": "en-US", "q": "a b"}));
         let req = parse(b"GET /x?d=1 HTTP/1.1\r\nContent-Length: 4\r\n\r\n{\"a\"").await.unwrap();

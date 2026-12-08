@@ -1,24 +1,21 @@
 // Copyright 2026 OpenRayneo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Session layer: contention-matrix state, frozen JSON snapshots and pure
-//! inbound state transitions. [`coordinator`] drives the transport/audio I/O.
-//!
-//! Ownership invariants:
-//! - `Inner::audio_owner` is the decoder epoch: bumped on every `start_stream` and
-//!   every owned `stop_stream`, so a stale start/stop/timer path never matches it.
-//! - `Inner::session_audio` is the epoch started by the session currently holding
-//!   `state`. `None` while a reserved start has not yet reached the wire.
-//! - Every `0x17` / `0x0d` start/stop frame sequence runs under the coordinator's
-//!   async `wire_op_lock`, so a stop is never sent before the start it cancels.
+//! Session layer: contention-matrix state, frozen JSON snapshots, and pure
+//! inbound `0x17` state transitions. [`coordinator`] drives transport/audio I/O,
+//! [`virtual_mic`] owns the `0x17` lifecycle, and [`mic_demand`] drives
+//! on-demand activation and peer reconciliation.
 
 pub mod captions;
 pub mod coordinator;
 pub mod glasses;
+pub mod mic_demand;
 mod native;
 pub mod native_reply;
 pub mod prompt_alert;
 mod virtual_mic;
+#[cfg(test)]
+mod mic_demand_tests;
 #[cfg(test)]
 mod prompt_alert_tests;
 #[cfg(test)]
@@ -27,22 +24,31 @@ mod race_tests;
 mod tests;
 
 pub use coordinator::SessionCoordinator;
+pub use mic_demand::{MicModePatch, SHUTDOWN_BUDGET};
 pub use prompt_alert::{
     NotificationOutcome, CROWN_DISMISS_GRACE, DEFAULT_PROMPT_ALERT_MS, MAX_PROMPT_ALERT_MS,
     MIN_PROMPT_ALERT_MS,
 };
 
-use crate::protocol::messages::{NATIVE_TYPE_EXIT, NATIVE_TYPE_NEXT_ROUND, NATIVE_TYPE_WAKE};
-use crate::types::{now_unix_ms, AudioStatus, BridgeError, RemoteMessage};
-use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use crate::protocol::messages::{PROMPT_TYPE_AUDIO, PROMPT_TYPE_EXIT, PROMPT_TYPE_RESULT};
+use crate::types::{
+    AudioEngine, AudioStatus, BridgeError, ConsumerSnapshot, MicModeConfig, RemoteMessage,
+    VirtualAudioDeviceInfo, VirtualMicChannelStatus,
+};
+use glasses::LauncherStore;
+use mic_demand::{
+    apply_prompt_status_locked, is_0x17_close_reason, json_i64, DeferredAction, PeerCaptionsState,
+    PeerState, VmOutcome, PROMPT_TYPE_STATUS,
+};
+use native::NativeData;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 /// Native assistant event history cap (matches upstream).
 pub const MAX_NATIVE_EVENTS: usize = 64;
-const MAX_RETIRED_REPLY_SIDS: usize = 16;
 
 /// Session contention state (see the frozen contention matrix).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -57,101 +63,60 @@ pub enum SessionState {
     Stopping,
 }
 
-type AcceptResult = Result<i64, BridgeError>;
+pub(super) type AcceptResult = Result<i64, BridgeError>;
 
-#[derive(Default)]
-struct VirtualMicData {
-    sid: Option<String>,
-    start_sent: bool,
-    pending: Option<(String, oneshot::Sender<AcceptResult>)>,
-    audio_packets: u64,
-    last_audio_at: Option<Instant>,
-    error: Option<String>,
+pub(super) struct VirtualMicData {
+    pub(super) sid: Option<String>,
+    pub(super) language: String,
+    pub(super) reservation_id: u64,
+    pub(super) ownership_rev: u64,
+    pub(super) connection_generation: u64,
+    pub(super) demand_owned: bool,
+    pub(super) audio_armed: bool,
+    pub(super) wire_submitted: bool,
+    pub(super) accepted: bool,
+    pub(super) outcome: VmOutcome,
+    pub(super) min_receive_order: u64,
+    pub(super) type2_accept_order: Option<u64>,
+    pub(super) audio_owner_id: Option<u64>,
+    pub(super) pending: Option<(String, oneshot::Sender<AcceptResult>)>,
+    pub(super) stop_result_slot: Arc<Mutex<Option<Value>>>,
+    pub(super) audio_packets: u64,
+    pub(super) last_audio_at: Option<Instant>,
+    pub(super) error: Option<String>,
 }
 
-#[derive(Default)]
-struct NativeData {
-    active: bool,
-    wake_id: Option<String>,
-    wake: Map<String, Value>,
-    capture_id: Option<String>,
-    pub(super) capture_gen: u64,
-    start_sent: bool,
-    audio_packets: u64,
-    audio_bytes: u64,
-    decoded_seconds: f64,
-    error: Option<String>,
-    events: VecDeque<Value>,
-    sequence: u64,
-    pub(super) crown_click_sequence: u64,
-    pub(super) crown_click_received_at: Option<f64>,
-    pub(super) last_reply_sid: Option<String>,
-    last_advanced_sid: Option<String>,
-    retired_reply_sids: VecDeque<String>,
-    pub(super) vad_active: bool,
-}
-
-impl NativeData {
-    fn retire_reply_sid(&mut self, sid: String) {
-        if let Some(pos) = self.retired_reply_sids.iter().position(|s| s == &sid) {
-            self.retired_reply_sids.remove(pos);
-        }
-        self.retired_reply_sids.push_back(sid);
-        while self.retired_reply_sids.len() > MAX_RETIRED_REPLY_SIDS {
-            self.retired_reply_sids.pop_front();
-        }
-    }
-
-    pub(super) fn set_last_reply_sid(&mut self, sid: String) {
-        if let Some(prev) = self.last_reply_sid.replace(sid) {
-            if self.last_reply_sid.as_deref() != Some(prev.as_str()) {
-                self.retire_reply_sid(prev);
-            }
+impl Default for VirtualMicData {
+    fn default() -> Self {
+        Self {
+            sid: None, language: "en-US".to_string(), reservation_id: 0, ownership_rev: 0,
+            connection_generation: 0, demand_owned: false, audio_armed: false,
+            wire_submitted: false, accepted: false, outcome: VmOutcome::Pending,
+            min_receive_order: 0, type2_accept_order: None, audio_owner_id: None, pending: None,
+            stop_result_slot: Arc::new(Mutex::new(None)), audio_packets: 0,
+            last_audio_at: None, error: None,
         }
     }
 }
 
-#[derive(Default)]
-struct PromptAlertData {
-    sid: Option<String>,
-    accepted: bool,
-    start_sent: bool,
-    gen: u64,
-    opened_at: Option<Instant>,
-    pending: Option<(String, oneshot::Sender<AcceptResult>)>,
-    dismiss_tx: Option<oneshot::Sender<()>>,
-    clear_timer: Option<JoinHandle<()>>,
-    clear_rev: u64,
-}
-
-pub(super) struct LauncherWaiter {
-    pub(super) id: u64,
-    pub(super) reply_type: u64,
-    pub(super) match_cmd: Option<String>,
-    pub(super) match_field: Option<&'static str>,
-    pub(super) accept_ai_sync: bool,
-    pub(super) min_received_order: u64,
-    pub(super) tx: oneshot::Sender<Result<Value, BridgeError>>,
-}
-
-pub(super) struct UnsettledLauncherReply {
-    pub(super) reply_type: u64,
-    pub(super) match_cmd: Option<String>,
-    pub(super) match_field: Option<&'static str>,
-    pub(super) accept_ai_sync: bool,
-    pub(super) min_received_order: u64,
-    pub(super) expires_at: Instant,
+impl VirtualMicData {
+    pub(super) fn is_accepted(&self) -> bool {
+        self.accepted && self.outcome == VmOutcome::Accepted
+    }
 }
 
 #[derive(Default)]
-pub(super) struct LauncherStore {
-    pub(super) next_waiter_id: u64,
-    pub(super) link_epoch: u64,
-    pub(super) latest_status: Option<Value>,
-    pub(super) latest_settings: Option<Value>,
-    pub(super) changes: VecDeque<Value>,
-    pub(super) waiters: Vec<LauncherWaiter>,
-    pub(super) unsettled: Vec<UnsettledLauncherReply>,
+pub(super) struct PromptAlertData {
+    pub(super) sid: Option<String>,
+    pub(super) accepted: bool,
+    pub(super) start_sent: bool,
+    pub(super) gen: u64,
+    pub(super) min_receive_order: u64,
+    pub(super) opened_at: Option<Instant>,
+    pub(super) pending: Option<(String, oneshot::Sender<AcceptResult>)>,
+    pub(super) dismiss_tx: Option<oneshot::Sender<()>>,
+    pub(super) clear_timer: Option<JoinHandle<()>>,
+    pub(super) clear_rev: u64,
 }
 
 pub(super) struct CaptionData {
@@ -174,83 +139,261 @@ pub(super) struct CaptionData {
 impl Default for CaptionData {
     fn default() -> Self {
         Self {
-            sid: None,
-            phase: "idle",
-            accepted: false,
-            start_sent: false,
-            gen: 0,
-            opened_at: None,
-            crown_dismiss: false,
-            rendered_once: false,
-            effective_config: None,
-            pending_start: None,
-            pending_layout: None,
-            dismiss_tx: None,
-            clear_timer: None,
+            sid: None, phase: "idle", accepted: false, start_sent: false, gen: 0,
+            opened_at: None, crown_dismiss: false, rendered_once: false, effective_config: None,
+            pending_start: None, pending_layout: None, dismiss_tx: None, clear_timer: None,
             clear_rev: 0,
         }
     }
 }
 
 #[derive(Default)]
-struct Inner {
-    state: SessionState,
+pub(super) struct Inner {
+    pub(super) state: SessionState,
     pub(super) shutting_down: bool,
-    vm: VirtualMicData,
-    native: NativeData,
-    alert: PromptAlertData,
-    launcher: LauncherStore,
-    caption: CaptionData,
-    timer: Option<JoinHandle<()>>,
-    audio_owner: u64,
-    session_audio: Option<u64>,
+    pub(super) coord_ready: bool,
+    pub(super) coord_generation: u64,
+    pub(super) peer_state: PeerState,
+    pub(super) peer_captions: PeerCaptionsState,
+    pub(super) mic_config: MicModeConfig,
+    pub(super) config_rev: u64,
+    pub(super) debounce_gen: u64,
+    pub(super) grace_gen: u64,
+    pub(super) suppressed_at: Option<(u64, u64)>,
+    pub(super) cooldown_until: Option<Instant>,
+    pub(super) had_prior_0x17_on_generation: bool,
+    pub(super) next_reservation_id: u64,
+    pub(super) next_replacement_token: u64,
+    pub(super) replacement_token: Option<u64>,
+    pub(super) replacement_cancelled: bool,
+    pub(super) last_vm_terminal_json: Option<Value>,
+    pub(super) last_foreign_exit_sent: Option<(u64, String)>,
+    pub(super) vm: VirtualMicData,
+    pub(super) native: NativeData,
+    pub(super) alert: PromptAlertData,
+    pub(super) launcher: LauncherStore,
+    pub(super) caption: CaptionData,
+    pub(super) timer: Option<JoinHandle<()>>,
+    pub(super) audio_owner: u64,
+    pub(super) session_audio: Option<u64>,
 }
 
-fn json_str<'a>(msg: &'a RemoteMessage, key: &str) -> Option<&'a str> {
+pub(super) fn json_str<'a>(msg: &'a RemoteMessage, key: &str) -> Option<&'a str> {
     msg.json.as_ref().and_then(|j| j.get(key)).and_then(Value::as_str)
 }
 
-impl Inner {
-    /// Detaches (timer firing itself) or aborts (explicit stop) the auto-stop timer.
-    fn clear_timer(&mut self, from_timer: bool) {
-        if let Some(handle) = self.timer.take() {
-            if !from_timer {
-                handle.abort();
+fn stopped_channels_from_devices(devices: &[VirtualAudioDeviceInfo]) -> Vec<VirtualMicChannelStatus> {
+    devices
+        .iter()
+        .enumerate()
+        .map(|(i, dev)| VirtualMicChannelStatus {
+            device_uid: dev.uid.clone(), device_name: dev.name.clone(), channel: (i + 1) as u8,
+            sample_rate: 48_000, running: false, buffered_seconds: 0.0, dropped_frames: 0,
+            underrun_frames: 0, rms: 0.0, error: None,
+        })
+        .collect()
+}
+
+/// Builds a stopped 14-key POST JSON directly from `devices` without touching
+/// any live `Mono48k` native capture state.
+pub(super) fn stopped_vm_json_from_devices(devices: &[VirtualAudioDeviceInfo]) -> Value {
+    let ch_val = serde_json::to_value(stopped_channels_from_devices(devices))
+        .unwrap_or_else(|_| json!([]));
+    json!({
+        "running": false, "audioState": "stopped", "source": "glasses",
+        "engine": "virtual-microphone", "stopping": false, "sid": Value::Null,
+        "audioPackets": 0, "decodedSeconds": 0.0, "decodeErrors": 0, "audioRMS": 0.0,
+        "recording": Value::Null,
+        "virtualMicrophone": ch_val.get(0).cloned().unwrap_or(Value::Null),
+        "virtualMicrophones": ch_val, "error": Value::Null,
+    })
+}
+
+/// Freezes the exact 14-key stopped virtual-mic JSON ONCE into BOTH `vm.stop_result_slot`
+/// and `inner.last_vm_terminal_json` under `inner`.
+pub(super) fn freeze_vm_terminal_status(
+    inner: &mut Inner,
+    mut audio: AudioStatus,
+    devices: &[VirtualAudioDeviceInfo],
+) {
+    if audio.channels.is_empty() && !devices.is_empty() {
+        audio.channels = stopped_channels_from_devices(devices);
+    } else {
+        for ch in &mut audio.channels {
+            ch.running = false; ch.buffered_seconds = 0.0; ch.rms = 0.0; ch.error = None;
+        }
+    }
+    let ch_val = serde_json::to_value(&audio.channels).unwrap_or_else(|_| json!([]));
+    let (decoded, errors) = if inner.vm.audio_packets > 0 {
+        (audio.decoded_seconds, audio.decode_errors)
+    } else {
+        (0.0, 0)
+    };
+    let frozen = json!({
+        "running": false, "audioState": "stopped", "source": "glasses",
+        "engine": "virtual-microphone", "stopping": false, "sid": Value::Null,
+        "audioPackets": inner.vm.audio_packets, "decodedSeconds": decoded,
+        "decodeErrors": errors, "audioRMS": 0.0, "recording": Value::Null,
+        "virtualMicrophone": ch_val.get(0).cloned().unwrap_or(Value::Null),
+        "virtualMicrophones": ch_val, "error": inner.vm.error,
+    });
+    let mut slot = inner.vm.stop_result_slot.lock().expect("vm stop slot lock");
+    if slot.is_none() {
+        *slot = Some(frozen.clone());
+    }
+    inner.last_vm_terminal_json = Some(frozen);
+}
+
+/// Pure `&mut Inner` reducer for inbound `0x17` frames (`type=2/3/4/11`).
+pub(super) fn apply_prompt_inbound_locked(
+    inner: &mut Inner,
+    generation: u64,
+    msg: &RemoteMessage,
+    snap: ConsumerSnapshot,
+    audio: &dyn AudioEngine,
+    deferred: &mut Vec<DeferredAction>,
+) {
+    match msg.message_type {
+        Some(PROMPT_TYPE_RESULT) => {
+            let sid = json_str(msg, "sid");
+            let code = json_i64(msg, "code").unwrap_or(-1);
+            if matches!(&inner.vm.pending, Some((s, _)) if Some(s.as_str()) == sid) {
+                if code == 1 { inner.vm.type2_accept_order = Some(msg.received_order); }
+                if let Some((_, tx)) = inner.vm.pending.take() { let _ = tx.send(Ok(code)); }
+                return;
             }
+            if matches!(&inner.alert.pending, Some((s, _)) if Some(s.as_str()) == sid) {
+                if let Some((_, tx)) = inner.alert.pending.take() { let _ = tx.send(Ok(code)); }
+            }
+        }
+        Some(PROMPT_TYPE_AUDIO) => {
+            let Some(data) = msg.audio_data.as_deref() else { return };
+            let SessionState::VirtualMic(my_sid) = &inner.state else { return };
+            if !inner.vm.audio_armed || msg.received_order < inner.vm.min_receive_order { return; }
+            let sid = json_str(msg, "sid").filter(|s| !s.is_empty());
+            let sid_ok = match sid {
+                Some(s) => s == my_sid,
+                None => !inner.had_prior_0x17_on_generation
+                    || inner.vm.type2_accept_order.is_some_and(|t2| msg.received_order > t2),
+            };
+            if !sid_ok { return; }
+            let Some(expected_owner) = inner.vm.audio_owner_id.filter(|o| inner.session_audio == Some(*o)) else {
+                return;
+            };
+            inner.vm.audio_packets += 1;
+            inner.vm.last_audio_at = Some(Instant::now());
+            deferred.push(DeferredAction::PushVmAudio { expected_owner, data: data.to_vec() });
+        }
+        Some(PROMPT_TYPE_EXIT) => {
+            if !is_0x17_close_reason(json_i64(msg, "reason_code")) { return; }
+            let sid = json_str(msg, "sid").filter(|s| !s.is_empty());
+            match &inner.peer_state {
+                PeerState::BusyPrompt(Some(f)) if sid == Some(f.as_str()) => {
+                    inner.peer_state = PeerState::Reconciled;
+                    deferred.push(DeferredAction::WakeDemand);
+                }
+                PeerState::BusyPrompt(None) if sid.is_none() => {
+                    inner.peer_state = PeerState::Reconciled;
+                    deferred.push(DeferredAction::WakeDemand);
+                }
+                _ => {}
+            }
+            match inner.state.clone() {
+                SessionState::VirtualMic(active_sid) => {
+                    if msg.received_order < inner.vm.min_receive_order { return; }
+                    let (matched, explicit_sid) = match sid {
+                        Some(s) if s == active_sid => (true, true),
+                        None if !inner.had_prior_0x17_on_generation => (true, false),
+                        _ => (false, false),
+                    };
+                    if !matched { return; }
+                    if explicit_sid && inner.vm.is_accepted() {
+                        inner.apply_user_dismissal_downgrade(snap);
+                    }
+                    if inner.vm.wire_submitted { inner.had_prior_0x17_on_generation = true; }
+                    let expected_owner = inner.detach_session_audio_owner();
+                    if inner.vm.outcome == VmOutcome::Pending {
+                        inner.vm.outcome = VmOutcome::Failed(BridgeError::conflict("glasses closed the prompt"));
+                    }
+                    inner.clear_timer(false);
+                    inner.cancel_pending(BridgeError::conflict("glasses closed the prompt"));
+                    inner.finalize_vm_idle(audio.status(), &audio.devices());
+                    if let Some(expected_owner) = expected_owner {
+                        deferred.push(DeferredAction::ReleaseAudio { expected_owner });
+                    }
+                    deferred.push(DeferredAction::WakeDemand);
+                }
+                SessionState::PromptAlert(active_sid) => {
+                    if msg.received_order < inner.alert.min_receive_order { return; }
+                    let matched = match sid {
+                        Some(s) => s == active_sid,
+                        None => !inner.had_prior_0x17_on_generation,
+                    };
+                    if !matched { return; }
+                    if inner.alert.start_sent { inner.had_prior_0x17_on_generation = true; }
+                    inner.state = inner.idle_or_wake();
+                    inner.clear_alert_local(false, BridgeError::conflict("glasses closed the prompt"));
+                    deferred.push(DeferredAction::WakeDemand);
+                }
+                _ => {}
+            }
+        }
+        Some(PROMPT_TYPE_STATUS) => apply_prompt_status_locked(inner, generation, msg, deferred),
+        _ => {}
+    }
+}
+
+impl Inner {
+    pub(super) fn clear_timer(&mut self, from_timer: bool) {
+        if let Some(handle) = self.timer.take() {
+            if !from_timer { handle.abort(); }
         }
     }
 
-    fn cancel_pending(&mut self, err: BridgeError) {
-        if let Some((_, tx)) = self.vm.pending.take() {
-            let _ = tx.send(Err(err));
-        }
+    pub(super) fn cancel_pending(&mut self, err: BridgeError) {
+        if let Some((_, tx)) = self.vm.pending.take() { let _ = tx.send(Err(err)); }
+    }
+
+    pub(super) fn detach_session_audio_owner(&mut self) -> Option<u64> {
+        let owner = self.session_audio.take()?;
+        if self.audio_owner == owner { self.audio_owner += 1; }
+        Some(owner)
+    }
+
+    /// Freezes terminal VM JSON and resets active VM flags to `Idle`.
+    pub(super) fn finalize_vm_idle(&mut self, audio: AudioStatus, devices: &[VirtualAudioDeviceInfo]) {
+        freeze_vm_terminal_status(self, audio, devices);
+        self.cancel_clear_timer();
+        self.state = SessionState::Idle;
+        self.vm.sid = None;
+        self.vm.audio_armed = false;
+        self.vm.wire_submitted = false;
+        self.vm.accepted = false;
+        self.vm.demand_owned = false;
+        self.vm.audio_owner_id = None;
     }
 
     pub(super) fn cancel_clear_timer(&mut self) {
-        if let Some(handle) = self.alert.clear_timer.take() {
-            handle.abort();
-        }
+        if let Some(handle) = self.alert.clear_timer.take() { handle.abort(); }
         self.alert.clear_rev = self.alert.clear_rev.wrapping_add(1);
     }
 
     pub(super) fn clear_alert_local(&mut self, from_timer: bool, err: BridgeError) {
         self.clear_timer(from_timer);
         self.cancel_clear_timer();
-        if let Some((_, tx)) = self.alert.pending.take() {
-            let _ = tx.send(Err(err));
-        }
+        if let Some((_, tx)) = self.alert.pending.take() { let _ = tx.send(Err(err)); }
         self.alert.sid = None;
         self.alert.accepted = false;
         self.alert.start_sent = false;
+        self.alert.min_receive_order = 0;
         self.alert.opened_at = None;
         self.alert.dismiss_tx = None;
         self.alert.gen = self.alert.gen.wrapping_add(1);
     }
 
     pub(super) fn abort_alert_to_idle(&mut self, sid: &str, expected_gen: u64, reason: &str) {
-        if self.state == SessionState::PromptAlert(sid.to_string())
-            && self.alert.gen == expected_gen
-        {
+        if self.state == SessionState::PromptAlert(sid.to_string()) && self.alert.gen == expected_gen {
+            if self.alert.start_sent { self.had_prior_0x17_on_generation = true; }
             self.state = self.idle_or_wake();
             self.clear_alert_local(false, BridgeError::conflict(reason));
         }
@@ -258,87 +401,33 @@ impl Inner {
 
     pub(super) fn confirmed_0x17_sid(&self) -> Option<&str> {
         match &self.state {
-            SessionState::VirtualMic(sid) if self.vm.start_sent && self.vm.pending.is_none() => {
-                Some(sid.as_str())
-            }
+            SessionState::VirtualMic(sid) if self.vm.is_accepted() => Some(sid.as_str()),
             SessionState::PromptAlert(sid) if self.alert.accepted => Some(sid.as_str()),
             _ => None,
         }
     }
 
-    fn idle_or_wake(&self) -> SessionState {
+    pub(super) fn idle_or_wake(&self) -> SessionState {
         match (&self.native.wake_id, self.native.active) {
             (Some(id), true) => SessionState::NativeWakeReady(id.clone()),
             _ => SessionState::Idle,
         }
     }
 
-    /// Ends a native capture locally (no `rc:2`); returns true if audio must stop.
-    fn end_native_capture(&mut self) -> bool {
-        if matches!(self.state, SessionState::NativeCapturing(_)) {
-            self.state = SessionState::Idle;
-            self.native.start_sent = false;
-            self.native.capture_gen = self.native.capture_gen.wrapping_add(1);
-            self.clear_timer(false);
-            return true;
-        }
-        false
-    }
-
-    /// True while a virtual-mic session (running or closing) owns the shared mic.
-    fn vm_holds_mic(&self) -> bool {
-        match self.state {
-            SessionState::VirtualMic(_) => true,
-            SessionState::Stopping => self.vm.sid.is_some(),
-            _ => false,
-        }
-    }
-
-    /// Drops the Crown wake so neither the snapshot nor `next_round` can revive it,
-    /// while retiring prior reply SIDs so delayed `type=11` frames cannot kill a future wake.
-    pub(super) fn invalidate_wake(&mut self) {
-        let n = &mut self.native;
-        if let Some(sid) = n.last_reply_sid.take() {
-            n.retire_reply_sid(sid);
-        }
-        if let Some(sid) = n.last_advanced_sid.take() {
-            n.retire_reply_sid(sid);
-        }
-        (n.active, n.wake_id, n.wake, n.vad_active) = (false, None, Map::new(), false);
-    }
-
-    /// True while the current native assistant round matches `wake_id` and daemon is live.
-    pub(super) fn native_turn_matches(&self, wake_id: &str) -> bool {
-        !self.shutting_down
-            && self.native.active
-            && self.native.wake_id.as_deref() == Some(wake_id)
-    }
-
-    /// Moves to `NativeWakeReady(id)` unless a virtual-mic, captions, or closing session holds the lock.
-    fn offer_wake(&mut self, id: &str) {
-        if !matches!(
-            self.state,
-            SessionState::VirtualMic(_) | SessionState::Captions(_) | SessionState::Stopping
-        ) {
-            self.state = SessionState::NativeWakeReady(id.to_string());
-        }
+    pub(super) fn vm_holds_mic(&self) -> bool {
+        matches!(self.state, SessionState::VirtualMic(_))
+            || (self.state == SessionState::Stopping && self.vm.sid.is_some())
     }
 
     pub(super) fn cancel_caption_clear_timer(&mut self) {
-        if let Some(handle) = self.caption.clear_timer.take() {
-            handle.abort();
-        }
+        if let Some(handle) = self.caption.clear_timer.take() { handle.abort(); }
         self.caption.clear_rev = self.caption.clear_rev.wrapping_add(1);
     }
 
     pub(super) fn clear_caption_local(&mut self, err: BridgeError) {
         self.cancel_caption_clear_timer();
-        if let Some((_, tx)) = self.caption.pending_start.take() {
-            let _ = tx.send(Err(err.clone()));
-        }
-        if let Some((_, tx)) = self.caption.pending_layout.take() {
-            let _ = tx.send(Err(err));
-        }
+        if let Some((_, tx)) = self.caption.pending_start.take() { let _ = tx.send(Err(err.clone())); }
+        if let Some((_, tx)) = self.caption.pending_layout.take() { let _ = tx.send(Err(err)); }
         self.caption.sid = None;
         self.caption.phase = "idle";
         self.caption.accepted = false;
@@ -351,24 +440,27 @@ impl Inner {
         self.caption.gen = self.caption.gen.wrapping_add(1);
     }
 
-    pub(super) fn cancel_launcher_waiters(&mut self, err: &BridgeError) {
-        self.launcher.link_epoch = self.launcher.link_epoch.wrapping_add(1);
-        for waiter in self.launcher.waiters.drain(..) {
-            let _ = waiter.tx.send(Err(err.clone()));
-        }
-        self.launcher.unsettled.clear();
-    }
-
-    /// Resets to `Idle`; the caller force-stops the decoder.
-    fn connection_lost(&mut self, reason: &str) {
+    /// Resets session state on link loss (caller stops audio and freezes VM terminal JSON first).
+    pub(super) fn reset_on_connection_lost(&mut self, reason: &str) {
         self.state = SessionState::Idle;
+        self.coord_ready = false;
+        self.peer_state = PeerState::Disconnected;
+        self.peer_captions = PeerCaptionsState::Inactive;
+        self.had_prior_0x17_on_generation = false;
+        self.last_foreign_exit_sent = None;
+        if self.replacement_token.is_some() { self.replacement_cancelled = true; }
         let err = BridgeError::service_unavailable(format!("glasses connection lost: {reason}"));
+        if self.vm.outcome == VmOutcome::Pending { self.vm.outcome = VmOutcome::Failed(err.clone()); }
         self.cancel_pending(err.clone());
         self.clear_alert_local(false, err.clone());
         self.clear_caption_local(err.clone());
         self.cancel_launcher_waiters(&err);
         self.vm.sid = None;
-        self.vm.start_sent = false;
+        self.vm.audio_armed = false;
+        self.vm.wire_submitted = false;
+        self.vm.accepted = false;
+        self.vm.demand_owned = false;
+        self.vm.audio_owner_id = None;
         self.native.start_sent = false;
         self.native.capture_id = None;
         self.native.capture_gen = self.native.capture_gen.wrapping_add(1);
@@ -377,157 +469,23 @@ impl Inner {
         self.native.retired_reply_sids.clear();
     }
 
-    /// Glasses `0x17 type=2` start result for the pending sid.
-    fn resolve_prompt_start(&mut self, msg: &RemoteMessage) {
-        let sid = json_str(msg, "sid");
-        let code = msg.json.as_ref().and_then(|j| j.get("code")).and_then(Value::as_i64);
-        if matches!(&self.vm.pending, Some((s, _)) if Some(s.as_str()) == sid) {
-            if let Some((_, tx)) = self.vm.pending.take() {
-                let _ = tx.send(Ok(code.unwrap_or(-1)));
-            }
-            return;
-        }
-        if matches!(&self.alert.pending, Some((s, _)) if Some(s.as_str()) == sid) {
-            if let Some((_, tx)) = self.alert.pending.take() {
-                let _ = tx.send(Ok(code.unwrap_or(-1)));
-            }
-        }
-    }
-
-    /// Glasses `0x17 type=3` exit; returns true if the audio engine must stop.
-    fn remote_prompt_exit(&mut self, msg: &RemoteMessage) -> bool {
-        let sid = json_str(msg, "sid");
-        match &self.state {
-            SessionState::VirtualMic(s) if sid.is_none_or(|x| x == s) => {
-                self.state = SessionState::Idle;
-                self.vm.sid = None;
-                self.vm.start_sent = false;
-                self.clear_timer(false);
-                self.cancel_clear_timer();
-                self.cancel_pending(BridgeError::conflict("glasses closed the prompt"));
-                true
-            }
-            SessionState::PromptAlert(s) if sid.is_none_or(|x| x == s) => {
-                self.state = SessionState::Idle;
-                self.clear_alert_local(false, BridgeError::conflict("glasses closed the prompt"));
-                false
-            }
-            _ => false,
-        }
-    }
-
-    /// Applies `0x0d` wake / exit / next_round. `None` = ignored, else whether audio must stop.
-    fn apply_native_event(&mut self, msg_type: u64, msg: &RemoteMessage) -> Option<bool> {
-        if self.shutting_down {
-            return None;
-        }
-        let stop_audio;
-        let kind = match msg_type {
-            NATIVE_TYPE_WAKE => {
-                stop_audio = self.end_native_capture();
-                if matches!(self.state, SessionState::PromptAlert(_)) {
-                    self.state = SessionState::Idle;
-                    self.clear_alert_local(
-                        false,
-                        BridgeError::conflict("preempted by native assistant wake"),
-                    );
-                }
-                if matches!(self.state, SessionState::Captions(_)) {
-                    self.state = SessionState::Idle;
-                    self.clear_caption_local(BridgeError::conflict(
-                        "preempted by native assistant wake",
-                    ));
-                }
-                let id = uuid::Uuid::new_v4().to_string();
-                let wake = msg.json.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
-                let can_activate = !self.vm_holds_mic();
-                let n = &mut self.native;
-                (n.active, n.wake_id, n.wake, n.error) = (can_activate, Some(id.clone()), wake, None);
-                (n.audio_packets, n.audio_bytes, n.decoded_seconds) = (0, 0, 0.0);
-                if let Some(prev) = n.last_reply_sid.take() {
-                    n.retire_reply_sid(prev);
-                }
-                if let Some(prev) = n.last_advanced_sid.take() {
-                    n.retire_reply_sid(prev);
-                }
-                n.vad_active = false;
-                if can_activate {
-                    self.offer_wake(&id);
-                }
-                "wake"
-            }
-            NATIVE_TYPE_EXIT => {
-                stop_audio = self.end_native_capture();
-                self.native.active = false;
-                self.native.vad_active = false;
-                if matches!(self.state, SessionState::NativeWakeReady(_)) {
-                    self.state = SessionState::Idle;
-                }
-                "exit"
-            }
-            NATIVE_TYPE_NEXT_ROUND => {
-                if !self.native.active {
-                    return None;
-                }
-                if let Some(sid) = json_str(msg, "sid").filter(|s| !s.is_empty()) {
-                    if self.native.last_reply_sid.as_deref().is_some_and(|last| last != sid)
-                        || self.native.last_advanced_sid.as_deref() == Some(sid)
-                        || (self.native.last_reply_sid.is_none()
-                            && self.native.retired_reply_sids.iter().any(|s| s == sid))
-                    {
-                        return None;
-                    }
-                    self.native.last_advanced_sid = Some(sid.to_string());
-                }
-                stop_audio = self.end_native_capture();
-                let id = uuid::Uuid::new_v4().to_string();
-                self.native.wake_id = Some(id.clone());
-                self.native.vad_active = false;
-                self.offer_wake(&id);
-                "next_round"
-            }
-            _ => return None,
-        };
-        let received_ms = if msg.received_at_ms == 0 { now_unix_ms() } else { msg.received_at_ms };
-        let n = &mut self.native;
-        n.sequence += 1;
-        n.events.push_back(json!({
-            "sequence": n.sequence,
-            "kind": kind,
-            "wakeID": n.wake_id,
-            "receivedAt": received_ms as f64 / 1000.0,
-            "body": msg.json,
-        }));
-        while n.events.len() > MAX_NATIVE_EVENTS {
-            n.events.pop_front();
-        }
-        Some(stop_audio)
-    }
-
-    /// `GET /v1/assistant/native` (frozen schema, `NativeAssistantController.swift:91-95`).
-    fn native_json(&self) -> Value {
-        let n = &self.native;
+    /// Exact 8-key `GET/POST /v1/virtual-mic/mode` payload.
+    pub(super) fn mic_mode_json(&self, active_consumers: usize) -> Value {
+        let running = matches!(self.state, SessionState::VirtualMic(_));
         json!({
-            "active": n.active,
-            "capturing": matches!(self.state, SessionState::NativeCapturing(_)),
-            "wakeID": n.wake_id,
-            "wake": n.wake,
-            "captureID": n.capture_id,
-            "audioPackets": n.audio_packets,
-            "audioBytes": n.audio_bytes,
-            "decodedSeconds": n.decoded_seconds,
-            "error": n.error,
-            "events": n.events,
-            "sequence": n.sequence,
-            "crownClickSequence": n.crown_click_sequence,
-            "crownClickReceivedAt": n.crown_click_received_at,
-            "lastReplySID": n.last_reply_sid,
-            "officialCloudEnabled": false,
+            "demandMode": self.mic_config.demand_mode.as_str(),
+            "sourceMode": self.mic_config.source_mode.as_str(),
+            "startDebounceMs": self.mic_config.start_debounce_ms,
+            "stopGraceMs": self.mic_config.stop_grace_ms,
+            "preemptCaptions": self.mic_config.preempt_captions,
+            "activeConsumers": active_consumers,
+            "demandOwned": running && self.vm.demand_owned,
+            "running": running,
         })
     }
 
-    /// `GET /v1/virtual-mic` (frozen schema, `SpeechController.swift:505-531` subset).
-    fn virtual_mic_json(&self, audio: AudioStatus, connected: bool) -> Value {
+    /// Exact 14-key POST virtual-mic payload (strictly omits the 4 GET-only mode keys).
+    pub(super) fn virtual_mic_post_json(&self, audio: AudioStatus, connected: bool) -> Value {
         let vm = &self.vm;
         let running = matches!(self.state, SessionState::VirtualMic(_));
         let stale = vm.last_audio_at.is_none_or(|t| t.elapsed() > Duration::from_secs(10));
@@ -546,20 +504,26 @@ impl Inner {
             (0.0, 0, 0.0, None)
         };
         json!({
-            "running": running,
-            "audioState": audio_state,
-            "source": "glasses",
+            "running": running, "audioState": audio_state, "source": "glasses",
             "engine": "virtual-microphone",
             "stopping": self.state == SessionState::Stopping && vm.sid.is_some(),
-            "sid": vm.sid,
-            "audioPackets": vm.audio_packets,
-            "decodedSeconds": decoded,
-            "decodeErrors": errors,
-            "audioRMS": rms,
-            "recording": Value::Null,
+            "sid": vm.sid, "audioPackets": vm.audio_packets, "decodedSeconds": decoded,
+            "decodeErrors": errors, "audioRMS": rms, "recording": Value::Null,
             "virtualMicrophone": channels.get(0).cloned().unwrap_or(Value::Null),
-            "virtualMicrophones": channels,
-            "error": vm.error.clone().or(audio_error),
+            "virtualMicrophones": channels, "error": vm.error.clone().or(audio_error),
         })
+    }
+
+    /// Exact 18-key `GET /v1/virtual-mic` payload (14 base keys + 4 mode keys).
+    pub(super) fn virtual_mic_get_json(&self, audio: AudioStatus, connected: bool, active_consumers: usize) -> Value {
+        let mut obj = self.virtual_mic_post_json(audio, connected);
+        let running = matches!(self.state, SessionState::VirtualMic(_));
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("demandMode".into(), json!(self.mic_config.demand_mode.as_str()));
+            map.insert("sourceMode".into(), json!(self.mic_config.source_mode.as_str()));
+            map.insert("activeConsumers".into(), json!(active_consumers));
+            map.insert("demandOwned".into(), json!(running && self.vm.demand_owned));
+        }
+        obj
     }
 }

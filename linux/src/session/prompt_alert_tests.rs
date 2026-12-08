@@ -235,11 +235,10 @@ async fn prompt_alert_handles_glasses_exit_disconnect_and_shutdown() {
     t.clear();
     let sid2 = open_alert(&c, &t, "A", "B", Some(10_000)).await;
     assert_eq!(c.state(), SessionState::PromptAlert(sid2));
-    c.handle_inbound(InboundEvent::ConnectionLost {
-        reason: "ble dropped".into(),
-    });
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "ble dropped".into() });
     assert_eq!(c.state(), SessionState::Idle);
     assert!(!t.frames().iter().any(|m| m.protocol_id == PR && m.message_type == Some(3)));
+    c.handle_inbound(InboundEvent::LinkReady { generation: 1, handshake: vec![] });
 
     t.clear();
     let sid3 = open_alert(&c, &t, "A", "B", Some(10_000)).await;

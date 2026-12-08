@@ -452,11 +452,12 @@ mod tests {
         t.inner.supervisor.lock().unwrap().on_connected();
         let sink = Arc::new(RecordingSink::default());
         let _feed = install_fake_link(&t, sink.clone());
+        assert!(matches!(next_event(&mut rx).await, InboundEvent::LinkReady { generation: 1, .. }));
         t.interrupt_data_channel().await;
         assert!(sink.released.load(Ordering::SeqCst));
         assert!(matches!(
             next_event(&mut rx).await,
-            InboundEvent::ConnectionLost { .. }
+            InboundEvent::ConnectionLost { generation: 1, .. }
         ));
         assert!(!t.diagnostics().data_channel_ready);
         assert!(t.inner.supervisor.lock().unwrap().has_ever_connected());

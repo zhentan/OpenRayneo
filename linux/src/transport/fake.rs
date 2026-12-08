@@ -5,8 +5,8 @@
 
 use super::{mark_lost, mark_ready, INBOUND_CAPACITY};
 use crate::types::{
-    BleDiagnostics, BridgeError, GlassesTransport, InboundEvent, RemoteMessage,
-    TransportDiagnostics,
+    next_receive_order, BleDiagnostics, BridgeError, GlassesTransport, InboundEvent,
+    PreWriteCheck, RemoteMessage, TransportDiagnostics,
 };
 use async_trait::async_trait;
 use std::sync::Mutex;
@@ -40,30 +40,71 @@ impl FakeTransport {
         }
     }
 
-    /// Forces readiness; `true` behaves like a successful connect.
+    /// Forces readiness; `true` behaves like a successful connect and emits `LinkReady`.
     pub fn set_connected(&self, ready: bool) {
         let mut state = self.state.lock().unwrap();
         if ready {
             mark_ready(&mut state.diag, BleDiagnostics::default());
+            let generation = state.diag.connection_generation;
+            let _ = self.tx.send(InboundEvent::LinkReady {
+                generation,
+                handshake: Vec::new(),
+            });
         } else {
             mark_lost(&mut state.diag, "disconnected");
             state.diag.last_error = None;
         }
     }
 
+    /// Marks ready, bumps generation, and broadcasts `LinkReady` with `handshake`.
+    pub fn emit_link_ready(&self, mut handshake: Vec<RemoteMessage>) -> u64 {
+        for msg in &mut handshake {
+            if msg.received_order == 0 {
+                msg.received_order = next_receive_order();
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        mark_ready(&mut state.diag, BleDiagnostics::default());
+        let generation = state.diag.connection_generation;
+        let _ = self.tx.send(InboundEvent::LinkReady {
+            generation,
+            handshake,
+        });
+        generation
+    }
+
     pub fn set_fail_connect(&self, err: Option<BridgeError>) {
         self.state.lock().unwrap().fail_connect = err;
     }
 
-    pub fn emit_inbound(&self, msg: RemoteMessage) {
-        let _ = self.tx.send(InboundEvent::RemoteMessage(msg));
+    pub fn emit_inbound(&self, mut msg: RemoteMessage) {
+        if msg.received_order == 0 {
+            msg.received_order = next_receive_order();
+        }
+        let generation = self.state.lock().unwrap().diag.connection_generation;
+        let _ = self.tx.send(InboundEvent::RemoteMessage {
+            generation,
+            message: msg,
+        });
+    }
+
+    pub fn emit_inbound_for_generation(&self, generation: u64, mut msg: RemoteMessage) {
+        if msg.received_order == 0 {
+            msg.received_order = next_receive_order();
+        }
+        let _ = self.tx.send(InboundEvent::RemoteMessage {
+            generation,
+            message: msg,
+        });
     }
 
     /// Resets readiness and broadcasts `ConnectionLost`, like a BLE drop.
     pub fn emit_connection_lost(&self, reason: impl Into<String>) {
         let reason = reason.into();
-        mark_lost(&mut self.state.lock().unwrap().diag, &reason);
-        let _ = self.tx.send(InboundEvent::ConnectionLost { reason });
+        let mut state = self.state.lock().unwrap();
+        let generation = state.diag.connection_generation;
+        mark_lost(&mut state.diag, &reason);
+        let _ = self.tx.send(InboundEvent::ConnectionLost { generation, reason });
     }
 
     pub fn sent_frames(&self) -> Vec<Vec<u8>> {
@@ -86,6 +127,11 @@ impl GlassesTransport for FakeTransport {
         state.diag.recovery_suspended = false;
         if !state.diag.data_channel_ready {
             mark_ready(&mut state.diag, BleDiagnostics::default());
+            let generation = state.diag.connection_generation;
+            let _ = self.tx.send(InboundEvent::LinkReady {
+                generation,
+                handshake: Vec::new(),
+            });
         }
         Ok(state.diag.clone())
     }
@@ -111,8 +157,32 @@ impl GlassesTransport for FakeTransport {
         Ok(())
     }
 
+    async fn send_frame_checked(
+        &self,
+        expected_gen: u64,
+        frame: Vec<u8>,
+        pre_write_check: PreWriteCheck,
+    ) -> Result<(), BridgeError> {
+        let mut state = self.state.lock().unwrap();
+        if !state.diag.data_channel_ready || state.diag.connection_generation != expected_gen {
+            return Err(BridgeError::service_unavailable(
+                "BLE data channel generation changed or is not ready",
+            ));
+        }
+        pre_write_check()?;
+        state.sent.push(frame);
+        Ok(())
+    }
+
     fn subscribe_inbound(&self) -> broadcast::Receiver<InboundEvent> {
         self.tx.subscribe()
+    }
+
+    fn subscribe_inbound_synced(
+        &self,
+    ) -> (TransportDiagnostics, broadcast::Receiver<InboundEvent>) {
+        let state = self.state.lock().unwrap();
+        (state.diag.clone(), self.tx.subscribe())
     }
 
     async fn interrupt_data_channel(&self) {
@@ -156,6 +226,10 @@ mod tests {
         let d = fake.connect().await.unwrap();
         assert!(d.ble_ready && d.data_channel_ready && d.transport == TransportKind::Ble);
         assert_eq!(d.connection_generation, 1);
+        assert!(matches!(
+            next_event(&mut rx).await,
+            InboundEvent::LinkReady { generation: 1, .. }
+        ));
 
         fake.send_frame(vec![1, 2]).await.unwrap();
         fake.send_frame(vec![3]).await.unwrap();
@@ -164,12 +238,13 @@ mod tests {
         assert!(fake.sent_frames().is_empty());
 
         fake.emit_inbound(sample_message());
-        assert!(
-            matches!(next_event(&mut rx).await, InboundEvent::RemoteMessage(m) if m.protocol_id == 0x0d)
-        );
+        assert!(matches!(
+            next_event(&mut rx).await,
+            InboundEvent::RemoteMessage { generation: 1, message } if message.protocol_id == 0x0d && message.received_order > 0
+        ));
         fake.emit_connection_lost("link dropped");
         match next_event(&mut rx).await {
-            InboundEvent::ConnectionLost { reason } => assert_eq!(reason, "link dropped"),
+            InboundEvent::ConnectionLost { generation: 1, reason } => assert_eq!(reason, "link dropped"),
             other => panic!("unexpected {other:?}"),
         }
         let d = fake.diagnostics();
@@ -178,12 +253,16 @@ mod tests {
 
         fake.set_connected(true);
         assert_eq!(fake.diagnostics().connection_generation, 2);
+        assert!(matches!(
+            next_event(&mut rx).await,
+            InboundEvent::LinkReady { generation: 2, .. }
+        ));
         fake.suspend_recovery().await;
         assert!(fake.diagnostics().recovery_suspended);
         fake.interrupt_data_channel().await;
         assert!(matches!(
             next_event(&mut rx).await,
-            InboundEvent::ConnectionLost { .. }
+            InboundEvent::ConnectionLost { generation: 2, .. }
         ));
         fake.set_connected(false);
         assert!(!fake.diagnostics().ble_ready);

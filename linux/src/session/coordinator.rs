@@ -1,34 +1,37 @@
 // Copyright 2026 OpenRayneo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Session coordinator: owns the business sequence counter (`0x4000..`), the
-//! session contention matrix, `0x17` virtual-mic and `0x0d` native-assistant
-//! I/O, and routes inbound Opus audio into the [`AudioEngine`].
-//!
-//! Parity targets: `BridgeController.postNotification`, `SpeechController.start`
-//! and `NativeAssistantController`. The transport owns `55AA` ACKs and
-//! reconnection; this coordinator never sends ACKs and never calls `connect()`
-//! in response to `ConnectionLost`. Virtual-mic and native session flows live in
-//! the sibling `virtual_mic` and `native` modules.
+//! Session coordinator: owns business sequencing (`0x4000..`), contention matrix,
+//! generation-fenced inbound dispatch with owner-tagged [`DeferredAction`]s,
+//! bounded `wire_op_lock` sends, and deadline-bounded shutdown.
 
-use super::{Inner, CROWN_DISMISS_GRACE};
+use super::captions::apply_captions_inbound_locked;
+use super::glasses::apply_launcher_inbound_locked;
+use super::mic_demand::{
+    DeferredAction, PeerCaptionsState, PeerState, StopReason, DEMAND_RETRY_COOLDOWN,
+    PEER_RECONCILE_GRACE, SHUTDOWN_BUDGET, WIRE_WRITE_TIMEOUT,
+};
+use super::native::apply_native_inbound_locked;
+use super::{apply_prompt_inbound_locked, freeze_vm_terminal_status, Inner, SessionState, CROWN_DISMISS_GRACE};
 use crate::protocol::messages::{
     build_native_assistant_control_frame, build_notification_frame, build_prompt_exit_frame,
-    parse_crown_telemetry, CrownTelemetry, PROMPT_TYPE_AUDIO, PROMPT_TYPE_EXIT, PROMPT_TYPE_RESULT,
+    parse_crown_telemetry, CrownTelemetry,
 };
 use crate::protocol::{PROTO_CAPTIONS, PROTO_LAUNCHER, PROTO_NATIVE_ASSISTANT, PROTO_PROMPT};
 use crate::types::{
-    now_unix_ms, AudioEngine, AudioMode, BridgeError, GlassesTransport, InboundEvent,
-    RemoteMessage, TransportDiagnostics, VirtualAudioDeviceInfo,
+    now_unix_ms, AudioEngine, AudioMode, BridgeError, ConsumerSnapshot, GlassesTransport,
+    InboundEvent, MicModeConfig, PreWriteCheck, RemoteMessage, TransportDiagnostics,
+    VirtualAudioDeviceInfo,
 };
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-pub use super::SessionState;
+pub use super::SessionState as CoordSessionState;
 
 /// First business sequence number (transport owns `0x0000..`).
 pub const SEQUENCE_START: u16 = 0x4000;
@@ -39,7 +42,7 @@ pub const NATIVE_TYPE_STATE: u64 = 9;
 const DEFAULT_APP_ID: &str = "com.openrayneo.bridge";
 const DEFAULT_APP_NAME: &str = "OpenRayneo Bridge";
 
-/// Owns business sequencing, contention, and inbound `0x17` / `0x0d` routing.
+/// Owns business sequencing, contention, and inbound `0x17`/`0x13`/`0x0d`/`0x0f` routing.
 pub struct SessionCoordinator {
     pub(super) transport: Arc<dyn GlassesTransport>,
     pub(super) audio: Arc<dyn AudioEngine>,
@@ -52,14 +55,14 @@ pub struct SessionCoordinator {
     pub(super) launcher_read_timeout: Duration,
     pub(super) launcher_cmd_timeout: Duration,
     pub(super) launcher_stale_grace: Duration,
+    pub(super) peer_reconcile_grace: Duration,
+    pub(super) demand_retry_cooldown: Duration,
+    pub(super) wire_write_timeout: Duration,
     pub(super) client_id: String,
-    sequence: AtomicU16,
-    inner: Mutex<Inner>,
-    /// Serializes session start/stop frame sequences. Held only across the brief
-    /// `send_frame` calls, never across the `0x17 type=2` accept wait.
+    sequence: Arc<AtomicU16>,
+    pub(super) inner: Arc<Mutex<Inner>>,
+    pub(super) demand_notify: Arc<Notify>,
     pub(super) wire_op_lock: tokio::sync::Mutex<()>,
-    /// Single-flight serialization for `0x0f` launcher reads & commands so
-    /// concurrent calls cannot misattribute replies.
     pub(super) launcher_op_lock: tokio::sync::Mutex<()>,
 }
 
@@ -69,6 +72,18 @@ impl SessionCoordinator {
         audio: Arc<dyn AudioEngine>,
         prompt_accept_timeout: Duration,
     ) -> Self {
+        let diag = transport.diagnostics();
+        let initial = Inner {
+            coord_ready: diag.data_channel_ready,
+            coord_generation: diag.connection_generation,
+            peer_state: if diag.data_channel_ready {
+                PeerState::Reconciled
+            } else {
+                PeerState::Disconnected
+            },
+            ..Inner::default()
+        };
+        audio.set_source_mode(initial.mic_config.source_mode);
         Self {
             transport,
             audio,
@@ -81,15 +96,18 @@ impl SessionCoordinator {
             launcher_read_timeout: Duration::from_secs(5),
             launcher_cmd_timeout: Duration::from_secs(3),
             launcher_stale_grace: Duration::from_secs(3),
+            peer_reconcile_grace: PEER_RECONCILE_GRACE,
+            demand_retry_cooldown: DEMAND_RETRY_COOLDOWN,
+            wire_write_timeout: WIRE_WRITE_TIMEOUT,
             client_id: uuid::Uuid::new_v4().simple().to_string(),
-            sequence: AtomicU16::new(SEQUENCE_START),
-            inner: Mutex::new(Inner::default()),
+            sequence: Arc::new(AtomicU16::new(SEQUENCE_START)),
+            inner: Arc::new(Mutex::new(initial)),
+            demand_notify: Arc::new(Notify::new()),
             wire_op_lock: tokio::sync::Mutex::new(()),
             launcher_op_lock: tokio::sync::Mutex::new(()),
         }
     }
 
-    /// Same as [`Self::new`] with the upstream 5 s `0x17 type=2` accept timeout.
     pub fn with_default_timeout(
         transport: Arc<dyn GlassesTransport>,
         audio: Arc<dyn AudioEngine>,
@@ -97,76 +115,77 @@ impl SessionCoordinator {
         Self::new(transport, audio, Duration::from_secs(5))
     }
 
-    /// Test hook: scales `duration` seconds so auto-stop is observable quickly.
-    #[cfg(test)]
-    pub(crate) fn with_duration_unit(mut self, unit: Duration) -> Self {
-        self.duration_unit = unit;
+    /// Configures initial virtual-mic demand and source routing settings (CLI / env).
+    pub fn with_mic_config(self, config: MicModeConfig) -> Self {
+        self.audio.set_source_mode(config.source_mode);
+        self.lock().mic_config = config;
         self
     }
 
-    /// Test hook: overrides the `0x13` accept (`type=2` / `type=8`) timeout.
     #[cfg(test)]
-    pub(crate) fn with_caption_accept_timeout(mut self, timeout: Duration) -> Self {
-        self.caption_accept_timeout = timeout;
-        self
-    }
-
-    /// Test hook: overrides the `0x13` post-layout settle delay.
+    pub(crate) fn with_duration_unit(mut self, unit: Duration) -> Self { self.duration_unit = unit; self }
     #[cfg(test)]
-    pub(crate) fn with_caption_settle(mut self, settle: Duration) -> Self {
-        self.caption_settle = settle;
-        self
-    }
-
-    /// Test hook: overrides `0x0f` read and command timeouts independently.
+    pub(crate) fn with_caption_accept_timeout(mut self, t: Duration) -> Self { self.caption_accept_timeout = t; self }
+    #[cfg(test)]
+    pub(crate) fn with_caption_settle(mut self, s: Duration) -> Self { self.caption_settle = s; self }
     #[cfg(test)]
     pub(crate) fn with_launcher_timeouts(mut self, read: Duration, cmd: Duration) -> Self {
-        self.launcher_read_timeout = read;
-        self.launcher_cmd_timeout = cmd;
-        self.launcher_stale_grace = cmd;
-        self
+        self.launcher_read_timeout = read; self.launcher_cmd_timeout = cmd; self.launcher_stale_grace = cmd; self
     }
-
-    /// Test hook: overrides the `0x0f` unsettled late-reply grace window.
     #[cfg(test)]
-    pub(crate) fn with_launcher_stale_grace(mut self, grace: Duration) -> Self {
-        self.launcher_stale_grace = grace;
-        self
-    }
-
-    /// Test hook: overrides the Smart Crown dismissal startup grace window.
+    pub(crate) fn with_launcher_stale_grace(mut self, g: Duration) -> Self { self.launcher_stale_grace = g; self }
     #[cfg(test)]
-    pub(crate) fn with_crown_grace(mut self, grace: Duration) -> Self {
-        self.crown_grace = grace;
-        self
-    }
-
-    /// Test hook: scales `PromptAlert` / `clear_after_ms` durations (`unit` per 1000 ms).
+    pub(crate) fn with_crown_grace(mut self, g: Duration) -> Self { self.crown_grace = g; self }
     #[cfg(test)]
-    pub(crate) fn with_prompt_duration_scale(mut self, unit: Duration) -> Self {
-        self.prompt_duration_unit = unit;
-        self
-    }
-
-    /// Test hook: holds the wire lock to park start/stop flows deterministically.
+    pub(crate) fn with_prompt_duration_scale(mut self, u: Duration) -> Self { self.prompt_duration_unit = u; self }
     #[cfg(test)]
-    pub(crate) async fn hold_wire_ops(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.wire_op_lock.lock().await
-    }
+    pub(crate) fn with_peer_reconcile_grace(mut self, g: Duration) -> Self { self.peer_reconcile_grace = g; self }
+    #[cfg(test)]
+    pub(crate) fn with_demand_cooldown(mut self, c: Duration) -> Self { self.demand_retry_cooldown = c; self }
+    #[cfg(test)]
+    pub(crate) fn with_wire_write_timeout(mut self, t: Duration) -> Self { self.wire_write_timeout = t; self }
+    #[cfg(test)]
+    pub(crate) async fn hold_wire_ops(&self) -> tokio::sync::MutexGuard<'_, ()> { self.wire_op_lock.lock().await }
 
-    /// Subscribes immediately (no missed events) and drives [`Self::handle_inbound`].
+    /// Subscribes atomically via `subscribe_inbound_synced` and drives [`Self::handle_inbound`].
     pub fn spawn_inbound_loop(self: &Arc<Self>) -> JoinHandle<()> {
-        let mut rx = self.transport.subscribe_inbound();
+        let (diag, mut rx) = self.transport.subscribe_inbound_synced();
+        self.sync_transport_snapshot(diag);
         let me = Arc::clone(self);
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(event) => me.handle_inbound(event),
-                    Err(RecvError::Lagged(n)) => tracing::warn!("inbound loop lagged {n} events"),
+                    Err(RecvError::Lagged(n)) => {
+                        tracing::warn!("inbound loop lagged {n} events; retiring active link");
+                        let lagged_gen = match me.transport.retire_active_for_lag().await {
+                            Some(gen) => gen,
+                            None => me.lock().coord_generation,
+                        };
+                        me.connection_lost(lagged_gen, "inbound broadcast lagged");
+                        let (diag, new_rx) = me.transport.subscribe_inbound_synced();
+                        me.sync_transport_snapshot(diag);
+                        rx = new_rx;
+                    }
                     Err(RecvError::Closed) => break,
                 }
             }
         })
+    }
+
+    fn sync_transport_snapshot(&self, diag: TransportDiagnostics) {
+        let mut inner = self.lock();
+        if diag.data_channel_ready && diag.connection_generation > inner.coord_generation {
+            inner.coord_generation = diag.connection_generation;
+            inner.coord_ready = true;
+            inner.peer_state = PeerState::Reconciled;
+            inner.peer_captions = PeerCaptionsState::Inactive;
+            inner.had_prior_0x17_on_generation = false;
+            inner.last_foreign_exit_sent = None;
+        } else if !diag.data_channel_ready && inner.coord_ready {
+            inner.coord_ready = false;
+            inner.peer_state = PeerState::Disconnected;
+        }
     }
 
     pub(super) fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -174,14 +193,7 @@ impl SessionCoordinator {
     }
 
     pub(super) fn next_sequence(&self) -> u16 {
-        let mut current = self.sequence.load(Ordering::SeqCst);
-        loop {
-            let next = if current >= SEQUENCE_END { SEQUENCE_START } else { current + 1 };
-            match self.sequence.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => return current,
-                Err(actual) => current = actual,
-            }
-        }
+        alloc_sequence(&self.sequence)
     }
 
     pub(super) fn require_connected(&self) -> Result<(), BridgeError> {
@@ -195,23 +207,66 @@ impl SessionCoordinator {
         }
     }
 
+    /// Bounded send for `wire_op_lock` holders: interrupts active generation on timeout.
+    pub(super) async fn send_bounded(&self, frame: Vec<u8>) -> Result<(), BridgeError> {
+        let conn_gen = self.transport.diagnostics().connection_generation;
+        match tokio::time::timeout(self.wire_write_timeout, self.transport.send_frame(frame)).await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                self.transport.interrupt_data_channel_if_generation(conn_gen).await;
+                Err(BridgeError::gateway_timeout("timed out writing frame to glasses"))
+            }
+        }
+    }
+
+    /// Bounded generation-pinned send executing `pre_write_check` inside the link write lock.
+    pub(super) async fn send_bounded_checked(
+        &self,
+        expected_gen: u64,
+        frame: Vec<u8>,
+        pre_write_check: PreWriteCheck,
+    ) -> Result<(), BridgeError> {
+        match tokio::time::timeout(
+            self.wire_write_timeout,
+            self.transport.send_frame_checked(expected_gen, frame, pre_write_check),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                self.transport.interrupt_data_channel_if_generation(expected_gen).await;
+                Err(BridgeError::gateway_timeout("timed out writing frame to glasses"))
+            }
+        }
+    }
+
     pub(super) async fn send_native(&self, msg_type: u64, rc: i64) -> Result<(), BridgeError> {
-        let body = json!({ "rc": rc });
-        let frame = build_native_assistant_control_frame(self.next_sequence(), msg_type, &body)?;
-        self.transport.send_frame(frame).await
+        let frame = build_native_assistant_control_frame(self.next_sequence(), msg_type, &json!({ "rc": rc }))?;
+        self.send_bounded(frame).await
     }
 
     pub(super) async fn send_prompt_exit(&self, sid: &str) -> Result<(), BridgeError> {
         let frame = build_prompt_exit_frame(self.next_sequence(), sid)?;
-        self.transport.send_frame(frame).await
+        self.send_bounded(frame).await
     }
 
-    /// Starts the decoder for the session holding `state`; returns its owner epoch.
+    pub(super) async fn send_prompt_exit_for_gen(
+        &self,
+        expected_gen: u64,
+        sid: &str,
+    ) -> Result<(), BridgeError> {
+        let frame = build_prompt_exit_frame(self.next_sequence(), sid)?;
+        self.send_bounded_checked(expected_gen, frame, Box::new(|| Ok(()))).await
+    }
+
+    /// Starts the decoder owned by the session holding `state`; returns its owner epoch.
     pub(super) fn start_audio(&self, inner: &mut Inner, mode: AudioMode) -> Result<u64, BridgeError> {
-        self.audio.start_stream(mode)?;
-        inner.audio_owner += 1;
-        inner.session_audio = Some(inner.audio_owner);
-        Ok(inner.audio_owner)
+        let next_owner = inner.audio_owner + 1;
+        self.audio.start_stream_owned(mode, next_owner)?;
+        inner.audio_owner = next_owner;
+        inner.session_audio = Some(next_owner);
+        Ok(next_owner)
     }
 
     /// Stops the decoder only while `owner` still owns it (stale holders are no-ops).
@@ -220,15 +275,8 @@ impl SessionCoordinator {
             inner.session_audio = None;
         }
         if inner.audio_owner == owner {
-            self.audio.stop_stream();
+            self.audio.stop_stream_owned(owner);
             inner.audio_owner += 1;
-        }
-    }
-
-    /// Releases the decoder started by the session that just left `state`.
-    pub(super) fn release_session_audio(&self, inner: &mut Inner) {
-        if let Some(owner) = inner.session_audio.take() {
-            self.release_audio(inner, owner);
         }
     }
 
@@ -239,22 +287,11 @@ impl SessionCoordinator {
         inner.audio_owner += 1;
     }
 
-    /// Current contention state.
-    pub fn state(&self) -> SessionState {
-        self.lock().state.clone()
-    }
-
-    pub fn diagnostics(&self) -> TransportDiagnostics {
-        self.transport.diagnostics()
-    }
-
-    pub async fn connect(&self) -> Result<TransportDiagnostics, BridgeError> {
-        self.transport.connect().await
-    }
-
-    pub async fn prepare_pairing(&self) -> Result<TransportDiagnostics, BridgeError> {
-        self.transport.prepare_pairing().await
-    }
+    pub fn state(&self) -> SessionState { self.lock().state.clone() }
+    pub fn diagnostics(&self) -> TransportDiagnostics { self.transport.diagnostics() }
+    pub async fn connect(&self) -> Result<TransportDiagnostics, BridgeError> { self.transport.connect().await }
+    pub async fn prepare_pairing(&self) -> Result<TransportDiagnostics, BridgeError> { self.transport.prepare_pairing().await }
+    pub fn audio_devices(&self) -> Vec<VirtualAudioDeviceInfo> { self.audio.devices() }
 
     pub async fn recover_data_channel(&self) -> TransportDiagnostics {
         self.transport.interrupt_data_channel().await;
@@ -264,10 +301,6 @@ impl SessionCoordinator {
     pub async fn suspend_recovery(&self) -> TransportDiagnostics {
         self.transport.suspend_recovery().await;
         self.transport.diagnostics()
-    }
-
-    pub fn audio_devices(&self) -> Vec<VirtualAudioDeviceInfo> {
-        self.audio.devices()
     }
 
     /// `0x15` HUD notification; allowed in every connected state (non-exclusive).
@@ -295,111 +328,238 @@ impl SessionCoordinator {
             "type": 1,
         });
         let frame = build_notification_frame(self.next_sequence(), &payload)?;
-        self.transport.send_frame(frame).await
+        self.send_bounded(frame).await
     }
 
-    /// Stops any active session and the audio engine (daemon shutdown).
+    /// Zero-arg graceful shutdown wrapper delegating to `shutdown_with_deadline(now + 6 s)`.
     pub async fn shutdown(&self) {
+        self.shutdown_with_deadline(tokio::time::Instant::now() + SHUTDOWN_BUDGET).await;
+    }
+
+    /// Deadline-bounded daemon shutdown: cancels waiters, tears down active sessions,
+    /// cancels kicks/PipeWire waits, and stops audio within `deadline`.
+    pub async fn shutdown_with_deadline(&self, deadline: tokio::time::Instant) {
         {
             let mut inner = self.lock();
             inner.shutting_down = true;
-            let err = BridgeError::service_unavailable("daemon is shutting down");
-            inner.cancel_launcher_waiters(&err);
+            if inner.replacement_token.is_some() {
+                inner.replacement_cancelled = true;
+            }
+            inner.cancel_launcher_waiters(&BridgeError::service_unavailable("daemon is shutting down"));
         }
-        self.stop_virtual_mic().await;
-        let _ = self.stop_prompt_alert().await;
-        self.stop_captions_any().await;
-        let _ = self.stop_native(None).await;
+        self.demand_notify.notify_waiters();
+        self.audio.begin_shutdown();
+        let teardown = async {
+            self.stop_virtual_mic_with_reason(StopReason::Shutdown).await;
+            let _ = self.stop_prompt_alert().await;
+            self.stop_captions_any().await;
+            let _ = self.stop_native(None).await;
+        };
+        if tokio::time::timeout_at(deadline, teardown).await.is_err() {
+            tracing::warn!("shutdown teardown hit deadline; interrupting BLE link");
+            self.transport.begin_shutdown();
+            self.transport.interrupt_data_channel().await;
+        }
+        self.transport.begin_shutdown();
         let mut inner = self.lock();
-        let err = BridgeError::service_unavailable("daemon is shutting down");
-        inner.cancel_launcher_waiters(&err);
+        inner.cancel_launcher_waiters(&BridgeError::service_unavailable("daemon is shutting down"));
+        let freeze_vm = inner.vm_holds_mic();
         self.force_stop_audio(&mut inner);
+        if freeze_vm {
+            freeze_vm_terminal_status(&mut inner, self.audio.status(), &self.audio.devices());
+        }
     }
 
-    /// Applies one transport event. `55AA` ACK frames are ignored.
+    /// Applies one generation-tagged transport event without re-locking `inner`.
     pub fn handle_inbound(&self, event: InboundEvent) {
         match event {
-            InboundEvent::ConnectionLost { reason } => self.connection_lost(&reason),
-            InboundEvent::RemoteMessage(msg) if msg.is_ack => {}
-            InboundEvent::RemoteMessage(msg) => {
-                if msg.audio_data.is_none() {
-                    let cmd = msg.json.as_ref().and_then(|j| j.get("cmd")).and_then(Value::as_str);
-                    let rc = msg.json.as_ref().and_then(|j| j.get("rc")).and_then(Value::as_i64);
-                    tracing::debug!(
-                        proto = format_args!("0x{:02x}", msg.protocol_id),
-                        msg_type = ?msg.message_type,
-                        seq = msg.sequence,
-                        ?cmd,
-                        ?rc,
-                        "inbound glasses message"
+            InboundEvent::LinkReady { generation, handshake } => {
+                let snap = self.audio.consumer_snapshot();
+                let mut deferred = Vec::new();
+                {
+                    let mut inner = self.lock();
+                    if inner.shutting_down
+                        || generation < inner.coord_generation
+                        || (generation == inner.coord_generation && inner.coord_ready)
+                    {
+                        return;
+                    }
+                    inner.coord_generation = generation;
+                    inner.coord_ready = true;
+                    inner.had_prior_0x17_on_generation = false;
+                    inner.last_foreign_exit_sent = None;
+                    inner.peer_captions = PeerCaptionsState::Inactive;
+                    inner.peer_state = PeerState::Unknown { generation, grace_elapsed: false };
+                    for msg in &handshake {
+                        apply_inbound_locked(
+                            &mut inner, generation, msg, self.crown_grace, snap,
+                            self.audio.as_ref(), &mut deferred,
+                        );
+                    }
+                    if matches!(inner.peer_state, PeerState::Unknown { generation: g, .. } if g == generation) {
+                        deferred.push(DeferredAction::SpawnPeerReconcileGrace { generation });
+                    }
+                }
+                self.execute_deferred(deferred);
+                self.demand_notify.notify_one();
+            }
+            InboundEvent::ConnectionLost { generation, reason } => {
+                self.connection_lost(generation, &reason);
+            }
+            InboundEvent::RemoteMessage { generation, message } => {
+                if message.is_ack {
+                    return;
+                }
+                let snap = self.audio.consumer_snapshot();
+                let mut deferred = Vec::new();
+                {
+                    let mut inner = self.lock();
+                    if !inner.coord_ready || generation != inner.coord_generation {
+                        return;
+                    }
+                    apply_inbound_locked(
+                        &mut inner, generation, &message, self.crown_grace, snap,
+                        self.audio.as_ref(), &mut deferred,
                     );
                 }
-                match msg.protocol_id {
-                    PROTO_PROMPT => self.handle_prompt(&msg),
-                    PROTO_CAPTIONS => self.handle_captions_inbound(&msg),
-                    PROTO_NATIVE_ASSISTANT => self.handle_native(&msg),
-                    PROTO_LAUNCHER => self.handle_launcher(&msg),
-                    _ => {}
-                }
+                self.execute_deferred(deferred);
             }
         }
     }
 
-    fn handle_launcher(&self, msg: &RemoteMessage) {
-        self.handle_launcher_inbound(msg);
-        let Some(telemetry) = parse_crown_telemetry(msg) else {
-            return;
-        };
-        let mut inner = self.lock();
-        if telemetry == CrownTelemetry::Click {
-            let received_ms = if msg.received_at_ms == 0 { now_unix_ms() } else { msg.received_at_ms };
-            inner.native.crown_click_sequence += 1;
-            inner.native.crown_click_received_at = Some(received_ms as f64 / 1000.0);
+    fn execute_deferred(&self, deferred: Vec<DeferredAction>) {
+        for action in deferred {
+            match action {
+                DeferredAction::ReleaseAudio { expected_owner } => {
+                    self.audio.stop_stream_owned(expected_owner);
+                }
+                DeferredAction::PushVmAudio { expected_owner, data } => {
+                    if let Err(err) = self.audio.push_opus_packet_owned(&data, expected_owner) {
+                        tracing::debug!("virtual mic packet rejected: {err}");
+                    }
+                }
+                DeferredAction::PushNativeAudio { expected_owner, capture_gen, data } => {
+                    let pushed = self.audio.push_opus_packet_owned(&data, expected_owner);
+                    let decoded = self.audio.status().decoded_seconds;
+                    let mut inner = self.lock();
+                    if matches!(inner.state, SessionState::NativeCapturing(_))
+                        && inner.native.capture_gen == capture_gen
+                        && inner.session_audio == Some(expected_owner)
+                    {
+                        inner.native.decoded_seconds = decoded;
+                        if let Err(err) = pushed {
+                            inner.native.error = Some(err.message);
+                        }
+                    }
+                }
+                DeferredAction::SendPromptExit { expected_gen, sid } => {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let (transport, seq, timeout) =
+                            (Arc::clone(&self.transport), Arc::clone(&self.sequence), self.wire_write_timeout);
+                        handle.spawn(async move {
+                            if let Ok(frame) = build_prompt_exit_frame(alloc_sequence(&seq), &sid) {
+                                let _ = tokio::time::timeout(
+                                    timeout,
+                                    transport.send_frame_checked(expected_gen, frame, Box::new(|| Ok(()))),
+                                )
+                                .await;
+                            }
+                        });
+                    }
+                }
+                DeferredAction::SpawnPeerReconcileGrace { generation } => {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let (inner_arc, notify, delay) =
+                            (Arc::clone(&self.inner), Arc::clone(&self.demand_notify), self.peer_reconcile_grace);
+                        handle.spawn(async move {
+                            tokio::time::sleep(delay).await;
+                            let settled = {
+                                let mut inner = inner_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                if inner.coord_generation == generation
+                                    && matches!(inner.peer_state, PeerState::Unknown { generation: g, .. } if g == generation)
+                                {
+                                    inner.peer_state = PeerState::Unknown { generation, grace_elapsed: true };
+                                    inner.try_settle_peer_reconciled()
+                                } else {
+                                    false
+                                }
+                            };
+                            if settled {
+                                notify.notify_one();
+                            }
+                        });
+                    }
+                }
+                DeferredAction::TriggerCaptionsCrownDismiss => {
+                    let _ = self.trigger_captions_crown_dismiss();
+                }
+                DeferredAction::WakeDemand => self.demand_notify.notify_one(),
+            }
         }
-        if matches!(inner.state, SessionState::PromptAlert(_)) && inner.alert.accepted {
-            if let Some(opened_at) = inner.alert.opened_at {
-                if opened_at.elapsed() >= self.crown_grace {
+    }
+
+    fn connection_lost(&self, generation: u64, reason: &str) {
+        {
+            let mut inner = self.lock();
+            if generation != inner.coord_generation {
+                return;
+            }
+            let freeze_vm = inner.vm_holds_mic();
+            self.force_stop_audio(&mut inner);
+            if freeze_vm {
+                freeze_vm_terminal_status(&mut inner, self.audio.status(), &self.audio.devices());
+            }
+            inner.reset_on_connection_lost(reason);
+        }
+        self.demand_notify.notify_one();
+    }
+}
+
+fn alloc_sequence(seq: &AtomicU16) -> u16 {
+    let mut current = seq.load(Ordering::SeqCst);
+    loop {
+        let next = if current >= SEQUENCE_END { SEQUENCE_START } else { current + 1 };
+        match seq.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return current,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn apply_inbound_locked(
+    inner: &mut Inner,
+    generation: u64,
+    msg: &RemoteMessage,
+    crown_grace: Duration,
+    snap: ConsumerSnapshot,
+    audio: &dyn AudioEngine,
+    deferred: &mut Vec<DeferredAction>,
+) {
+    if msg.is_ack {
+        return;
+    }
+    match msg.protocol_id {
+        PROTO_PROMPT => apply_prompt_inbound_locked(inner, generation, msg, snap, audio, deferred),
+        PROTO_CAPTIONS => apply_captions_inbound_locked(inner, msg, deferred),
+        PROTO_NATIVE_ASSISTANT => apply_native_inbound_locked(inner, msg, deferred),
+        PROTO_LAUNCHER => {
+            apply_launcher_inbound_locked(inner, msg);
+            let Some(telemetry) = parse_crown_telemetry(msg) else { return };
+            if telemetry == CrownTelemetry::Click {
+                let ms = if msg.received_at_ms == 0 { now_unix_ms() } else { msg.received_at_ms };
+                inner.native.crown_click_sequence += 1;
+                inner.native.crown_click_received_at = Some(ms as f64 / 1000.0);
+            }
+            if matches!(inner.state, SessionState::PromptAlert(_)) && inner.alert.accepted {
+                if inner.alert.opened_at.is_some_and(|t| t.elapsed() >= crown_grace) {
                     if let Some(tx) = inner.alert.dismiss_tx.take() {
                         let _ = tx.send(());
                     }
                 }
+                return;
             }
-            return;
+            deferred.push(DeferredAction::TriggerCaptionsCrownDismiss);
         }
-        drop(inner);
-        let _ = self.trigger_captions_crown_dismiss();
-    }
-
-    fn connection_lost(&self, reason: &str) {
-        let mut inner = self.lock();
-        inner.connection_lost(reason);
-        self.force_stop_audio(&mut inner);
-    }
-
-    fn handle_prompt(&self, msg: &RemoteMessage) {
-        match msg.message_type {
-            Some(PROMPT_TYPE_RESULT) => self.lock().resolve_prompt_start(msg),
-            Some(PROMPT_TYPE_AUDIO) => {
-                let Some(data) = msg.audio_data.as_deref() else { return };
-                {
-                    let mut inner = self.lock();
-                    if !matches!(inner.state, SessionState::VirtualMic(_)) {
-                        return;
-                    }
-                    inner.vm.audio_packets += 1;
-                    inner.vm.last_audio_at = Some(Instant::now());
-                }
-                if let Err(err) = self.audio.push_opus_packet(data) {
-                    tracing::debug!("virtual mic packet rejected: {err}");
-                }
-            }
-            Some(PROMPT_TYPE_EXIT) => {
-                let mut inner = self.lock();
-                if inner.remote_prompt_exit(msg) {
-                    self.release_session_audio(&mut inner);
-                }
-            }
-            _ => {}
-        }
+        _ => {}
     }
 }

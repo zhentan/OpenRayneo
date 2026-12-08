@@ -275,16 +275,18 @@ async fn connection_lost_resets_idle_stops_audio_and_clears_waiters() {
         async move { c.start_virtual_mic(None, None).await }
     });
     t.wait_frame(PR, 1).await;
-    c.handle_inbound(InboundEvent::ConnectionLost { reason: "link".into() });
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "link".into() });
     assert_eq!(task.await.unwrap().unwrap_err().status, 503);
     assert_eq!((c.state(), a.stops()), (SessionState::Idle, 1));
+    c.handle_inbound(InboundEvent::LinkReady { generation: 1, handshake: vec![] });
     t.clear();
     start_vm(&c, &t).await;
-    c.handle_inbound(InboundEvent::ConnectionLost { reason: "link".into() });
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "link".into() });
     assert_eq!((c.state(), a.stops(), a.mode()), (SessionState::Idle, 2, None));
+    c.handle_inbound(InboundEvent::LinkReady { generation: 1, handshake: vec![] });
     let id = wake(&c, 1);
     c.start_native(Some(&id), None).await.unwrap();
-    c.handle_inbound(InboundEvent::ConnectionLost { reason: "link".into() });
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "link".into() });
     assert_eq!((c.state(), a.stops()), (SessionState::Idle, 3));
     let snap = c.native_snapshot();
     assert_eq!((snap["active"].clone(), snap["capturing"].clone()), (json!(false), json!(false)));
@@ -459,6 +461,6 @@ async fn crown_click_sequence_tracks_live_key_press_without_dismissing_native() 
 
     // Monotonic across exit and ConnectionLost.
     c.handle_inbound(inbound(NA, 8, None, None));
-    c.handle_inbound(InboundEvent::ConnectionLost { reason: "link".into() });
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "link".into() });
     assert_eq!(c.native_snapshot()["crownClickSequence"], json!(3));
 }

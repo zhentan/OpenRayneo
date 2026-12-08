@@ -62,21 +62,21 @@ async fn virtual_mic_start_cancelled_before_wire_lock_never_sends_type1() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(matches!(c.state(), SessionState::VirtualMic(_)));
-    c.handle_inbound(InboundEvent::ConnectionLost { reason: "dropped".into() });
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "dropped".into() });
     drop(wire_guard);
 
     assert_eq!(start.await.unwrap().unwrap_err().status, 503);
     assert!(t.frames().is_empty(), "cancelled start must not send 0x17 type=1");
     assert_eq!((c.state(), a.mode()), (SessionState::Idle, None));
 
-    // Also exercise stop winning wire_op_lock while a start is reserved (`start_sent == false`).
+    // Also exercise stop winning wire_op_lock while a start is reserved (`wire_submitted == false`).
     let (tx, rx) = oneshot::channel();
     {
         let mut inner = c.lock();
         inner.state = SessionState::VirtualMic("pre-wire-sid".into());
         inner.vm = VirtualMicData {
             sid: Some("pre-wire-sid".into()),
-            start_sent: false,
+            wire_submitted: false,
             pending: Some(("pre-wire-sid".into(), tx)),
             ..VirtualMicData::default()
         };
@@ -159,8 +159,9 @@ async fn stale_virtual_mic_stop_never_stops_newer_decoder_or_clears_newer_sid() 
     assert_eq!(c.state(), SessionState::Stopping);
 
     // Link drops while stop1's exit frame is still in flight; new session reserves sid2.
-    c.handle_inbound(InboundEvent::ConnectionLost { reason: "reconnect".into() });
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "reconnect".into() });
     assert_eq!((c.state(), a.stops()), (SessionState::Idle, 1));
+    c.handle_inbound(InboundEvent::LinkReady { generation: 1, handshake: vec![] });
     t.clear();
     t.clear_gate();
 

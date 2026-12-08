@@ -1,14 +1,19 @@
 // Copyright 2026 OpenRayneo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `0x17` virtual-microphone start/stop lifecycle on [`SessionCoordinator`].
+//! `0x17` virtual-microphone start/stop lifecycle, 3-stage non-circular
+//! eligibility, separate `wire_submitted` rollback, language-compatible
+//! promotion vs reserved replacement, and complete terminal freezing on
+//! [`SessionCoordinator`].
 
 use super::coordinator::SessionCoordinator;
-use super::{AcceptResult, Inner, SessionState, VirtualMicData};
+use super::mic_demand::{check_submit_pre_audio, PeerState, StartOrigin, StopReason, VmOutcome};
+use super::{stopped_vm_json_from_devices, AcceptResult, Inner, SessionState, VirtualMicData};
 use crate::protocol::messages::build_prompt_start_frame;
-use crate::types::{AudioMode, BridgeError};
+use crate::types::{next_receive_order, AudioMode, BridgeError, ConsumerSnapshot};
 use serde_json::Value;
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 use tokio::sync::oneshot;
 
 fn cancelled_start_error(mut rx: oneshot::Receiver<AcceptResult>) -> BridgeError {
@@ -18,257 +23,513 @@ fn cancelled_start_error(mut rx: oneshot::Receiver<AcceptResult>) -> BridgeError
     }
 }
 
+enum ClaimDecision {
+    Reserved { res_id: u64, expected_gen: u64, initial_rev: u64 },
+    Promoted(Value),
+    ReplaceDemand { token: u64, old_sid: String, old_res_id: u64, old_own_rev: u64 },
+    PreemptAlert,
+    PreemptCaptions,
+}
+
+#[derive(Default)]
+struct StopFilter<'a> {
+    sid: Option<&'a str>,
+    res_id: Option<u64>,
+    owner: Option<u64>,
+    own_rev: Option<u64>,
+    demand_only: bool,
+    from_timer: bool,
+}
+
+struct ReplacementTokenGuard<'a> {
+    coordinator: &'a SessionCoordinator,
+    token: Option<u64>,
+}
+
+impl Drop for ReplacementTokenGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tok) = self.token.take() {
+            let mut inner = self.coordinator.lock();
+            if inner.replacement_token == Some(tok) {
+                inner.replacement_token = None;
+                inner.replacement_cancelled = false;
+            }
+        }
+    }
+}
+
+struct VmStartGuard {
+    coordinator: Arc<SessionCoordinator>,
+    sid: String,
+    res_id: u64,
+    expected_gen: u64,
+    armed: bool,
+}
+
+impl Drop for VmStartGuard {
+    fn drop(&mut self) {
+        if !self.armed { return; }
+        let spawn_exit = {
+            let mut inner = self.coordinator.lock();
+            if inner.state == SessionState::VirtualMic(self.sid.clone()) && inner.vm.reservation_id == self.res_id {
+                if inner.vm.wire_submitted {
+                    true
+                } else {
+                    if let Some(owner) = inner.vm.audio_owner_id.take() {
+                        self.coordinator.release_audio(&mut inner, owner);
+                    }
+                    inner.vm.pending = None;
+                    inner.vm.outcome = VmOutcome::Failed(BridgeError::conflict("start cancelled"));
+                    inner.finalize_vm_idle(self.coordinator.audio.status(), &self.coordinator.audio.devices());
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if spawn_exit {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let (c, sid, res_id, exp_gen) =
+                    (Arc::clone(&self.coordinator), self.sid.clone(), self.res_id, self.expected_gen);
+                handle.spawn(async move {
+                    let _ = c.abort_vm_if_matching(&sid, res_id, None, exp_gen, "start cancelled").await;
+                });
+            }
+        }
+    }
+}
+
 impl SessionCoordinator {
-    /// `0x17` virtual-mic start; waits for glasses `type=2` (`code=1`, same sid).
+    /// Manual `0x17` virtual-mic start (`POST /v1/virtual-mic/start` and `/v1/prompts/start`).
     pub async fn start_virtual_mic(
-        self: &Arc<Self>,
-        duration: Option<i64>,
-        language: Option<&str>,
+        self: &Arc<Self>, duration: Option<i64>, language: Option<&str>,
+    ) -> Result<Value, BridgeError> {
+        self.start_virtual_mic_with_origin(StartOrigin::Manual, duration, language).await
+    }
+
+    pub(super) async fn start_virtual_mic_with_origin(
+        self: &Arc<Self>, mut origin: StartOrigin, duration: Option<i64>, language: Option<&str>,
     ) -> Result<Value, BridgeError> {
         self.require_connected()?;
         let duration = duration.unwrap_or(3_600);
         if !(10..=21_600).contains(&duration) {
-            return Err(BridgeError::bad_request(
-                "duration must be between 10 and 21600 seconds",
-            ));
+            return Err(BridgeError::bad_request("duration must be between 10 and 21600 seconds"));
         }
         let sid = uuid::Uuid::new_v4().to_string();
+        let req_lang = language.unwrap_or("en-US");
+        // Pre-destructive wire-frame validation BEFORE touching any session state!
+        build_prompt_start_frame(0, &sid, req_lang)?;
+
         let (tx, rx) = oneshot::channel();
         let mut pending_tx = Some(tx);
-        enum Preempt {
-            None,
-            Alert,
-            Captions,
-        }
-        loop {
-            let preempt = {
-                let mut inner = self.lock();
-                if inner.shutting_down {
-                    return Err(BridgeError::service_unavailable("daemon is shutting down"));
-                }
-                match &inner.state {
-                    SessionState::PromptAlert(_) => Preempt::Alert,
-                    SessionState::Stopping if inner.alert.sid.is_some() => Preempt::Alert,
-                    SessionState::Captions(_) => Preempt::Captions,
-                    SessionState::Stopping if inner.caption.sid.is_some() => Preempt::Captions,
-                    SessionState::Idle | SessionState::NativeWakeReady(_) => {
-                        if matches!(inner.state, SessionState::NativeWakeReady(_)) {
-                            inner.invalidate_wake();
-                        }
-                        inner.state = SessionState::VirtualMic(sid.clone());
-                        inner.vm = VirtualMicData {
-                            sid: Some(sid.clone()),
-                            start_sent: false,
-                            pending: Some((
-                                sid.clone(),
-                                pending_tx.take().expect("virtual-mic tx"),
-                            )),
-                            ..VirtualMicData::default()
-                        };
-                        Preempt::None
-                    }
-                    _ => {
-                        return Err(BridgeError::conflict(
-                            "An audio session is running or its page is still closing",
-                        ));
-                    }
-                }
-            };
-            match preempt {
-                Preempt::None => break,
-                Preempt::Alert => self.preempt_prompt_alert().await,
-                Preempt::Captions => self.preempt_captions().await,
-            }
-            self.require_connected()?;
-        }
+        let mut rep_guard = ReplacementTokenGuard { coordinator: self, token: None };
 
-        let language = language.unwrap_or("en-US");
-        let frame = match build_prompt_start_frame(self.next_sequence(), &sid, language) {
-            Ok(frame) => frame,
-            Err(err) => {
+        let (my_res_id, expected_gen, initial_rev) = loop {
+            let snap = self.audio.consumer_snapshot();
+            let decision = {
                 let mut inner = self.lock();
-                if inner.state == SessionState::VirtualMic(sid.clone()) && !inner.vm.start_sent {
-                    inner.state = SessionState::Idle;
-                    inner.vm.pending = None;
-                    inner.vm.sid = None;
-                    inner.vm.error = Some(err.message.clone());
+                self.evaluate_claim_locked(
+                    &mut inner, &origin, &sid, language, req_lang, duration, &snap, &mut pending_tx,
+                )?
+            };
+            match decision {
+                ClaimDecision::Promoted(json) => return Ok(json),
+                ClaimDecision::Reserved { res_id, expected_gen, initial_rev } => {
+                    break (res_id, expected_gen, initial_rev);
                 }
-                return Err(err);
+                ClaimDecision::ReplaceDemand { token, old_sid, old_res_id, old_own_rev } => {
+                    rep_guard.token = Some(token);
+                    let _ = self
+                        .stop_virtual_mic_targeted(&old_sid, old_res_id, old_own_rev, true, StopReason::Replacement)
+                        .await;
+                    origin = StartOrigin::ManualReplacement { token };
+                }
+                ClaimDecision::PreemptAlert => {
+                    let (o, audio) = (origin.clone(), Arc::clone(&self.audio));
+                    let ok = self
+                        .preempt_prompt_alert_if(move |i| i.is_preempt_eligible(&o, &audio.consumer_snapshot(), Instant::now()))
+                        .await;
+                    self.require_connected()?;
+                    if !ok { return Err(BridgeError::conflict("virtual microphone start no longer eligible")); }
+                }
+                ClaimDecision::PreemptCaptions => {
+                    let (o, audio) = (origin.clone(), Arc::clone(&self.audio));
+                    let ok = self
+                        .preempt_captions_if(move |i| i.is_preempt_eligible(&o, &audio.consumer_snapshot(), Instant::now()))
+                        .await;
+                    self.require_connected()?;
+                    if !ok { return Err(BridgeError::conflict("virtual microphone start no longer eligible")); }
+                }
             }
         };
 
-        // Serialize `0x17 type=1` against `0x17 type=3`; release BEFORE awaiting `type=2`.
+        let mut start_guard = VmStartGuard {
+            coordinator: Arc::clone(self), sid: sid.clone(), res_id: my_res_id, expected_gen, armed: true,
+        };
+
+        // Async PipeWire respawn BEFORE acquiring wire_op_lock / EngineState.
+        if let Err(err) = self.audio.prepare_output().await {
+            self.abort_pre_audio_reservation_locked(&mut self.lock(), &sid, my_res_id, &err.message);
+            start_guard.armed = false;
+            return Err(err);
+        }
+
         let owner_id = {
             let _wire_guard = self.wire_op_lock.lock().await;
+            let snap = self.audio.consumer_snapshot();
             let owner_id = {
                 let mut inner = self.lock();
-                if inner.state != SessionState::VirtualMic(sid.clone()) {
-                    return Err(cancelled_start_error(rx));
+                if let Err(err) = check_submit_pre_audio(
+                    &inner, &origin, &sid, my_res_id, expected_gen, &snap, Instant::now(),
+                ) {
+                    let cancelled = inner.state != SessionState::VirtualMic(sid.clone())
+                        || inner.vm.reservation_id != my_res_id;
+                    self.abort_pre_audio_reservation_locked(&mut inner, &sid, my_res_id, &err.message);
+                    start_guard.armed = false;
+                    return Err(if cancelled { cancelled_start_error(rx) } else { err });
                 }
                 match self.start_audio(&mut inner, AudioMode::Dual48k) {
-                    Ok(owner) => {
-                        inner.vm.start_sent = true;
-                        owner
-                    }
+                    Ok(owner) => { inner.vm.audio_owner_id = Some(owner); owner }
                     Err(err) => {
-                        inner.state = SessionState::Idle;
-                        inner.vm.pending = None;
-                        inner.vm.sid = None;
-                        inner.vm.error = Some(err.message.clone());
+                        self.abort_pre_audio_reservation_locked(&mut inner, &sid, my_res_id, &err.message);
+                        start_guard.armed = false;
                         return Err(err);
                     }
                 }
             };
-            if let Err(err) = self.transport.send_frame(frame).await {
-                self.abort_virtual_mic_locked(&sid, owner_id, &err.message).await;
+
+            let frame = build_prompt_start_frame(self.next_sequence(), &sid, req_lang)?;
+            let (chk_inner, chk_audio, chk_origin, chk_sid) =
+                (Arc::clone(&self.inner), Arc::clone(&self.audio), origin.clone(), sid.clone());
+            let pre_write_check = move || {
+                let snap = chk_audio.consumer_snapshot();
+                let mut inner = chk_inner.lock().unwrap_or_else(|e| e.into_inner());
+                check_submit_pre_audio(
+                    &inner, &chk_origin, &chk_sid, my_res_id, expected_gen, &snap, Instant::now(),
+                )?;
+                if inner.audio_owner != owner_id || inner.session_audio != Some(owner_id) {
+                    return Err(BridgeError::conflict("audio owner changed before chunk 0"));
+                }
+                inner.vm.min_receive_order = next_receive_order();
+                inner.vm.audio_armed = true;
+                inner.vm.wire_submitted = true;
+                Ok(())
+            };
+            if let Err(err) = self.send_bounded_checked(expected_gen, frame, Box::new(pre_write_check)).await {
+                self.abort_virtual_mic_locked(&sid, my_res_id, Some(owner_id), expected_gen, &err.message).await;
+                start_guard.armed = false;
                 return Err(err);
             }
             owner_id
         };
 
-        match tokio::time::timeout(self.prompt_accept_timeout, rx).await {
-            Ok(Ok(Ok(1))) => {}
-            Ok(Ok(Ok(code))) => {
-                let err =
-                    BridgeError::new(502, format!("glasses rejected live prompt (code {code})"));
-                self.abort_virtual_mic_start(&sid, owner_id, &err.message).await;
-                return Err(err);
+        let verdict = match tokio::time::timeout(self.prompt_accept_timeout, rx).await {
+            Ok(Ok(Ok(1))) => Ok(()),
+            Ok(Ok(Ok(code))) => Err(BridgeError::new(502, format!("glasses rejected live prompt (code {code})"))),
+            Ok(Ok(Err(err))) => Err(err),
+            Ok(Err(_)) => Err(BridgeError::service_unavailable("prompt start cancelled")),
+            Err(_) => Err(BridgeError::gateway_timeout(format!(
+                "glasses did not accept the live prompt within {} ms",
+                self.prompt_accept_timeout.as_millis()
+            ))),
+        };
+
+        let result = self
+            .finalize_start_outcome(&origin, &sid, my_res_id, owner_id, expected_gen, initial_rev, duration, verdict)
+            .await;
+        start_guard.armed = false;
+        if result.is_ok() { rep_guard.token = None; }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_claim_locked(
+        self: &Arc<Self>, inner: &mut Inner, origin: &StartOrigin, sid: &str,
+        requested_lang: Option<&str>, req_lang: &str, duration: i64,
+        snap: &ConsumerSnapshot, pending_tx: &mut Option<oneshot::Sender<AcceptResult>>,
+    ) -> Result<ClaimDecision, BridgeError> {
+        if inner.shutting_down { return Err(BridgeError::service_unavailable("daemon is shutting down")); }
+        if !inner.coord_ready { return Err(BridgeError::service_unavailable("glasses data channel is not ready")); }
+        match origin {
+            StartOrigin::Manual | StartOrigin::ManualReplacement { .. } => {
+                if matches!(origin, StartOrigin::Manual) && inner.replacement_token.is_some() {
+                    return Err(BridgeError::conflict("A replacement start is already in progress"));
+                }
+                if let StartOrigin::ManualReplacement { token } = origin {
+                    if inner.replacement_token != Some(*token) || inner.replacement_cancelled {
+                        return Err(BridgeError::conflict("replacement start cancelled"));
+                    }
+                }
+                match inner.state.clone() {
+                    SessionState::PromptAlert(_) => return Ok(ClaimDecision::PreemptAlert),
+                    SessionState::Stopping if inner.alert.sid.is_some() => return Ok(ClaimDecision::PreemptAlert),
+                    SessionState::Captions(_) => return Ok(ClaimDecision::PreemptCaptions),
+                    SessionState::Stopping if inner.caption.sid.is_some() => return Ok(ClaimDecision::PreemptCaptions),
+                    SessionState::VirtualMic(active_sid)
+                        if matches!(origin, StartOrigin::Manual) && inner.vm.demand_owned && inner.vm.is_accepted() =>
+                    {
+                        if requested_lang.is_none() || requested_lang == Some(inner.vm.language.as_str()) {
+                            inner.vm.demand_owned = false;
+                            inner.vm.ownership_rev = inner.vm.ownership_rev.wrapping_add(1);
+                            inner.grace_gen = inner.grace_gen.wrapping_add(1);
+                            inner.debounce_gen = inner.debounce_gen.wrapping_add(1);
+                            let (r, o, rev) = (inner.vm.reservation_id, inner.vm.audio_owner_id, inner.vm.ownership_rev);
+                            self.arm_duration_timer(inner, &active_sid, r, o, rev, duration);
+                            return Ok(ClaimDecision::Promoted(inner.virtual_mic_post_json(self.audio.status(), true)));
+                        }
+                        inner.next_replacement_token = inner.next_replacement_token.wrapping_add(1);
+                        let token = inner.next_replacement_token;
+                        inner.replacement_token = Some(token);
+                        inner.replacement_cancelled = false;
+                        return Ok(ClaimDecision::ReplaceDemand {
+                            token, old_sid: active_sid, old_res_id: inner.vm.reservation_id, old_own_rev: inner.vm.ownership_rev,
+                        });
+                    }
+                    SessionState::Idle | SessionState::NativeWakeReady(_) => {}
+                    _ => return Err(BridgeError::conflict("An audio session is running or its page is still closing")),
+                }
             }
-            Ok(Ok(Err(err))) => return Err(err),
-            Ok(Err(_)) => return Err(BridgeError::service_unavailable("prompt start cancelled")),
-            Err(_) => {
-                let err = BridgeError::gateway_timeout(format!(
-                    "glasses did not accept the live prompt within {} ms",
-                    self.prompt_accept_timeout.as_millis()
-                ));
-                self.abort_virtual_mic_start(&sid, owner_id, &err.message).await;
-                return Err(err);
+            StartOrigin::DemandAuto { .. } | StartOrigin::DemandOn { .. } => {
+                if !inner.is_demand_claimable(origin, snap, Instant::now()) {
+                    return Err(BridgeError::conflict("demand start not eligible"));
+                }
+                match inner.state {
+                    SessionState::PromptAlert(_) => return Ok(ClaimDecision::PreemptAlert),
+                    SessionState::Captions(_) => return Ok(ClaimDecision::PreemptCaptions),
+                    SessionState::Idle => {}
+                    _ => return Err(BridgeError::conflict("session busy")),
+                }
             }
         }
+        if matches!(inner.state, SessionState::NativeWakeReady(_)) { inner.invalidate_wake(); }
+        if matches!(inner.peer_state, PeerState::BusyPrompt(None)) && !origin.is_demand() {
+            inner.peer_state = PeerState::Reconciled;
+        }
+        inner.next_reservation_id = inner.next_reservation_id.wrapping_add(1);
+        let (res_id, expected_gen, initial_rev) = (inner.next_reservation_id, inner.coord_generation, 1u64);
+        inner.state = SessionState::VirtualMic(sid.to_string());
+        inner.vm = VirtualMicData {
+            sid: Some(sid.to_string()), language: req_lang.to_string(), reservation_id: res_id,
+            ownership_rev: initial_rev, connection_generation: expected_gen, demand_owned: origin.is_demand(),
+            pending: Some((sid.to_string(), pending_tx.take().expect("virtual-mic tx"))),
+            ..VirtualMicData::default()
+        };
+        Ok(ClaimDecision::Reserved { res_id, expected_gen, initial_rev })
+    }
 
-        {
-            let mut inner = self.lock();
-            if inner.state != SessionState::VirtualMic(sid.clone())
-                || inner.audio_owner != owner_id
-            {
-                if !(inner.state == SessionState::Stopping
-                    && inner.vm.sid.as_deref() == Some(sid.as_str()))
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_start_outcome(
+        self: &Arc<Self>, origin: &StartOrigin, sid: &str, my_res_id: u64, owner_id: u64,
+        expected_gen: u64, initial_rev: u64, duration: i64, verdict: Result<(), BridgeError>,
+    ) -> Result<Value, BridgeError> {
+        let Err(err) = verdict else {
+            let need_abort = {
+                let mut inner = self.lock();
+                let live_ok = !inner.shutting_down
+                    && inner.state == SessionState::VirtualMic(sid.to_string())
+                    && inner.vm.reservation_id == my_res_id
+                    && inner.vm.outcome == VmOutcome::Pending
+                    && inner.audio_owner == owner_id
+                    && inner.session_audio == Some(owner_id)
+                    && inner.vm.connection_generation == expected_gen
+                    && inner.coord_ready
+                    && inner.coord_generation == expected_gen
+                    && self.transport.is_generation_live(expected_gen);
+                if live_ok {
+                    inner.vm.outcome = VmOutcome::Accepted;
+                    inner.vm.accepted = true;
+                    if let StartOrigin::ManualReplacement { token } = origin {
+                        if inner.replacement_token == Some(*token) {
+                            inner.replacement_token = None;
+                            inner.replacement_cancelled = false;
+                        }
+                    }
+                    if inner.vm.ownership_rev == initial_rev && !inner.vm.demand_owned {
+                        self.arm_duration_timer(&mut inner, sid, my_res_id, Some(owner_id), initial_rev, duration);
+                    }
+                    return Ok(inner.virtual_mic_post_json(self.audio.status(), true));
+                }
+                let still_ours = inner.state == SessionState::VirtualMic(sid.to_string())
+                    && inner.vm.reservation_id == my_res_id;
+                if !still_ours
+                    && inner.vm.reservation_id == my_res_id
+                    && !(inner.state == SessionState::Stopping && inner.vm.sid.as_deref() == Some(sid))
                 {
                     self.release_audio(&mut inner, owner_id);
                 }
-                return Err(BridgeError::service_unavailable("virtual microphone session ended"));
+                still_ours
+            };
+            if need_abort {
+                self.abort_vm_if_matching(sid, my_res_id, Some(owner_id), expected_gen, "virtual microphone session ended").await;
             }
-            let weak = Arc::downgrade(self);
-            let delay = self.duration_unit * duration as u32;
-            let expected = sid.clone();
-            inner.clear_timer(false);
-            inner.timer = Some(tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                if let Some(me) = Weak::upgrade(&weak) {
-                    me.stop_virtual_mic_inner(Some(&expected), Some(owner_id), true).await;
-                }
-            }));
-        }
-        Ok(self.virtual_mic_status())
+            return Err(BridgeError::service_unavailable("virtual microphone session ended"));
+        };
+        self.abort_vm_if_matching(sid, my_res_id, Some(owner_id), expected_gen, &err.message).await;
+        Err(err)
     }
 
-    async fn abort_virtual_mic_start(&self, sid: &str, owner_id: u64, reason: &str) {
+    fn arm_duration_timer(
+        self: &Arc<Self>, inner: &mut Inner, sid: &str, res_id: u64,
+        owner_id: Option<u64>, ownership_rev: u64, duration: i64,
+    ) {
+        let (weak, delay, expected) = (Arc::downgrade(self), self.duration_unit * duration as u32, sid.to_string());
+        inner.clear_timer(false);
+        inner.timer = Some(tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if let Some(me) = Weak::upgrade(&weak) {
+                let filter = StopFilter {
+                    sid: Some(&expected), res_id: Some(res_id), owner: owner_id,
+                    own_rev: Some(ownership_rev), demand_only: false, from_timer: true,
+                };
+                let _ = me.stop_virtual_mic_inner(filter, StopReason::DurationExpiry).await;
+            }
+        }));
+    }
+
+    fn abort_pre_audio_reservation_locked(&self, inner: &mut Inner, sid: &str, res_id: u64, reason: &str) {
+        if inner.state != SessionState::VirtualMic(sid.to_string()) || inner.vm.reservation_id != res_id { return; }
+        inner.vm.error = Some(reason.to_string());
+        if inner.vm.outcome == VmOutcome::Pending {
+            inner.vm.outcome = VmOutcome::Failed(BridgeError::service_unavailable(reason));
+        }
+        if let Some(owner) = inner.vm.audio_owner_id.take() { self.release_audio(inner, owner); }
+        inner.vm.pending = None;
+        inner.finalize_vm_idle(self.audio.status(), &self.audio.devices());
+    }
+
+    async fn abort_vm_if_matching(&self, sid: &str, res_id: u64, owner_id: Option<u64>, expected_gen: u64, reason: &str) {
         let _wire_guard = self.wire_op_lock.lock().await;
-        self.abort_virtual_mic_locked(sid, owner_id, reason).await;
+        self.abort_virtual_mic_locked(sid, res_id, owner_id, expected_gen, reason).await;
     }
 
     /// Rejection / timeout / send-failure cleanup while holding `wire_op_lock`.
-    async fn abort_virtual_mic_locked(&self, sid: &str, owner_id: u64, reason: &str) {
-        let should_exit = {
+    /// Sends `0x17 type=3` ONLY when `vm.wire_submitted == true`!
+    async fn abort_virtual_mic_locked(
+        &self, sid: &str, res_id: u64, owner_id: Option<u64>, expected_gen: u64, reason: &str,
+    ) {
+        let exit_plan = {
             let mut inner = self.lock();
             if inner.state != SessionState::VirtualMic(sid.to_string())
-                || inner.audio_owner != owner_id
+                || inner.vm.reservation_id != res_id
+                || inner.vm.connection_generation != expected_gen
+                || owner_id.is_some_and(|o| inner.audio_owner != o)
             {
                 return;
             }
             inner.vm.error = Some(reason.to_string());
-            inner.state = SessionState::Stopping;
+            if inner.vm.outcome == VmOutcome::Pending {
+                inner.vm.outcome = VmOutcome::Failed(BridgeError::service_unavailable(reason));
+            }
             inner.vm.pending = None;
             inner.clear_timer(false);
-            true
+            if !inner.vm.wire_submitted {
+                if let Some(o) = owner_id.or(inner.vm.audio_owner_id.take()) { self.release_audio(&mut inner, o); }
+                inner.finalize_vm_idle(self.audio.status(), &self.audio.devices());
+                None
+            } else {
+                inner.state = SessionState::Stopping;
+                Some((owner_id.or(inner.vm.audio_owner_id), expected_gen))
+            }
         };
-        if should_exit {
-            if let Err(err) = self.send_prompt_exit(sid).await {
+        if let Some((own, exp_gen)) = exit_plan {
+            if let Err(err) = self.send_prompt_exit_for_gen(exp_gen, sid).await {
                 tracing::warn!("prompt cleanup exit failed: {err}");
             }
-            let mut inner = self.lock();
-            self.finish_virtual_mic_stop(&mut inner, sid, Some(owner_id), None);
+            self.finish_virtual_mic_stop(&mut self.lock(), sid, res_id, own, None);
         }
+        self.demand_notify.notify_one();
     }
 
     fn finish_virtual_mic_stop(
-        &self,
-        inner: &mut Inner,
-        sid: &str,
-        owner_id: Option<u64>,
-        send_err: Option<BridgeError>,
+        &self, inner: &mut Inner, sid: &str, res_id: u64, owner_id: Option<u64>, send_err: Option<BridgeError>,
     ) {
-        if let Some(owner) = owner_id {
-            self.release_audio(inner, owner);
-        }
-        if inner.state == SessionState::Stopping && inner.vm.sid.as_deref() == Some(sid) {
-            if let Some(err) = send_err {
-                inner.vm.error = Some(err.message);
-            }
-            inner.cancel_clear_timer();
-            inner.state = SessionState::Idle;
-            inner.vm.sid = None;
-            inner.vm.start_sent = false;
+        if let Some(owner) = owner_id { self.release_audio(inner, owner); }
+        if inner.state == SessionState::Stopping
+            && inner.vm.sid.as_deref() == Some(sid)
+            && inner.vm.reservation_id == res_id
+        {
+            if let Some(err) = send_err { inner.vm.error = Some(err.message); }
+            if inner.vm.wire_submitted { inner.had_prior_0x17_on_generation = true; }
+            inner.finalize_vm_idle(self.audio.status(), &self.audio.devices());
         }
     }
 
-    /// Idempotent `0x17` stop: `Stopping` → exit frame → audio stop → `Idle`.
+    /// Idempotent explicit HTTP `0x17` stop (`POST /v1/virtual-mic/stop` & `/v1/prompts/stop`).
     pub async fn stop_virtual_mic(&self) -> Value {
-        self.stop_virtual_mic_inner(None, None, false).await
+        self.stop_virtual_mic_with_reason(StopReason::ExplicitHttp).await
     }
 
-    async fn stop_virtual_mic_inner(
-        &self,
-        expected: Option<&str>,
-        expected_owner: Option<u64>,
-        from_timer: bool,
+    pub(super) async fn stop_virtual_mic_with_reason(&self, reason: StopReason) -> Value {
+        self.stop_virtual_mic_inner(StopFilter::default(), reason).await
+    }
+
+    pub(super) async fn stop_virtual_mic_targeted(
+        &self, sid: &str, res_id: u64, ownership_rev: u64, demand_only: bool, reason: StopReason,
     ) -> Value {
+        let filter = StopFilter {
+            sid: Some(sid), res_id: Some(res_id), owner: None,
+            own_rev: Some(ownership_rev), demand_only, from_timer: false,
+        };
+        self.stop_virtual_mic_inner(filter, reason).await
+    }
+
+    async fn stop_virtual_mic_inner(&self, f: StopFilter<'_>, reason: StopReason) -> Value {
         let _wire_guard = self.wire_op_lock.lock().await;
-        let stop_target = {
+        let snap = self.audio.consumer_snapshot();
+        let (stop_target, result_slot, fallback_json) = {
             let mut inner = self.lock();
+            if reason == StopReason::ExplicitHttp {
+                inner.apply_user_dismissal_downgrade(snap);
+                if inner.replacement_token.is_some() { inner.replacement_cancelled = true; }
+            }
             match inner.state.clone() {
                 SessionState::VirtualMic(sid)
-                    if expected.is_none_or(|e| e == sid)
-                        && expected_owner.is_none_or(|o| inner.session_audio == Some(o)) =>
+                    if f.sid.is_none_or(|e| e == sid)
+                        && f.res_id.is_none_or(|r| inner.vm.reservation_id == r)
+                        && f.owner.is_none_or(|o| inner.session_audio == Some(o))
+                        && f.own_rev.is_none_or(|rev| inner.vm.ownership_rev == rev)
+                        && (!f.demand_only || inner.vm.demand_owned) =>
                 {
-                    inner.clear_timer(from_timer);
-                    inner.cancel_clear_timer();
+                    let (res_id, conn_gen) = (inner.vm.reservation_id, inner.vm.connection_generation);
+                    let slot = Arc::clone(&inner.vm.stop_result_slot);
+                    inner.clear_timer(f.from_timer);
+                    if inner.vm.outcome == VmOutcome::Pending {
+                        inner.vm.outcome = VmOutcome::Failed(BridgeError::conflict("virtual microphone stopped"));
+                    }
                     inner.cancel_pending(BridgeError::conflict("virtual microphone stopped"));
-                    if !inner.vm.start_sent {
-                        inner.state = SessionState::Idle;
-                        inner.vm.sid = None;
-                        None
+                    if !inner.vm.wire_submitted {
+                        if let Some(owner) = inner.vm.audio_owner_id.take() { self.release_audio(&mut inner, owner); }
+                        inner.finalize_vm_idle(self.audio.status(), &self.audio.devices());
+                        (None, Some(slot), None)
                     } else {
                         let owner_id = inner.session_audio;
                         inner.state = SessionState::Stopping;
-                        Some((sid, owner_id))
+                        (Some((sid, res_id, owner_id, conn_gen)), Some(slot), None)
                     }
                 }
-                _ => None,
+                _ => {
+                    let cached = inner.last_vm_terminal_json.clone()
+                        .unwrap_or_else(|| stopped_vm_json_from_devices(&self.audio.devices()));
+                    (None, None, Some(cached))
+                }
             }
         };
-        if let Some((sid, owner_id)) = stop_target {
-            let send_err = self.send_prompt_exit(&sid).await.err();
-            let mut inner = self.lock();
-            self.finish_virtual_mic_stop(&mut inner, &sid, owner_id, send_err);
+        if let Some((sid, res_id, owner_id, conn_gen)) = stop_target {
+            let send_err = self.send_prompt_exit_for_gen(conn_gen, &sid).await.err();
+            self.finish_virtual_mic_stop(&mut self.lock(), &sid, res_id, owner_id, send_err);
         }
-        self.virtual_mic_status()
+        self.demand_notify.notify_one();
+        if let Some(slot) = result_slot {
+            if let Some(frozen) = slot.lock().expect("vm stop slot lock").clone() { return frozen; }
+        }
+        fallback_json.unwrap_or_else(|| stopped_vm_json_from_devices(&self.audio.devices()))
     }
 
-    /// `GET /v1/virtual-mic` snapshot (frozen schema).
+    /// Exact 18-key `GET /v1/virtual-mic` snapshot.
     pub fn virtual_mic_status(&self) -> Value {
         let audio = self.audio.status();
         let connected = self.transport.diagnostics().data_channel_ready;
-        self.lock().virtual_mic_json(audio, connected)
+        let consumers = self.audio.consumer_snapshot().count;
+        self.lock().virtual_mic_get_json(audio, connected, consumers)
     }
 }

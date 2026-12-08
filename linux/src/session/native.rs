@@ -4,11 +4,60 @@
 //! `0x0d` native-assistant capture lifecycle and inbound routing on [`SessionCoordinator`].
 
 use super::coordinator::{SessionCoordinator, NATIVE_TYPE_STATE};
-use super::{Inner, SessionState};
-use crate::protocol::messages::{NATIVE_TYPE_AUDIO, NATIVE_TYPE_CONTROL};
-use crate::types::{AudioMode, BridgeError, RemoteMessage};
-use serde_json::Value;
+use super::mic_demand::DeferredAction;
+use super::{json_str, Inner, SessionState, MAX_NATIVE_EVENTS};
+use crate::protocol::messages::{
+    NATIVE_TYPE_AUDIO, NATIVE_TYPE_CONTROL, NATIVE_TYPE_EXIT, NATIVE_TYPE_NEXT_ROUND,
+    NATIVE_TYPE_WAKE,
+};
+use crate::types::{now_unix_ms, AudioMode, BridgeError, RemoteMessage};
+use serde_json::{json, Map, Value};
+use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
+
+const MAX_RETIRED_REPLY_SIDS: usize = 16;
+
+#[derive(Default)]
+pub(crate) struct NativeData {
+    pub(super) active: bool,
+    pub(super) wake_id: Option<String>,
+    pub(super) wake: Map<String, Value>,
+    pub(super) capture_id: Option<String>,
+    pub(super) capture_gen: u64,
+    pub(super) start_sent: bool,
+    pub(super) audio_packets: u64,
+    pub(super) audio_bytes: u64,
+    pub(super) decoded_seconds: f64,
+    pub(super) error: Option<String>,
+    pub(super) events: VecDeque<Value>,
+    pub(super) sequence: u64,
+    pub(super) crown_click_sequence: u64,
+    pub(super) crown_click_received_at: Option<f64>,
+    pub(super) last_reply_sid: Option<String>,
+    pub(super) last_advanced_sid: Option<String>,
+    pub(super) retired_reply_sids: VecDeque<String>,
+    pub(super) vad_active: bool,
+}
+
+impl NativeData {
+    pub(super) fn retire_reply_sid(&mut self, sid: String) {
+        if let Some(pos) = self.retired_reply_sids.iter().position(|s| s == &sid) {
+            self.retired_reply_sids.remove(pos);
+        }
+        self.retired_reply_sids.push_back(sid);
+        while self.retired_reply_sids.len() > MAX_RETIRED_REPLY_SIDS {
+            self.retired_reply_sids.pop_front();
+        }
+    }
+
+    pub(super) fn set_last_reply_sid(&mut self, sid: String) {
+        if let Some(prev) = self.last_reply_sid.replace(sid) {
+            if self.last_reply_sid.as_deref() != Some(prev.as_str()) {
+                self.retire_reply_sid(prev);
+            }
+        }
+    }
+}
 
 struct NativeStartGuard<'a> {
     coordinator: Arc<SessionCoordinator>,
@@ -176,6 +225,11 @@ impl SessionCoordinator {
             _wire_guard: None,
             armed: true,
         };
+        if let Err(err) = self.audio.prepare_output().await {
+            let mut inner = self.lock();
+            guard.rollback(&mut inner, Some(&err.message));
+            return Err(err);
+        }
         guard._wire_guard = Some(self.wire_op_lock.lock().await);
         let owner_id = {
             let mut inner = self.lock();
@@ -351,6 +405,7 @@ impl SessionCoordinator {
                 let mut inner = self.lock();
                 guard.finish(&mut inner, send_err.as_ref());
             }
+            self.demand_notify.notify_one();
             if propagate_send_err {
                 if let Some(err) = send_err {
                     return Err(err);
@@ -364,35 +419,153 @@ impl SessionCoordinator {
     pub fn native_snapshot(&self) -> Value {
         self.lock().native_json()
     }
+}
 
-    pub(super) fn handle_native(&self, msg: &RemoteMessage) {
-        let Some(msg_type) = msg.message_type.filter(|t| *t < 161) else { return };
-        if msg_type == NATIVE_TYPE_AUDIO {
-            return self.handle_native_audio(msg);
-        }
-        let mut inner = self.lock();
-        if inner.apply_native_event(msg_type, msg) == Some(true) {
-            self.release_session_audio(&mut inner);
-        }
-    }
-
-    fn handle_native_audio(&self, msg: &RemoteMessage) {
+/// Pure `&mut Inner` reducer for inbound `0x0d` native-assistant frames.
+pub(super) fn apply_native_inbound_locked(
+    inner: &mut Inner,
+    msg: &RemoteMessage,
+    deferred: &mut Vec<DeferredAction>,
+) {
+    let Some(msg_type) = msg.message_type.filter(|t| *t < 161) else {
+        return;
+    };
+    if msg_type == NATIVE_TYPE_AUDIO {
         let Some(data) = msg.audio_data.as_deref() else { return };
-        if !matches!(self.lock().state, SessionState::NativeCapturing(_)) {
-            return;
-        }
-        let pushed = self.audio.push_opus_packet(data);
-        let decoded = self.audio.status().decoded_seconds;
-        let mut inner = self.lock();
         if !matches!(inner.state, SessionState::NativeCapturing(_)) {
             return;
         }
-        let n = &mut inner.native;
-        n.audio_packets += 1;
-        n.audio_bytes += data.len() as u64;
-        n.decoded_seconds = decoded;
-        if let Err(err) = pushed {
-            n.error = Some(err.message);
+        let Some(expected_owner) = inner.session_audio else { return };
+        inner.native.audio_packets += 1;
+        inner.native.audio_bytes += data.len() as u64;
+        deferred.push(DeferredAction::PushNativeAudio {
+            expected_owner,
+            capture_gen: inner.native.capture_gen,
+            data: data.to_vec(),
+        });
+        return;
+    }
+    if inner.apply_native_event(msg_type, msg) == Some(true) {
+        if let Some(expected_owner) = inner.detach_session_audio_owner() {
+            deferred.push(DeferredAction::ReleaseAudio { expected_owner });
         }
+    }
+    if msg_type == NATIVE_TYPE_EXIT && inner.state == SessionState::Idle {
+        deferred.push(DeferredAction::WakeDemand);
+    }
+}
+
+impl Inner {
+    pub(super) fn end_native_capture(&mut self) -> bool {
+        if matches!(self.state, SessionState::NativeCapturing(_)) {
+            self.state = SessionState::Idle;
+            self.native.start_sent = false;
+            self.native.capture_gen = self.native.capture_gen.wrapping_add(1);
+            self.clear_timer(false);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn invalidate_wake(&mut self) {
+        let n = &mut self.native;
+        if let Some(sid) = n.last_reply_sid.take() { n.retire_reply_sid(sid); }
+        if let Some(sid) = n.last_advanced_sid.take() { n.retire_reply_sid(sid); }
+        (n.active, n.wake_id, n.wake, n.vad_active) = (false, None, Map::new(), false);
+    }
+
+    pub(super) fn native_turn_matches(&self, wake_id: &str) -> bool {
+        !self.shutting_down && self.native.active && self.native.wake_id.as_deref() == Some(wake_id)
+    }
+
+    pub(super) fn offer_wake(&mut self, id: &str) {
+        if !matches!(self.state, SessionState::VirtualMic(_) | SessionState::Captions(_) | SessionState::Stopping) {
+            self.state = SessionState::NativeWakeReady(id.to_string());
+        }
+    }
+
+    pub(super) fn apply_native_event(&mut self, msg_type: u64, msg: &RemoteMessage) -> Option<bool> {
+        if self.shutting_down {
+            return None;
+        }
+        let stop_audio;
+        let kind = match msg_type {
+            NATIVE_TYPE_WAKE => {
+                stop_audio = self.end_native_capture();
+                if matches!(self.state, SessionState::PromptAlert(_)) {
+                    if self.alert.start_sent {
+                        self.had_prior_0x17_on_generation = true;
+                    }
+                    self.state = SessionState::Idle;
+                    self.clear_alert_local(false, BridgeError::conflict("preempted by native assistant wake"));
+                }
+                if matches!(self.state, SessionState::Captions(_)) {
+                    self.state = SessionState::Idle;
+                    self.clear_caption_local(BridgeError::conflict("preempted by native assistant wake"));
+                }
+                let id = uuid::Uuid::new_v4().to_string();
+                let wake = msg.json.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
+                let can_activate = !self.vm_holds_mic();
+                let n = &mut self.native;
+                (n.active, n.wake_id, n.wake, n.error) = (can_activate, Some(id.clone()), wake, None);
+                (n.audio_packets, n.audio_bytes, n.decoded_seconds) = (0, 0, 0.0);
+                if let Some(prev) = n.last_reply_sid.take() { n.retire_reply_sid(prev); }
+                if let Some(prev) = n.last_advanced_sid.take() { n.retire_reply_sid(prev); }
+                n.vad_active = false;
+                if can_activate { self.offer_wake(&id); }
+                "wake"
+            }
+            NATIVE_TYPE_EXIT => {
+                stop_audio = self.end_native_capture();
+                self.native.active = false;
+                self.native.vad_active = false;
+                if matches!(self.state, SessionState::NativeWakeReady(_)) {
+                    self.state = SessionState::Idle;
+                }
+                "exit"
+            }
+            NATIVE_TYPE_NEXT_ROUND => {
+                if !self.native.active { return None; }
+                if let Some(sid) = json_str(msg, "sid").filter(|s| !s.is_empty()) {
+                    if self.native.last_reply_sid.as_deref().is_some_and(|last| last != sid)
+                        || self.native.last_advanced_sid.as_deref() == Some(sid)
+                        || (self.native.last_reply_sid.is_none()
+                            && self.native.retired_reply_sids.iter().any(|s| s == sid))
+                    {
+                        return None;
+                    }
+                    self.native.last_advanced_sid = Some(sid.to_string());
+                }
+                stop_audio = self.end_native_capture();
+                let id = uuid::Uuid::new_v4().to_string();
+                self.native.wake_id = Some(id.clone());
+                self.native.vad_active = false;
+                self.offer_wake(&id);
+                "next_round"
+            }
+            _ => return None,
+        };
+        let received_ms = if msg.received_at_ms == 0 { now_unix_ms() } else { msg.received_at_ms };
+        let n = &mut self.native;
+        n.sequence += 1;
+        n.events.push_back(json!({
+            "sequence": n.sequence, "kind": kind, "wakeID": n.wake_id,
+            "receivedAt": received_ms as f64 / 1000.0, "body": msg.json,
+        }));
+        while n.events.len() > MAX_NATIVE_EVENTS { n.events.pop_front(); }
+        Some(stop_audio)
+    }
+
+    pub(super) fn native_json(&self) -> Value {
+        let n = &self.native;
+        json!({
+            "active": n.active, "capturing": matches!(self.state, SessionState::NativeCapturing(_)),
+            "wakeID": n.wake_id, "wake": n.wake, "captureID": n.capture_id,
+            "audioPackets": n.audio_packets, "audioBytes": n.audio_bytes,
+            "decodedSeconds": n.decoded_seconds, "error": n.error, "events": n.events,
+            "sequence": n.sequence, "crownClickSequence": n.crown_click_sequence,
+            "crownClickReceivedAt": n.crown_click_received_at,
+            "lastReplySID": n.last_reply_sid, "officialCloudEnabled": false,
+        })
     }
 }

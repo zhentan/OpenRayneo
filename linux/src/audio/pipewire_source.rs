@@ -3,28 +3,33 @@
 
 //! Persistent PipeWire `Audio/Source` nodes on a dedicated `std::thread`.
 //!
-//! The thread owns `MainLoopBox`, `ContextBox`, `CoreBox`, and one `StreamBox` per channel.
-//! Each RT `process` callback drains its channel's lock-free [`AudioRingConsumer`] into the
-//! dequeued buffer (no locks, no allocation). Shutdown arrives over `pipewire::channel`.
-//!
-//! The engine only sees the [`SourceOutput`] trait, so its decode/routing pipeline is tested
-//! hermetically with an in-process output that never touches a PipeWire daemon socket.
+//! Uses `MainLoopRc`/`ContextRc`/`CoreRc`/`StreamRc` with a current-state
+//! `StreamReadiness` barrier, live-loop `core.sync(0) -> done` withdrawal before
+//! `mainloop.quit()`, bounded non-blocking `Drop` (polling `done_rx` <= 500 ms
+//! pre-shutdown and <= 25 ms once `shutdown_cancel` is set), and primary-only
+//! [`RegistryWatcher`] consumer tracking.
 
+use super::demand::{ConsumerPublisher, RegistryWatcher};
 use super::ring::{AudioRingConsumer, SAMPLE_RATE};
 use crate::types::BridgeError;
+use futures::future::BoxFuture;
 use pipewire as pw;
 use pw::spa;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::{oneshot, watch, Notify};
 
-/// Bytes per F32LE mono frame.
 const FRAME_BYTES: usize = std::mem::size_of::<f32>();
-/// Pre-allocated RT scratch block (frames); larger quanta are rendered in pieces.
 const SCRATCH_FRAMES: usize = 8_192;
-/// Time allowed for the PipeWire thread to connect and create its nodes.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const DROP_POLL_SLICE: Duration = Duration::from_millis(25);
+const DROP_BUDGET_NORMAL: Duration = Duration::from_millis(500);
+const DROP_BUDGET_SHUTDOWN: Duration = Duration::from_millis(25);
 
 /// One virtual microphone channel handed to an output backend.
 pub(crate) struct SourceChannel {
@@ -33,26 +38,50 @@ pub(crate) struct SourceChannel {
     pub consumer: AudioRingConsumer,
 }
 
-/// Owner of the RT side of every channel ring. Dropping it tears the outputs down.
-pub(crate) trait SourceOutput: Send {
+/// Owner of the RT side of every channel ring.
+pub(crate) trait SourceOutput: Send + Sync {
     /// Asynchronous backend failure (PipeWire core/stream error or exited loop), if any.
     fn error(&self) -> Option<String>;
+    /// Requests server-visible stream withdrawal + `core.sync(0) -> done` + loop exit.
+    fn request_quit(&self);
+    /// Signals `true` once the PipeWire backend has confirmed server-visible withdrawal.
+    fn withdrawn_rx(&self) -> watch::Receiver<bool>;
 }
 
-/// Builds an output backend around fresh ring consumers; called again to recover from failure.
-pub(crate) type OutputFactory =
-    Box<dyn Fn(Vec<SourceChannel>) -> Result<Box<dyn SourceOutput>, BridgeError> + Send + Sync>;
+/// Async factory building an output backend around fresh ring consumers.
+pub(crate) type AsyncOutputFactory = Arc<
+    dyn Fn(
+            Vec<SourceChannel>,
+            u64,
+            Arc<ConsumerPublisher>,
+            watch::Receiver<bool>,
+            Arc<AtomicBool>,
+            Arc<Notify>,
+        ) -> BoxFuture<'static, Result<Box<dyn SourceOutput>, BridgeError>>
+        + Send
+        + Sync,
+>;
 
 /// Control messages for the PipeWire loop thread.
 enum Control {
     Quit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamReadiness {
+    Connecting,
+    Ready,
+    Failed,
+}
+
 /// Running PipeWire thread with its persistent `Audio/Source` nodes.
 pub(crate) struct PipeWireSourceThread {
     control: pw::channel::Sender<Control>,
-    join: Option<JoinHandle<()>>,
+    done_rx: Mutex<mpsc::Receiver<()>>,
+    join: Mutex<Option<JoinHandle<()>>>,
     error: Arc<Mutex<Option<String>>>,
+    withdrawn_rx: watch::Receiver<bool>,
+    shutdown_cancel: Arc<AtomicBool>,
 }
 
 impl SourceOutput for PipeWireSourceThread {
@@ -60,55 +89,149 @@ impl SourceOutput for PipeWireSourceThread {
         let error = self.error.lock().expect("pipewire error lock").clone();
         error.or_else(|| {
             self.join
+                .lock()
+                .expect("pipewire join lock")
                 .as_ref()
                 .is_some_and(JoinHandle::is_finished)
                 .then(|| "PipeWire loop thread exited".to_string())
         })
+    }
+
+    fn request_quit(&self) {
+        let _ = self.control.send(Control::Quit);
+    }
+
+    fn withdrawn_rx(&self) -> watch::Receiver<bool> {
+        self.withdrawn_rx.clone()
+    }
+}
+
+fn bounded_wait_thread_exit(
+    done_rx: &mpsc::Receiver<()>,
+    join: JoinHandle<()>,
+    shutdown_cancel: &AtomicBool,
+) {
+    let started = Instant::now();
+    loop {
+        let budget = if shutdown_cancel.load(Ordering::SeqCst) {
+            DROP_BUDGET_SHUTDOWN
+        } else {
+            DROP_BUDGET_NORMAL
+        };
+        let Some(remaining) = budget.checked_sub(started.elapsed()) else {
+            tracing::warn!("PipeWire thread wedged during Drop; detaching to non-blocking reaper");
+            drop(join);
+            return;
+        };
+        match done_rx.recv_timeout(remaining.min(DROP_POLL_SLICE)) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = join.join();
+                return;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
     }
 }
 
 impl Drop for PipeWireSourceThread {
     fn drop(&mut self) {
         let _ = self.control.send(Control::Quit);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
+        if let Some(join) = self.join.get_mut().expect("pipewire join lock").take() {
+            let rx = self.done_rx.get_mut().expect("pipewire done_rx lock");
+            bounded_wait_thread_exit(rx, join, &self.shutdown_cancel);
         }
     }
 }
 
-/// Spawn the PipeWire thread and block until every node is created (or creation fails).
-pub(crate) fn spawn_pipewire_sources(
+struct ThreadExitSignal {
+    withdrawn_tx: watch::Sender<bool>,
+    done_tx: mpsc::Sender<()>,
+}
+
+impl Drop for ThreadExitSignal {
+    fn drop(&mut self) {
+        let _ = self.withdrawn_tx.send(true);
+        let _ = self.done_tx.send(());
+    }
+}
+
+/// Async spawn of the PipeWire thread: races readiness against `shutdown_rx` and `STARTUP_TIMEOUT`.
+pub(crate) async fn spawn_pipewire_sources_async(
     channels: Vec<SourceChannel>,
+    epoch: u64,
+    publisher: Arc<ConsumerPublisher>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_cancel: Arc<AtomicBool>,
+    backend_failed: Arc<Notify>,
 ) -> Result<PipeWireSourceThread, BridgeError> {
+    if *shutdown_rx.borrow() || shutdown_cancel.load(Ordering::SeqCst) {
+        return Err(BridgeError::service_unavailable("daemon is shutting down"));
+    }
     let (control_tx, control_rx) = pw::channel::channel::<Control>();
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
+    let (withdrawn_tx, withdrawn_rx) = watch::channel(false);
+    let (done_tx, done_rx) = mpsc::channel::<()>();
     let error = Arc::new(Mutex::new(None));
     let thread_error = error.clone();
+    let thread_failed = backend_failed.clone();
     let join = std::thread::Builder::new()
         .name("openrayneo-pipewire".to_string())
         .spawn(move || {
-            if let Err(err) = run_loop(channels, control_rx, &ready_tx, thread_error.clone()) {
+            let _exit = ThreadExitSignal { withdrawn_tx, done_tx };
+            let mut ready_slot = Some(ready_tx);
+            if let Err(err) = run_loop(
+                channels,
+                epoch,
+                publisher,
+                control_rx,
+                &mut ready_slot,
+                thread_error.clone(),
+                thread_failed.clone(),
+            ) {
                 *thread_error.lock().expect("pipewire error lock") = Some(err.clone());
-                let _ = ready_tx.send(Err(err));
+                if let Some(tx) = ready_slot.take() {
+                    let _ = tx.send(Err(err));
+                } else {
+                    thread_failed.notify_one();
+                }
             }
         })
         .map_err(|e| BridgeError::internal(format!("spawn PipeWire thread: {e}")))?;
-    let mut thread = PipeWireSourceThread {
+
+    let thread = PipeWireSourceThread {
         control: control_tx,
-        join: Some(join),
+        done_rx: Mutex::new(done_rx),
+        join: Mutex::new(Some(join)),
         error,
+        withdrawn_rx,
+        shutdown_cancel,
     };
-    match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
-        Ok(Ok(())) => Ok(thread),
-        Ok(Err(err)) => {
-            thread.join.take().map(JoinHandle::join);
-            Err(BridgeError::service_unavailable(format!(
-                "PipeWire virtual microphone setup failed: {err}"
-            )))
+
+    tokio::select! {
+        biased;
+        _ = shutdown_rx.wait_for(|&s| s) => {
+            thread.request_quit();
+            drop(thread);
+            Err(BridgeError::service_unavailable("daemon is shutting down"))
         }
-        Err(_) => {
-            // Detach a thread stuck in connect instead of blocking on join in Drop.
-            thread.join.take();
+        res = ready_rx => match res {
+            Ok(Ok(())) => Ok(thread),
+            Ok(Err(err)) => {
+                drop(thread);
+                Err(BridgeError::service_unavailable(format!(
+                    "PipeWire virtual microphone setup failed: {err}"
+                )))
+            }
+            Err(_) => {
+                drop(thread);
+                Err(BridgeError::service_unavailable(
+                    "PipeWire virtual microphone thread exited before ready",
+                ))
+            }
+        },
+        _ = tokio::time::sleep(STARTUP_TIMEOUT) => {
+            thread.request_quit();
+            drop(thread);
             Err(BridgeError::service_unavailable(
                 "PipeWire virtual microphone setup timed out",
             ))
@@ -116,52 +239,186 @@ pub(crate) fn spawn_pipewire_sources(
     }
 }
 
-/// RT render state owned by one stream's process callback.
 struct RenderState {
     consumer: AudioRingConsumer,
     scratch: Vec<f32>,
 }
 
+struct LoopState {
+    stream_states: Vec<StreamReadiness>,
+    ready_tx: Option<oneshot::Sender<Result<(), String>>>,
+    barrier_released: bool,
+    intentional_quit: bool,
+    retiring: bool,
+    retire_sync_seq: Option<spa::utils::result::AsyncSeq>,
+    streams: Vec<pw::stream::StreamRc>,
+    stream_listeners: Vec<pw::stream::StreamListener<RenderState>>,
+    watcher: Option<RegistryWatcher>,
+    error: Arc<Mutex<Option<String>>>,
+    backend_failed: Arc<Notify>,
+}
+
+impl LoopState {
+    fn record_error_and_signal(&mut self, msg: String) {
+        let mut lock = self.error.lock().expect("pipewire error lock");
+        if lock.is_none() {
+            *lock = Some(msg.clone());
+        }
+        drop(lock);
+        if let Some(tx) = self.ready_tx.take() {
+            let _ = tx.send(Err(msg));
+        } else {
+            self.backend_failed.notify_one();
+        }
+    }
+
+    /// Destroys streams & registry watcher and issues matched `core.sync(0) -> done`
+    /// on the STILL-RUNNING loop before quitting so node withdrawal is server-visible.
+    fn begin_graceful_withdrawal(
+        &mut self,
+        core: &pw::core::CoreRc,
+        mainloop: &pw::main_loop::MainLoopRc,
+        failure: Option<String>,
+    ) {
+        if let Some(err) = failure {
+            self.record_error_and_signal(err);
+        }
+        if self.retiring {
+            return;
+        }
+        self.retiring = true;
+        self.stream_listeners.clear();
+        self.streams.clear();
+        self.watcher = None;
+        match core.sync(0) {
+            Ok(seq) => self.retire_sync_seq = Some(seq),
+            Err(_) => mainloop.quit(),
+        }
+    }
+}
+
 fn run_loop(
     channels: Vec<SourceChannel>,
+    epoch: u64,
+    publisher: Arc<ConsumerPublisher>,
     control_rx: pw::channel::Receiver<Control>,
-    ready_tx: &mpsc::Sender<Result<(), String>>,
+    ready_slot: &mut Option<oneshot::Sender<Result<(), String>>>,
     error: Arc<Mutex<Option<String>>>,
+    backend_failed: Arc<Notify>,
 ) -> Result<(), String> {
     pw::init();
-    let mainloop = pw::main_loop::MainLoopBox::new(None).map_err(|e| format!("main loop: {e}"))?;
-    let context = pw::context::ContextBox::new(mainloop.loop_(), None)
-        .map_err(|e| format!("context: {e}"))?;
+    let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| format!("main loop: {e}"))?;
+    let context =
+        pw::context::ContextRc::new(&mainloop, None).map_err(|e| format!("context: {e}"))?;
     let core = context
-        .connect(None)
+        .connect_rc(None)
         .map_err(|e| format!("connect to PipeWire daemon: {e}"))?;
 
-    let main_ptr: *const pw::main_loop::MainLoop = &*mainloop;
-    let core_error = error.clone();
+    let count = channels.len();
+    let state = Rc::new(RefCell::new(LoopState {
+        stream_states: vec![StreamReadiness::Connecting; count],
+        ready_tx: ready_slot.take(),
+        barrier_released: false,
+        intentional_quit: false,
+        retiring: false,
+        retire_sync_seq: None,
+        streams: Vec::with_capacity(count),
+        stream_listeners: Vec::with_capacity(count),
+        watcher: None,
+        error,
+        backend_failed,
+    }));
+
+    let st_done = state.clone();
+    let ml_done = mainloop.clone();
+    let st_err = state.clone();
+    let ml_err = mainloop.clone();
     let _core_listener = core
         .add_listener_local()
-        .error(move |id, _seq, res, message| {
-            *core_error.lock().expect("pipewire error lock") =
-                Some(format!("PipeWire core error id={id} res={res}: {message}"));
+        .done(move |id, seq| {
+            let mut st = st_done.borrow_mut();
+            if id == pw::core::PW_ID_CORE && st.retire_sync_seq == Some(seq) {
+                st.retire_sync_seq = None;
+                ml_done.quit();
+            }
+        })
+        .error(move |id, seq, res, message| {
+            if id != pw::core::PW_ID_CORE {
+                tracing::debug!(id, seq, res, message, "ignoring non-core PipeWire proxy error");
+                return;
+            }
+            let mut st = st_err.borrow_mut();
+            st.record_error_and_signal(format!("PipeWire core error id={id} res={res}: {message}"));
+            st.retiring = true;
+            st.stream_listeners.clear();
+            st.streams.clear();
+            st.watcher = None;
+            ml_err.quit();
         })
         .register();
 
-    let mut streams = Vec::with_capacity(channels.len());
-    let mut listeners = Vec::with_capacity(channels.len());
-    for channel in channels {
-        let stream = pw::stream::StreamBox::new(&core, channel.uid, node_properties(&channel))
+    for (idx, channel) in channels.into_iter().enumerate() {
+        let stream = pw::stream::StreamRc::new(core.clone(), channel.uid, node_properties(&channel))
             .map_err(|e| format!("create stream {}: {e}", channel.uid))?;
-        let state_error = error.clone();
+        let st_cb = state.clone();
+        let core_cb = core.clone();
+        let ml_cb = mainloop.clone();
+        let pub_cb = publisher.clone();
         let uid = channel.uid;
         let listener = stream
             .add_local_listener_with_user_data(RenderState {
                 consumer: channel.consumer,
                 scratch: vec![0.0; SCRATCH_FRAMES],
             })
-            .state_changed(move |_, _, _, new| {
-                if let pw::stream::StreamState::Error(msg) = new {
-                    *state_error.lock().expect("pipewire error lock") =
-                        Some(format!("{uid} stream error: {msg}"));
+            .state_changed(move |stream_ref, _, old, new| {
+                let mut st = st_cb.borrow_mut();
+                if st.retiring {
+                    return;
+                }
+                match new {
+                    pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming => {
+                        st.stream_states[idx] = StreamReadiness::Ready;
+                        if idx == 0 && st.watcher.is_none() {
+                            let nid = stream_ref.node_id();
+                            if nid != pw::constants::ID_ANY {
+                                match RegistryWatcher::attach(&core_cb, nid, epoch, pub_cb.clone()) {
+                                    Ok(w) => st.watcher = Some(w),
+                                    Err(err) => tracing::warn!("{err}"),
+                                }
+                            }
+                        }
+                        if !st.barrier_released
+                            && st.stream_states.iter().all(|s| *s == StreamReadiness::Ready)
+                        {
+                            st.barrier_released = true;
+                            if let Some(tx) = st.ready_tx.take() {
+                                let _ = tx.send(Ok(()));
+                            }
+                        }
+                    }
+                    pw::stream::StreamState::Connecting => {
+                        st.stream_states[idx] = StreamReadiness::Connecting;
+                    }
+                    pw::stream::StreamState::Error(msg) => {
+                        st.stream_states[idx] = StreamReadiness::Failed;
+                        st.begin_graceful_withdrawal(
+                            &core_cb,
+                            &ml_cb,
+                            Some(format!("{uid} stream error: {msg}")),
+                        );
+                    }
+                    pw::stream::StreamState::Unconnected => {
+                        if !st.intentional_quit && old != pw::stream::StreamState::Unconnected {
+                            st.stream_states[idx] = StreamReadiness::Failed;
+                            st.begin_graceful_withdrawal(
+                                &core_cb,
+                                &ml_cb,
+                                Some(format!("{uid} stream unexpectedly unconnected")),
+                            );
+                        } else {
+                            st.stream_states[idx] = StreamReadiness::Connecting;
+                        }
+                    }
                 }
             })
             .process(render_quantum)
@@ -177,18 +434,28 @@ fn run_loop(
                 &mut params,
             )
             .map_err(|e| format!("connect stream {}: {e}", channel.uid))?;
-        streams.push(stream);
-        listeners.push(listener);
+        let mut st = state.borrow_mut();
+        st.streams.push(stream);
+        st.stream_listeners.push(listener);
     }
 
+    let st_ctrl = state.clone();
+    let core_ctrl = core.clone();
+    let ml_ctrl = mainloop.clone();
     let _control = control_rx.attach(mainloop.loop_(), move |msg| match msg {
-        // SAFETY: the main loop outlives this attached receiver (declared earlier, dropped later).
-        Control::Quit => unsafe { (*main_ptr).quit() },
+        Control::Quit => {
+            let mut st = st_ctrl.borrow_mut();
+            st.intentional_quit = true;
+            st.begin_graceful_withdrawal(&core_ctrl, &ml_ctrl, None);
+        }
     });
-    let _ = ready_tx.send(Ok(()));
     mainloop.run();
-    drop(listeners);
-    drop(streams);
+    {
+        let mut st = state.borrow_mut();
+        st.stream_listeners.clear();
+        st.streams.clear();
+        st.watcher = None;
+    }
     Ok(())
 }
 
@@ -239,16 +506,8 @@ fn render_quantum(stream: &pw::stream::Stream, state: &mut RenderState) {
     let frames = match data.data() {
         Some(bytes) => {
             let capacity = bytes.len() / FRAME_BYTES;
-            let frames = if requested > 0 {
-                requested.min(capacity)
-            } else {
-                capacity
-            };
-            fill_f32le(
-                &mut state.consumer,
-                &mut state.scratch,
-                &mut bytes[..frames * FRAME_BYTES],
-            );
+            let frames = if requested > 0 { requested.min(capacity) } else { capacity };
+            fill_f32le(&mut state.consumer, &mut state.scratch, &mut bytes[..frames * FRAME_BYTES]);
             frames
         }
         None => 0,
@@ -259,92 +518,13 @@ fn render_quantum(stream: &pw::stream::Stream, state: &mut RenderState) {
     *chunk.size_mut() = (frames * FRAME_BYTES) as u32;
 }
 
-/// Render ring samples as F32LE bytes through a pre-allocated scratch block.
-fn fill_f32le(consumer: &mut AudioRingConsumer, scratch: &mut [f32], bytes: &mut [u8]) {
+pub(crate) fn fill_f32le(consumer: &mut AudioRingConsumer, scratch: &mut [f32], bytes: &mut [u8]) {
     for out in bytes.chunks_mut(scratch.len() * FRAME_BYTES) {
         let block = &mut scratch[..out.len() / FRAME_BYTES];
         consumer.render(block);
-        for (dst, sample) in out
-            .as_chunks_mut::<FRAME_BYTES>()
-            .0
-            .iter_mut()
-            .zip(block.iter())
-        {
+        for (dst, sample) in out.as_chunks_mut::<FRAME_BYTES>().0.iter_mut().zip(block.iter()) {
             dst.copy_from_slice(&sample.to_le_bytes());
         }
-    }
-}
-
-/// Hermetic in-process output: exposes the consumers so tests pull PCM like the RT callback.
-#[cfg(test)]
-pub(crate) mod capture {
-    use super::*;
-
-    pub type CapturedChannels = Arc<Mutex<Vec<SourceChannel>>>;
-
-    /// Fault injection shared by the factory and every output it builds.
-    #[derive(Default)]
-    pub struct Faults {
-        /// Reported by the live output, like a PipeWire core error after a daemon restart.
-        pub core_error: Option<String>,
-        /// Makes the next spawn fail (one-shot), like PipeWire still being down.
-        pub fail_next_spawn: Option<String>,
-        /// Successful spawns so far.
-        pub spawns: usize,
-        /// Dropped outputs so far (verifies dead backend is torn down before respawn).
-        pub drops: usize,
-    }
-
-    pub type CaptureFaults = Arc<Mutex<Faults>>;
-
-    pub struct CaptureOutput {
-        faults: CaptureFaults,
-    }
-
-    impl Drop for CaptureOutput {
-        fn drop(&mut self) {
-            self.faults.lock().unwrap().drops += 1;
-        }
-    }
-
-    impl SourceOutput for CaptureOutput {
-        fn error(&self) -> Option<String> {
-            self.faults.lock().unwrap().core_error.clone()
-        }
-    }
-
-    /// Factory for `PipeWireAudioEngine::with_output` that stashes consumers in `sink`.
-    pub fn factory(sink: CapturedChannels, faults: CaptureFaults) -> OutputFactory {
-        Box::new(move |channels| {
-            let mut f = faults.lock().unwrap();
-            assert_eq!(
-                f.drops, f.spawns,
-                "previous output must be dropped before respawning"
-            );
-            if let Some(err) = f.fail_next_spawn.take() {
-                return Err(BridgeError::service_unavailable(err));
-            }
-            f.core_error = None;
-            f.spawns += 1;
-            *sink.lock().unwrap() = channels;
-            Ok(Box::new(CaptureOutput {
-                faults: faults.clone(),
-            }))
-        })
-    }
-
-    /// Render `frames` samples from channel `index` as the PipeWire callback would (F32LE bytes).
-    pub fn render_bytes(sink: &CapturedChannels, index: usize, frames: usize) -> Vec<f32> {
-        let mut guard = sink.lock().unwrap();
-        let mut scratch = vec![0.0f32; 256];
-        let mut bytes = vec![0xAAu8; frames * FRAME_BYTES];
-        fill_f32le(&mut guard[index].consumer, &mut scratch, &mut bytes);
-        bytes
-            .as_chunks::<FRAME_BYTES>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect()
     }
 }
 
@@ -354,21 +534,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pipewire_fill_f32le_renders_in_scratch_pieces() {
+    fn pipewire_fill_f32le_renders_in_scratch_pieces_and_bounded_drop_detaches() {
         let (mut tx, mut rx) = audio_ring_pair();
         let samples: Vec<f32> = (0..3_000).map(|i| i as f32 * 0.25).collect();
         tx.push(&samples);
         let mut scratch = vec![0.0f32; 512];
         let mut bytes = vec![0u8; 2_500 * FRAME_BYTES];
         fill_f32le(&mut rx, &mut scratch, &mut bytes);
-        let decoded: Vec<f32> = bytes
-            .as_chunks::<FRAME_BYTES>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect();
+        let decoded: Vec<f32> = bytes.as_chunks::<FRAME_BYTES>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         assert_eq!(decoded, samples[..2_500]);
         let format = mono_f32_format().expect("format pod");
         assert!(spa::pod::Pod::from_bytes(&format).is_some());
+
+        // Bounded drop under shutdown_cancel=true returns in <= 75 ms even on a wedged thread.
+        let (_done_tx, done_rx) = mpsc::channel::<()>();
+        let gate = Arc::new(AtomicBool::new(false));
+        let g2 = gate.clone();
+        let wedged = std::thread::spawn(move || {
+            while !g2.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let shutdown_cancel = AtomicBool::new(true);
+        let started = Instant::now();
+        bounded_wait_thread_exit(&done_rx, wedged, &shutdown_cancel);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        gate.store(true, Ordering::SeqCst);
     }
 }

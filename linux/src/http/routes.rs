@@ -6,9 +6,10 @@
 
 use super::auth::{is_allowed_host_header, is_valid_bearer_header};
 use super::server::Request;
-use crate::session::{NotificationOutcome, SessionCoordinator};
-use crate::types::{BridgeError, TransportDiagnostics};
+use crate::session::{MicModePatch, NotificationOutcome, SessionCoordinator};
+use crate::types::{BridgeError, DemandMode, SourceMode, TransportDiagnostics};
 use serde_json::{json, Map, Value};
+use std::str::FromStr;
 use std::sync::Arc;
 
 /// `{"error": message}`.
@@ -92,7 +93,75 @@ fn optional_str<'a>(body: &'a Map<String, Value>, key: &str) -> Result<Option<&'
     }
 }
 
+fn strict_u64_range(
+    body: &Map<String, Value>,
+    key: &str,
+    min: u64,
+    max: u64,
+) -> Result<Option<u64>, BridgeError> {
+    let Some(value) = body.get(key) else {
+        return Ok(None);
+    };
+    let Value::Number(num) = value else {
+        return Err(BridgeError::bad_request(format!(
+            "{key} must be an integer between {min} and {max}"
+        )));
+    };
+    let Some(v) = num.as_u64() else {
+        return Err(BridgeError::bad_request(format!(
+            "{key} must be an integer between {min} and {max}"
+        )));
+    };
+    if !num.is_u64() || !(min..=max).contains(&v) {
+        return Err(BridgeError::bad_request(format!(
+            "{key} must be an integer between {min} and {max}"
+        )));
+    }
+    Ok(Some(v))
+}
+
+fn parse_mic_mode_patch(request: &Request) -> Result<MicModePatch, BridgeError> {
+    if request.has_query {
+        return Err(BridgeError::bad_request(
+            "query parameters are not supported on /v1/virtual-mic/mode",
+        ));
+    }
+    let body = json_object(&request.raw_body)?;
+    let demand_mode = match body.get("demandMode") {
+        None => None,
+        Some(Value::String(s)) => Some(DemandMode::from_str(s).map_err(BridgeError::bad_request)?),
+        Some(_) => return Err(BridgeError::bad_request("demandMode must be 'auto', 'on', or 'off'")),
+    };
+    let source_mode = match body.get("sourceMode") {
+        None => None,
+        Some(Value::String(s)) => Some(SourceMode::from_str(s).map_err(BridgeError::bad_request)?),
+        Some(_) => {
+            return Err(BridgeError::bad_request(
+                "sourceMode must be 'wearer', 'ambient', or 'mix'",
+            ))
+        }
+    };
+    let start_debounce_ms = strict_u64_range(&body, "startDebounceMs", 0, 5_000)?;
+    let stop_grace_ms = strict_u64_range(&body, "stopGraceMs", 0, 30_000)?;
+    let preempt_captions = match body.get("preemptCaptions") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(BridgeError::bad_request("preemptCaptions must be a boolean")),
+    };
+    Ok(MicModePatch {
+        demand_mode,
+        source_mode,
+        start_debounce_ms,
+        stop_grace_ms,
+        preempt_captions,
+    })
+}
+
 async fn dispatch(c: &Arc<SessionCoordinator>, request: &Request) -> Result<(u16, Value), BridgeError> {
+    if request.method == "POST" && request.path == "/v1/virtual-mic/mode" {
+        let patch = parse_mic_mode_patch(request)?;
+        return Ok((200, c.set_mic_mode(patch).await));
+    }
     let body = json_object(&request.body)?;
     let response = match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/v1/device") => {
@@ -141,6 +210,7 @@ async fn dispatch(c: &Arc<SessionCoordinator>, request: &Request) -> Result<(u16
             }
         }
         ("GET", "/v1/virtual-mic") => (200, c.virtual_mic_status()),
+        ("GET", "/v1/virtual-mic/mode") => (200, c.mic_mode_status()),
         ("GET", "/v1/virtual-mic/devices") => (200, json!({ "devices": c.audio_devices() })),
         ("POST", "/v1/virtual-mic/start") => {
             let (duration, language) = (optional_int(&body, "duration")?, optional_str(&body, "language")?);

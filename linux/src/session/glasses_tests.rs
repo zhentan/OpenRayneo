@@ -33,19 +33,22 @@ fn launcher_harness(
 }
 
 fn launcher_msg(msg_type: u64, body: Value, received_order: u64) -> InboundEvent {
-    InboundEvent::RemoteMessage(RemoteMessage {
-        is_ack: false,
-        protocol_id: LN,
-        sequence: 9,
-        flags: 1,
-        received_at_ms: 1_700_000_000_500,
-        received_order,
-        raw_payload: Vec::new(),
-        version: Some(1),
-        message_type: Some(msg_type),
-        json: Some(body),
-        audio_data: None,
-    })
+    InboundEvent::RemoteMessage {
+        generation: 1,
+        message: RemoteMessage {
+            is_ack: false,
+            protocol_id: LN,
+            sequence: 9,
+            flags: 1,
+            received_at_ms: 1_700_000_000_500,
+            received_order,
+            raw_payload: Vec::new(),
+            version: Some(1),
+            message_type: Some(msg_type),
+            json: Some(body),
+            audio_data: None,
+        },
+    }
 }
 
 async fn wait_frame_count(t: &TestTransport, expected: usize) {
@@ -231,9 +234,8 @@ async fn command_timeout_and_drop_cancellation_record_unsettled_cleared_by_disco
     assert_eq!(focus_task.await.unwrap().unwrap()["acknowledged"], true);
 
     // ConnectionLost clears unsettled entries so retries succeed after reconnect.
-    c.handle_inbound(InboundEvent::ConnectionLost {
-        reason: "link drop".into(),
-    });
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "link drop".into() });
+    c.handle_inbound(InboundEvent::LinkReady { generation: 1, handshake: vec![] });
     let retry = tokio::spawn({
         let c = c.clone();
         async move { c.glasses_set_brightness(5).await }
@@ -473,9 +475,8 @@ async fn stalled_send_frame_honors_deadline_interrupts_channel_and_releases_lock
     assert_eq!(t.interrupts.load(Ordering::SeqCst), 1);
 
     // Simulate teardown from interrupt_data_channel, then verify command write timeout also returns 504.
-    c.handle_inbound(InboundEvent::ConnectionLost {
-        reason: "interrupted".into(),
-    });
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "interrupted".into() });
+    c.handle_inbound(InboundEvent::LinkReady { generation: 1, handshake: vec![] });
     let cmd_res = tokio::time::timeout(Duration::from_millis(400), c.glasses_set_brightness(5))
         .await
         .expect("stalled command send_frame must not exceed deadline");
@@ -485,9 +486,8 @@ async fn stalled_send_frame_honors_deadline_interrupts_channel_and_releases_lock
     // Clear gate and unsettled state: launcher_op_lock must be free for subsequent calls.
     t.clear_gate();
     gate.add_permits(2);
-    c.handle_inbound(InboundEvent::ConnectionLost {
-        reason: "recovered".into(),
-    });
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "recovered".into() });
+    c.handle_inbound(InboundEvent::LinkReady { generation: 1, handshake: vec![] });
     let ok_task = tokio::spawn({
         let c = c.clone();
         async move { c.glasses_status().await }

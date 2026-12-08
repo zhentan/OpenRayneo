@@ -14,11 +14,17 @@ use crate::protocol::tlv::{
     TLV_ECDH_PUBLIC_KEY,
 };
 use crate::protocol::{PROTO_CAPABILITIES, PROTO_PAIRING};
-use crate::types::{next_receive_order, now_unix_ms, BridgeError, InboundEvent, RemoteMessage};
+use crate::types::{
+    alloc_receive_order_range, now_unix_ms, BridgeError, InboundEvent, PreWriteCheck, RemoteMessage,
+};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use std::pin::Pin;
-use tokio::sync::broadcast;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{broadcast, mpsc};
+
+/// Bounded FIFO queue capacity for transport auto-replies (`55AA` ACK / `0x06`).
+pub const OUTBOUND_QUEUE_CAPACITY: usize = 64;
 
 /// Fixed sequence of the `cmd=31` app-foreground frame.
 pub const FOREGROUND_SEQUENCE: u16 = 0x7800;
@@ -119,10 +125,12 @@ impl BleProtocolProcessor {
         build_app_visibility_frame(FOREGROUND_SEQUENCE, true)
     }
 
-    /// Feeds one notify chunk through the stream parser and link rules.
+    /// Feeds one notify chunk through the stream parser and link rules,
+    /// reserving a contiguous monotonic receive-order range for its bytes.
     pub fn feed(&mut self, chunk: &[u8]) -> ProcessorOutput {
         let mut out = ProcessorOutput::default();
-        for message in self.parser.feed(chunk) {
+        let base_order = alloc_receive_order_range(chunk.len());
+        for message in self.parser.feed_with_order(chunk, base_order) {
             self.handle(message, &mut out);
         }
         out
@@ -130,7 +138,6 @@ impl BleProtocolProcessor {
 
     fn handle(&mut self, mut message: RemoteMessage, out: &mut ProcessorOutput) {
         message.received_at_ms = now_unix_ms();
-        message.received_order = next_receive_order();
         if message.is_ack {
             return;
         }
@@ -213,6 +220,22 @@ impl BleProtocolProcessor {
 #[async_trait]
 pub trait FrameSink: Send + Sync {
     async fn write_frame(&self, frame: &[u8]) -> Result<(), BridgeError>;
+    /// Runs `pre_write_check` inside the link's write lock right before chunk 0.
+    async fn write_frame_checked(
+        &self,
+        frame: &[u8],
+        pre_write_check: PreWriteCheck,
+    ) -> Result<(), BridgeError> {
+        pre_write_check()?;
+        self.write_frame(frame).await
+    }
+    /// Persistently poisons this sink so in-flight and future writes abort promptly.
+    fn poison(&self) {}
+    fn is_poisoned(&self) -> bool {
+        false
+    }
+    /// Poisons and waits for any in-flight chunked write to exit the write lock.
+    async fn quiesce_writes(&self) {}
     /// Drops the underlying BLE link.
     async fn release(&self);
 }
@@ -220,13 +243,15 @@ pub trait FrameSink: Send + Sync {
 pub type ByteStream = Pin<Box<dyn Stream<Item = Vec<u8>> + Send>>;
 pub type ReasonStream = Pin<Box<dyn Stream<Item = String> + Send>>;
 
-/// Drives `processor` over the notify stream until the link drops: writes
-/// ACK/`0x06` replies, emits business frames, and returns the loss reason.
+/// Drives `processor` over the notify stream without blocking on BLE writes:
+/// enqueues ACK/`0x06` replies onto `writer_tx` via `try_send(64)` and emits
+/// generation-tagged business frames.
 pub async fn run_notify_loop(
+    generation: u64,
     mut notify: ByteStream,
     mut link_down: ReasonStream,
     mut processor: BleProtocolProcessor,
-    sink: std::sync::Arc<dyn FrameSink>,
+    writer_tx: mpsc::Sender<Vec<u8>>,
     tx: broadcast::Sender<InboundEvent>,
 ) -> String {
     loop {
@@ -238,13 +263,46 @@ pub async fn run_notify_loop(
             return "BLE notify stream closed".into();
         };
         let out = processor.feed(&chunk);
-        for frame in &out.writes {
-            if let Err(err) = sink.write_frame(frame).await {
-                return format!("BLE auto-reply write failed: {}", err.message);
+        for frame in out.writes {
+            match writer_tx.try_send(frame) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    return "BLE auto-reply queue overflowed".into();
+                }
+                Err(TrySendError::Closed(_)) => {
+                    return "BLE outbound writer closed".into();
+                }
             }
         }
         for message in out.inbound {
-            let _ = tx.send(InboundEvent::RemoteMessage(message));
+            let _ = tx.send(InboundEvent::RemoteMessage {
+                generation,
+                message,
+            });
+        }
+    }
+}
+
+/// Sibling FIFO outbound writer for transport auto-replies (`55AA` / `0x06`).
+/// Discards queued frames once poisoned and invokes non-blocking `on_write_failed`
+/// before exiting (never joining itself).
+pub async fn run_outbound_writer<F>(
+    mut writer_rx: mpsc::Receiver<Vec<u8>>,
+    sink: std::sync::Arc<dyn FrameSink>,
+    on_write_failed: F,
+) where
+    F: FnOnce(String) + Send + 'static,
+{
+    while let Some(frame) = writer_rx.recv().await {
+        if sink.is_poisoned() {
+            while writer_rx.try_recv().is_ok() {}
+            return;
+        }
+        if let Err(err) = sink.write_frame(&frame).await {
+            sink.poison();
+            while writer_rx.try_recv().is_ok() {}
+            on_write_failed(format!("BLE auto-reply write failed: {}", err.message));
+            return;
         }
     }
 }

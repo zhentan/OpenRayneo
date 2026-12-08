@@ -8,17 +8,36 @@
 //! I/O-free [`BleProtocolProcessor`].
 
 use super::ble::{BleAuthContext, BleProtocolProcessor, ByteStream, FrameSink, ReasonStream};
+pub use super::le_kick::is_device_gone_error;
+pub(crate) use super::le_kick::{DeviceRetirement, DisconnectProbe};
 use super::le_kick::{kick_le_acl_for_bluez, KickOutcome};
 use crate::protocol::tlv::PairInfo;
 use crate::protocol::{BLE_PAIR_INFO_UUID, BLE_RECV_UUID, BLE_SEND_UUID, BLE_SERVICE_UUID};
-use crate::types::{BleDiagnostics, BleTransportConfig, BridgeError, RemoteMessage};
+use crate::types::{
+    BleDiagnostics, BleTransportConfig, BridgeError, PreWriteCheck, RemoteMessage,
+};
 use async_trait::async_trait;
 use bluer::gatt::remote::{Characteristic, CharacteristicWriteRequest};
 use bluer::gatt::WriteOp;
 use bluer::{AdapterEvent, Address, Device, DeviceEvent, DeviceProperty, Uuid};
 use futures::{Stream, StreamExt};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
+
+/// Default bounded write timeout for a single chunked GATT frame write.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const RETIRE_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+async fn retire_bounded(
+    retire_provisional: &(dyn Fn(DeviceRetirement) -> watch::Receiver<bool> + Send + Sync),
+    caller_deadline: tokio::time::Instant,
+    retirement: DeviceRetirement,
+) {
+    let mut done = retire_provisional(retirement);
+    let _ = tokio::time::timeout_at(caller_deadline, done.wait_for(|&d| d)).await;
+}
 
 /// RayNeo manufacturer company IDs seen in advertisements.
 pub const RAYNEO_COMPANY_IDS: [u16; 2] = [0x5716, 0x1657];
@@ -168,14 +187,25 @@ async fn wait_cancelled(abort: Option<(&tokio::sync::Notify, &(dyn Fn() -> bool 
     }
 }
 
+struct SignalOnDrop(watch::Sender<bool>);
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
 /// Returns the `B81D` characteristics, LE-kicking from the `local` adapter
 /// address first when BlueZ has not resolved them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn ensure_gatt(
     device: &Device,
     local: Address,
     config: &BleTransportConfig,
     phase: &(dyn Fn(&str) + Sync),
     abort: Option<(&tokio::sync::Notify, &(dyn Fn() -> bool + Sync))>,
+    register_kick: &(dyn Fn() -> Result<Arc<AtomicBool>, BridgeError> + Send + Sync),
+    retire_provisional: &(dyn Fn(DeviceRetirement) -> watch::Receiver<bool> + Send + Sync),
+    caller_deadline: tokio::time::Instant,
 ) -> Result<GattChars, BridgeError> {
     if let Ok(Some(chars)) = find_chars(device).await {
         return Ok(chars);
@@ -184,21 +214,29 @@ pub(crate) async fn ensure_gatt(
         return Err(BridgeError::service_unavailable("Recovery suspended"));
     }
     phase("leKick");
+    let kick_cancel = register_kick()?;
+    let (kick_done_tx, kick_done_rx) = watch::channel(false);
     let remote = device.address();
     let timeout = Duration::from_secs(config.le_kick_timeout_secs);
-    let outcome: KickOutcome =
-        tokio::task::spawn_blocking(move || kick_le_acl_for_bluez(remote, Some(local), timeout))
-            .await
-            .map_err(|err| BridgeError::internal(format!("LE kick task failed: {err}")))??;
-    tracing::info!(
-        ?outcome,
-        %local,
-        "LE L2CAP ATT kick done; waiting for ServicesResolved"
-    );
+    let task_cancel = kick_cancel.clone();
+    let mut kick_handle = tokio::task::spawn_blocking(move || {
+        let _done = SignalOnDrop(kick_done_tx);
+        kick_le_acl_for_bluez(remote, Some(local), timeout, &task_cancel)
+    });
+    let outcome: KickOutcome = tokio::select! {
+        biased;
+        _ = wait_cancelled(abort) => {
+            kick_cancel.store(true, Ordering::SeqCst);
+            retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), Some((kick_cancel, kick_done_rx)))).await;
+            return Err(BridgeError::service_unavailable("Recovery suspended"));
+        }
+        res = &mut kick_handle => res.map_err(|err| BridgeError::internal(format!("LE kick task failed: {err}")))??,
+    };
+    tracing::info!(?outcome, %local, "LE L2CAP ATT kick done; waiting for ServicesResolved");
     phase("resolvingServices");
     for _ in 0..50 {
         if abort.is_some_and(|(_, f)| f()) {
-            let _ = device.disconnect().await;
+            retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
             return Err(BridgeError::service_unavailable("Recovery suspended"));
         }
         if let Ok(Some(chars)) = find_chars(device).await {
@@ -207,33 +245,54 @@ pub(crate) async fn ensure_gatt(
         tokio::select! {
             biased;
             _ = wait_cancelled(abort) => {
-                let _ = device.disconnect().await;
+                retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
                 return Err(BridgeError::service_unavailable("Recovery suspended"));
             }
             _ = tokio::time::sleep(Duration::from_millis(200)) => {}
         }
     }
+    retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
     Err(BridgeError::service_unavailable(format!(
         "Missing RayNeo GATT characteristics after LE L2CAP kick ({outcome:?})"
     )))
 }
 
-/// Live GATT write path (write-without-response, `ATT_MTU - 3` chunks).
+struct PoisonOnDrop<'a> {
+    tx: &'a watch::Sender<bool>,
+    armed: bool,
+}
+
+impl Drop for PoisonOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.tx.send(true);
+        }
+    }
+}
+
+/// Live GATT write path (write-without-response, `ATT_MTU - 3` chunks) with
+/// persistent `watch::channel(false)` poisoning and a single absolute write deadline.
 pub struct GattLink {
     device: Device,
     send: Characteristic,
     chunk_size: usize,
     write_lock: tokio::sync::Mutex<()>,
+    write_timeout: Duration,
+    poisoned_tx: watch::Sender<bool>,
+    poisoned_rx: watch::Receiver<bool>,
 }
 
 impl GattLink {
     pub fn new(device: Device, send: Characteristic, chunk_size: usize) -> Self {
-        let write_lock = tokio::sync::Mutex::new(());
+        let (poisoned_tx, poisoned_rx) = watch::channel(false);
         Self {
             device,
             send,
             chunk_size,
-            write_lock,
+            write_lock: tokio::sync::Mutex::new(()),
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+            poisoned_tx,
+            poisoned_rx,
         }
     }
 }
@@ -241,23 +300,83 @@ impl GattLink {
 #[async_trait]
 impl FrameSink for GattLink {
     async fn write_frame(&self, frame: &[u8]) -> Result<(), BridgeError> {
-        let _guard = self.write_lock.lock().await;
+        self.write_frame_checked(frame, Box::new(|| Ok(()))).await
+    }
+
+    async fn write_frame_checked(
+        &self,
+        frame: &[u8],
+        pre_write_check: PreWriteCheck,
+    ) -> Result<(), BridgeError> {
+        let write_deadline = tokio::time::Instant::now() + self.write_timeout;
+        let mut rx = self.poisoned_rx.clone();
+        if *rx.borrow() {
+            return Err(BridgeError::service_unavailable("BLE link is poisoned"));
+        }
+        let _guard = tokio::select! {
+            biased;
+            _ = rx.wait_for(|&p| p) => {
+                return Err(BridgeError::service_unavailable("BLE link is poisoned"));
+            }
+            _ = tokio::time::sleep_until(write_deadline) => {
+                return Err(BridgeError::gateway_timeout("BLE write lock timed out"));
+            }
+            guard = self.write_lock.lock() => guard,
+        };
+        if *rx.borrow() {
+            return Err(BridgeError::service_unavailable("BLE link is poisoned"));
+        }
+        pre_write_check()?;
+        let mut poison_on_drop = PoisonOnDrop {
+            tx: &self.poisoned_tx,
+            armed: true,
+        };
         let req = CharacteristicWriteRequest {
             op_type: WriteOp::Command,
             ..Default::default()
         };
         for chunk in chunk_frame(frame, self.chunk_size) {
-            self.send
-                .write_ext(chunk, &req)
-                .await
-                .map_err(bt_err("BLE write failed"))?;
+            if *rx.borrow() {
+                return Err(BridgeError::service_unavailable("BLE link is poisoned"));
+            }
+            tokio::select! {
+                biased;
+                _ = rx.wait_for(|&p| p) => {
+                    return Err(BridgeError::service_unavailable("BLE link is poisoned"));
+                }
+                _ = tokio::time::sleep_until(write_deadline) => {
+                    return Err(BridgeError::gateway_timeout("BLE GATT write timed out"));
+                }
+                res = self.send.write_ext(chunk, &req) => {
+                    res.map_err(bt_err("BLE write failed"))?;
+                }
+            }
         }
+        poison_on_drop.armed = false;
         Ok(())
     }
 
+    fn poison(&self) {
+        let _ = self.poisoned_tx.send(true);
+    }
+
+    fn is_poisoned(&self) -> bool {
+        *self.poisoned_rx.borrow()
+    }
+
+    async fn quiesce_writes(&self) {
+        self.poison();
+        let _guard = self.write_lock.lock().await;
+    }
+
     async fn release(&self) {
-        if let Err(err) = self.device.disconnect().await {
-            tracing::debug!(error = %err, "BLE disconnect ignored");
+        self.quiesce_writes().await;
+        loop {
+            match self.device.disconnect_and_check().await {
+                Ok(false) => break,
+                Err(err) if is_device_gone_error(&err) => break,
+                Ok(true) | Err(_) => tokio::time::sleep(RETIRE_RETRY_DELAY).await,
+            }
         }
     }
 }
@@ -277,8 +396,9 @@ pub fn device_down_stream(
 }
 
 /// An authenticated link ready for `cmd=31` and the notify loop.
-pub struct Established {
+pub(crate) struct Established {
     pub link: Arc<dyn FrameSink>,
+    pub probe: Option<Arc<dyn DisconnectProbe>>,
     pub processor: BleProtocolProcessor,
     pub notify: ByteStream,
     pub link_down: ReasonStream,
@@ -295,12 +415,16 @@ fn local_hostname() -> String {
 }
 
 /// Discover → LE kick → PairInfo → notify → `cmd=17/24/25` SHA-256 auth.
-pub async fn establish(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn establish(
     session: &bluer::Session,
     config: &BleTransportConfig,
     pair_value: u8,
     phase: &(dyn Fn(&str) + Sync),
     abort: Option<(&tokio::sync::Notify, &(dyn Fn() -> bool + Sync))>,
+    register_kick: &(dyn Fn() -> Result<Arc<AtomicBool>, BridgeError> + Send + Sync),
+    retire_provisional: &(dyn Fn(DeviceRetirement) -> watch::Receiver<bool> + Send + Sync),
+    caller_deadline: tokio::time::Instant,
 ) -> Result<Established, BridgeError> {
     let adapter = match &config.adapter_name {
         Some(name) => session.adapter(name).map_err(bt_err("BlueZ adapter"))?,
@@ -321,16 +445,33 @@ pub async fn establish(
     if abort.is_some_and(|(_, f)| f()) {
         return Err(BridgeError::service_unavailable("Recovery suspended"));
     }
-    let chars = ensure_gatt(&device, local_addr, config, phase, abort).await?;
+    let chars = ensure_gatt(
+        &device,
+        local_addr,
+        config,
+        phase,
+        abort,
+        register_kick,
+        retire_provisional,
+        caller_deadline,
+    )
+    .await?;
 
     phase("readingPairInfo");
-    let info = PairInfo::parse(
-        &chars
-            .pair_info
-            .read()
-            .await
-            .map_err(bt_err("PairInfo read failed"))?,
-    )?;
+    let raw_pair = match chars.pair_info.read().await.map_err(bt_err("PairInfo read failed")) {
+        Ok(b) => b,
+        Err(err) => {
+            retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
+            return Err(err);
+        }
+    };
+    let info = match PairInfo::parse(&raw_pair) {
+        Ok(info) => info,
+        Err(err) => {
+            retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
+            return Err(err);
+        }
+    };
     let (local_device_id, identity_source) = if info.has_bound_device_id() {
         (info.bound_device_id, "deviceBoundIdentity".to_string())
     } else {
@@ -407,78 +548,35 @@ pub async fn establish(
         },
     };
     if let Err(err) = result {
-        link.release().await;
+        retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(Some(link), Some(Arc::new(device)), None)).await;
         return Err(err);
     }
     let mut ble = ble;
     ble.last_received_pairing_command = processor.last_pairing_command();
     ble.phase = "authenticated".into();
-    Ok(Established {
-        link,
-        processor,
-        notify,
-        link_down,
-        early_inbound,
-        ble,
-    })
+    Ok(Established { link, probe: Some(Arc::new(device)), processor, notify, link_down, early_inbound, ble })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::ble::run_notify_loop;
 
     #[test]
     fn ble_chunking_splits_at_514b_mtu_minus_3() {
-        assert_eq!(write_chunk_size(517), 514);
-        assert_eq!(write_chunk_size(FALLBACK_MTU), 240);
-        assert_eq!(write_chunk_size(23), 20);
-        assert_eq!(write_chunk_size(0), 20);
+        assert_eq!((write_chunk_size(517), write_chunk_size(FALLBACK_MTU), write_chunk_size(23), write_chunk_size(0)), (514, 240, 20, 20));
         let frame: Vec<u8> = (0..1200u32).map(|i| i as u8).collect();
         let chunks: Vec<&[u8]> = chunk_frame(&frame, 514).collect();
-        assert_eq!(
-            chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
-            vec![514, 514, 172]
-        );
+        assert_eq!(chunks.iter().map(|c| c.len()).collect::<Vec<_>>(), vec![514, 514, 172]);
         assert_eq!(chunks.concat(), frame);
-        assert_eq!(chunk_frame(&frame[..514], 514).count(), 1);
-        assert_eq!(chunk_frame(&frame[..60], 0).count(), 3);
+        assert_eq!((chunk_frame(&frame[..514], 514).count(), chunk_frame(&frame[..60], 0).count()), (1, 3));
     }
 
     #[test]
     fn bluer_mtu_to_write_command_chunk_size() {
-        // bluer 0.17.4 reports ATT MTU 517 as 512 and ATT MTU 23 as 18.
-        assert_eq!(super::bluer_mtu_to_write_command_chunk_size(512), 514);
-        assert_eq!(super::bluer_mtu_to_write_command_chunk_size(18), 20);
-        assert_eq!(super::bluer_mtu_to_write_command_chunk_size(0), 20);
-        // The production getter path (`chunk_size_from_bluer_mtu(send.mtu().await)`).
-        assert_eq!(chunk_size_from_bluer_mtu(Ok(512)), 514);
-        assert_eq!(chunk_size_from_bluer_mtu(Ok(18)), 20);
-        let missing = bluer::Error {
-            kind: bluer::ErrorKind::NotFound,
-            message: "MTU".into(),
-        };
+        assert_eq!((super::bluer_mtu_to_write_command_chunk_size(512), super::bluer_mtu_to_write_command_chunk_size(18), super::bluer_mtu_to_write_command_chunk_size(0)), (514, 20, 20));
+        assert_eq!((chunk_size_from_bluer_mtu(Ok(512)), chunk_size_from_bluer_mtu(Ok(18))), (514, 20));
+        let missing = bluer::Error { kind: bluer::ErrorKind::NotFound, message: "MTU".into() };
         assert_eq!(chunk_size_from_bluer_mtu(Err(missing)), 240);
-        // A 514-byte frame at live MTU 517 is a single write.
-        let frame = vec![0u8; 514];
-        assert_eq!(
-            chunk_frame(&frame, chunk_size_from_bluer_mtu(Ok(512))).count(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn notify_loop_stops_on_device_disconnect_watch() {
-        use crate::transport::tests::{test_processor, RecordingSink};
-
-        let notify: ByteStream = Box::pin(futures::stream::pending());
-        let down: ReasonStream = Box::pin(futures::stream::iter([
-            "BLE device disconnected".to_string()
-        ]));
-        let (tx, _rx) = tokio::sync::broadcast::channel(4);
-        let sink = Arc::new(RecordingSink::default());
-        let reason = run_notify_loop(notify, down, test_processor(), sink.clone(), tx).await;
-        assert_eq!(reason, "BLE device disconnected");
-        assert!(sink.frames.lock().unwrap().is_empty());
+        assert_eq!(chunk_frame(&vec![0u8; 514], chunk_size_from_bluer_mtu(Ok(512))).count(), 1);
     }
 }

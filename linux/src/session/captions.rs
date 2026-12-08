@@ -6,7 +6,11 @@
 //! Smart Crown dismissal, and preemption.
 
 use super::coordinator::SessionCoordinator;
-use super::{AcceptResult, CaptionData, Inner, SessionState};
+use super::mic_demand::{
+    is_0x13_active_status_reason, is_0x13_terminal_close_reason, json_i64, DeferredAction,
+    PeerCaptionsState,
+};
+use super::{json_str, AcceptResult, CaptionData, Inner, SessionState};
 use crate::protocol::captions::{
     build_captions_clear_frame, build_captions_exit_frame, build_captions_layout_frame,
     build_captions_start_frame, build_captions_text_frame, effective_config_matches,
@@ -33,62 +37,36 @@ fn finish_caption_stopping(inner: &mut Inner, sid: &str, stop_gen: u64) {
     }
 }
 
-/// Drop-safe guard ensuring an in-flight stop never strands `SessionState::Stopping`.
-struct CaptionStopGuard<'a> {
-    coordinator: &'a SessionCoordinator,
-    sid: &'a str,
-    stop_gen: u64,
-    armed: bool,
-}
+struct CaptionStopGuard<'a> { coordinator: &'a SessionCoordinator, sid: &'a str, stop_gen: u64, armed: bool }
 
 impl Drop for CaptionStopGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            finish_caption_stopping(&mut self.coordinator.lock(), self.sid, self.stop_gen);
-        }
+        if self.armed { finish_caption_stopping(&mut self.coordinator.lock(), self.sid, self.stop_gen); }
     }
 }
 
-/// Drop-safe guard cleaning up an in-flight `start_captions` reservation if
-/// cancelled mid-write, mid-handshake, during settle, or while aborting.
-struct CaptionStartGuard {
-    coordinator: Arc<SessionCoordinator>,
-    sid: String,
-    gen: u64,
-    armed: bool,
-    aborting_stop_gen: Option<u64>,
-}
+struct CaptionStartGuard { coordinator: Arc<SessionCoordinator>, sid: String, gen: u64, armed: bool, aborting_stop_gen: Option<u64> }
 
 impl Drop for CaptionStartGuard {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
+        if !self.armed { return; }
         let should_spawn = {
             let mut inner = self.coordinator.lock();
             if inner.state == SessionState::Captions(self.sid.clone()) && inner.caption.gen == self.gen {
-                if inner.caption.start_sent {
-                    true
-                } else {
+                if inner.caption.start_sent { true } else {
                     inner.state = inner.idle_or_wake();
                     inner.clear_caption_local(BridgeError::conflict("captions start cancelled"));
                     false
                 }
             } else {
-                if let Some(stop_gen) = self.aborting_stop_gen {
-                    finish_caption_stopping(&mut inner, &self.sid, stop_gen);
-                }
+                if let Some(stop_gen) = self.aborting_stop_gen { finish_caption_stopping(&mut inner, &self.sid, stop_gen); }
                 false
             }
         };
-        if !should_spawn {
-            return;
-        }
+        if !should_spawn { return; }
         let (me, sid, gen) = (Arc::clone(&self.coordinator), self.sid.clone(), self.gen);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = me.close_captions_inner(Some(&sid), Some(gen), "captions start cancelled", None).await;
-            });
+            handle.spawn(async move { let _ = me.close_captions_inner(Some(&sid), Some(gen), "captions start cancelled", None).await; });
         } else {
             let mut inner = me.lock();
             if inner.state == SessionState::Captions(sid) && inner.caption.gen == gen {
@@ -148,6 +126,70 @@ fn plan_caption_stop(
     StopPlan::SendExit(active_sid, stop_gen)
 }
 
+fn observe_positive_captions(inner: &mut Inner, sid: Option<&str>, allow_sidless_keep: bool) {
+    match &inner.peer_captions {
+        PeerCaptionsState::UnknownSidActive => {}
+        PeerCaptionsState::Inactive => {
+            inner.peer_captions = sid
+                .map(|s| PeerCaptionsState::KnownSid(s.to_string()))
+                .unwrap_or(PeerCaptionsState::UnknownSidActive);
+        }
+        PeerCaptionsState::KnownSid(b) => match sid {
+            Some(s) if s == b => {}
+            None if allow_sidless_keep => {}
+            _ => inner.peer_captions = PeerCaptionsState::UnknownSidActive,
+        },
+    }
+}
+
+/// Pure `&mut Inner` reducer for inbound `0x13` frames (local captions + `PeerCaptionsState`).
+pub(super) fn apply_captions_inbound_locked(
+    inner: &mut Inner, msg: &RemoteMessage, deferred: &mut Vec<DeferredAction>,
+) {
+    let sid = json_str(msg, "sid").filter(|s| !s.is_empty());
+    match msg.message_type {
+        Some(CAPTIONS_TYPE_START_RESULT) => {
+            let code = json_i64(msg, "code").unwrap_or(-1);
+            if matches!(&inner.caption.pending_start, Some((s, _)) if Some(s.as_str()) == sid) {
+                if let Some((_, tx)) = inner.caption.pending_start.take() { let _ = tx.send(Ok(code)); }
+            }
+            if code == 1 { observe_positive_captions(inner, sid, false); }
+        }
+        Some(CAPTIONS_TYPE_LAYOUT_RESULT) => {
+            let code = json_i64(msg, "code");
+            if matches!(&inner.caption.pending_layout, Some((s, _)) if Some(s.as_str()) == sid) {
+                let payload = msg.json.clone().unwrap_or_else(|| json!({}));
+                if let Some((_, tx)) = inner.caption.pending_layout.take() { let _ = tx.send(Ok(payload)); }
+            }
+            let display = msg.json.as_ref().and_then(|j| j.get("effective_config"))
+                .and_then(|c| c.get("is_display")).and_then(Value::as_bool) == Some(true);
+            if code == Some(1) && display { observe_positive_captions(inner, sid, false); }
+        }
+        Some(CAPTIONS_TYPE_AUDIO) => observe_positive_captions(inner, sid, true),
+        Some(CAPTIONS_TYPE_EXIT) => {
+            let reason = json_i64(msg, "reason_code");
+            if is_0x13_active_status_reason(reason) {
+                observe_positive_captions(inner, sid, true);
+                return;
+            }
+            if !is_0x13_terminal_close_reason(reason) { return; }
+            if let Some(s) = sid {
+                if matches!(&inner.state, SessionState::Captions(active) if active == s) {
+                    inner.state = inner.idle_or_wake();
+                    inner.clear_caption_local(BridgeError::conflict("glasses closed captions"));
+                    deferred.push(DeferredAction::WakeDemand);
+                }
+                if matches!(&inner.peer_captions, PeerCaptionsState::KnownSid(b) if b == s) {
+                    inner.peer_captions = PeerCaptionsState::Inactive;
+                    let _ = inner.try_settle_peer_reconciled();
+                    deferred.push(DeferredAction::WakeDemand);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 impl SessionCoordinator {
     fn scale_caption_ms(&self, ms: u64) -> Duration {
         if ms == 0 { return Duration::ZERO; }
@@ -156,20 +198,13 @@ impl SessionCoordinator {
     }
 
     fn interrupted_captions_error(&self, inner: &Inner) -> BridgeError {
-        if inner.shutting_down {
-            BridgeError::service_unavailable("daemon is shutting down")
-        } else if !self.transport.diagnostics().data_channel_ready {
-            BridgeError::service_unavailable("glasses data channel is not ready")
-        } else {
-            BridgeError::conflict("captions session was interrupted")
-        }
+        if inner.shutting_down { BridgeError::service_unavailable("daemon is shutting down") }
+        else if !self.transport.diagnostics().data_channel_ready { BridgeError::service_unavailable("glasses data channel is not ready") }
+        else { BridgeError::conflict("captions session was interrupted") }
     }
 
     fn caption_timeout_err(&self, label: &str) -> BridgeError {
-        BridgeError::gateway_timeout(format!(
-            "glasses did not confirm captions {label} within {} ms",
-            self.caption_accept_timeout.as_millis()
-        ))
+        BridgeError::gateway_timeout(format!("glasses did not confirm captions {label} within {} ms", self.caption_accept_timeout.as_millis()))
     }
 
     async fn send_caption_step(
@@ -179,10 +214,7 @@ impl SessionCoordinator {
         let conn_gen = self.transport.diagnostics().connection_generation;
         match tokio::time::timeout_at(deadline, self.transport.send_frame(frame)).await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => {
-                self.abort_captions_locked(Some(sid), Some(my_gen), &err.message, Some(guard)).await;
-                Err(err)
-            }
+            Ok(Err(err)) => { self.abort_captions_locked(Some(sid), Some(my_gen), &err.message, Some(guard)).await; Err(err) }
             Err(_) => {
                 self.transport.interrupt_data_channel_if_generation(conn_gen).await;
                 let err = self.caption_timeout_err(label);
@@ -207,58 +239,23 @@ impl SessionCoordinator {
         }
     }
 
-    /// Routes inbound `0x13` frames (`type=2` start ACK, `type=8` layout ACK,
-    /// `type=3` glasses exit; ignores `type=4` audio without starting PipeWire).
-    pub(super) fn handle_captions_inbound(&self, msg: &RemoteMessage) {
-        let sid = msg.json.as_ref().and_then(|j| j.get("sid")).and_then(Value::as_str);
-        match msg.message_type {
-            Some(CAPTIONS_TYPE_START_RESULT) => {
-                let mut inner = self.lock();
-                if matches!(&inner.caption.pending_start, Some((s, _)) if Some(s.as_str()) == sid) {
-                    let code = msg.json.as_ref().and_then(|j| j.get("code")).and_then(Value::as_i64).unwrap_or(-1);
-                    if let Some((_, tx)) = inner.caption.pending_start.take() { let _ = tx.send(Ok(code)); }
-                }
-            }
-            Some(CAPTIONS_TYPE_LAYOUT_RESULT) => {
-                let mut inner = self.lock();
-                if matches!(&inner.caption.pending_layout, Some((s, _)) if Some(s.as_str()) == sid) {
-                    let payload = msg.json.clone().unwrap_or_else(|| json!({}));
-                    if let Some((_, tx)) = inner.caption.pending_layout.take() { let _ = tx.send(Ok(payload)); }
-                }
-            }
-            Some(CAPTIONS_TYPE_EXIT) => {
-                let Some(s) = sid.filter(|s| !s.is_empty()) else { return };
-                let mut inner = self.lock();
-                if matches!(&inner.state, SessionState::Captions(active) if active == s) {
-                    inner.state = inner.idle_or_wake();
-                    inner.clear_caption_local(BridgeError::conflict("glasses closed captions"));
-                }
-            }
-            Some(CAPTIONS_TYPE_AUDIO) => {}
-            _ => {}
-        }
-    }
-
     /// Fires Smart Crown dismissal on an active `Captions` session after `crown_grace`.
     pub(super) fn trigger_captions_crown_dismiss(&self) -> bool {
         let mut inner = self.lock();
-        if !matches!(inner.state, SessionState::Captions(_))
-            || !inner.caption.accepted
-            || !inner.caption.crown_dismiss
+        if !matches!(inner.state, SessionState::Captions(_)) || !inner.caption.accepted || !inner.caption.crown_dismiss
             || inner.caption.opened_at.is_none_or(|t| t.elapsed() < self.crown_grace)
-        {
-            return false;
-        }
+        { return false; }
         inner.caption.dismiss_tx.take().is_some_and(|tx| tx.send(()).is_ok())
     }
 
-    pub(super) async fn preempt_captions(&self) {
-        let _ = self.close_captions_inner(None, None, "captions preempted", None).await;
+    pub(super) async fn preempt_captions_if<F: FnOnce(&Inner) -> bool>(&self, check: F) -> bool {
+        let _wire_guard = self.wire_op_lock.lock().await;
+        if !check(&self.lock()) { return false; }
+        self.abort_captions_locked(None, None, "captions preempted", None).await;
+        true
     }
 
-    pub(super) async fn stop_captions_any(&self) {
-        let _ = self.close_captions_inner(None, None, "captions stopped", None).await;
-    }
+    pub(super) async fn stop_captions_any(&self) { let _ = self.close_captions_inner(None, None, "captions stopped", None).await; }
 
     /// `GET /v1/captions` status snapshot.
     pub fn captions_status(&self) -> Value {
@@ -409,6 +406,7 @@ impl SessionCoordinator {
             inner.caption.accepted = true;
             inner.caption.phase = "active";
             inner.caption.opened_at = Some(Instant::now());
+            inner.peer_captions = PeerCaptionsState::KnownSid(sid.to_string());
             if opts.crown_dismiss {
                 let (dismiss_tx, dismiss_rx) = oneshot::channel();
                 inner.caption.dismiss_tx = Some(dismiss_tx);
@@ -454,7 +452,7 @@ impl SessionCoordinator {
         };
 
         let frame = build_captions_text_frame(self.next_sequence(), &active_sid, &wire_text, translation, is_final)?;
-        self.transport.send_frame(frame).await?;
+        self.send_bounded(frame).await?;
 
         let mut inner = self.lock();
         inner.cancel_caption_clear_timer();
@@ -493,7 +491,7 @@ impl SessionCoordinator {
             }
         }
         if let Ok(frame) = build_captions_clear_frame(self.next_sequence(), expected_sid) {
-            if let Err(err) = self.transport.send_frame(frame).await {
+            if let Err(err) = self.send_bounded(frame).await {
                 tracing::warn!("scheduled captions clear failed: {err}");
             }
         }
@@ -511,7 +509,7 @@ impl SessionCoordinator {
         let _wire_guard = self.wire_op_lock.lock().await;
         let (active_sid, my_gen) = require_confirmed_captions(&self.lock(), sid)?;
         let frame = build_captions_clear_frame(self.next_sequence(), &active_sid)?;
-        self.transport.send_frame(frame).await?;
+        self.send_bounded(frame).await?;
         let mut inner = self.lock();
         if inner.state == SessionState::Captions(active_sid.clone()) && inner.caption.gen == my_gen {
             inner.cancel_caption_clear_timer();
@@ -527,7 +525,10 @@ impl SessionCoordinator {
         match plan {
             StopPlan::MismatchedSid => Err(BridgeError::conflict("Captions session has changed")),
             StopPlan::NotActive => Ok(json!({ "sid": sid, "sent": "stop" })),
-            StopPlan::ClearedLocal(active) => Ok(json!({ "sid": active, "sent": "stop" })),
+            StopPlan::ClearedLocal(active) => {
+                self.demand_notify.notify_one();
+                Ok(json!({ "sid": active, "sent": "stop" }))
+            }
             StopPlan::SendExit(active, stop_gen) => {
                 self.send_captions_exit_and_finish(&active, stop_gen).await?;
                 Ok(json!({ "sid": active, "sent": "stop" }))
@@ -542,7 +543,7 @@ impl SessionCoordinator {
         let plan = plan_caption_stop(&mut self.lock(), expected_sid, expected_gen, false, reason);
         match plan {
             StopPlan::NotActive | StopPlan::MismatchedSid => false,
-            StopPlan::ClearedLocal(_) => true,
+            StopPlan::ClearedLocal(_) => { self.demand_notify.notify_one(); true }
             StopPlan::SendExit(active, stop_gen) => {
                 let mut sg = start_guard;
                 if let Some(g) = sg.as_deref_mut() { g.aborting_stop_gen = Some(stop_gen); }
@@ -565,12 +566,24 @@ impl SessionCoordinator {
 
     async fn send_captions_exit_and_finish(&self, sid: &str, stop_gen: u64) -> Result<(), BridgeError> {
         let mut guard = CaptionStopGuard { coordinator: self, sid, stop_gen, armed: true };
+        let stop_conn_gen = self.lock().coord_generation;
         let res = match build_captions_exit_frame(self.next_sequence(), sid) {
-            Ok(frame) => self.transport.send_frame(frame).await,
+            Ok(frame) => self.send_bounded(frame).await,
             Err(err) => Err(err),
         };
-        finish_caption_stopping(&mut self.lock(), sid, stop_gen);
+        {
+            let mut inner = self.lock();
+            finish_caption_stopping(&mut inner, sid, stop_gen);
+            if res.is_ok()
+                && inner.coord_generation == stop_conn_gen
+                && matches!(&inner.peer_captions, PeerCaptionsState::KnownSid(b) if b == sid)
+            {
+                inner.peer_captions = PeerCaptionsState::Inactive;
+                let _ = inner.try_settle_peer_reconciled();
+            }
+        }
         guard.armed = false;
+        self.demand_notify.notify_one();
         res
     }
 }
