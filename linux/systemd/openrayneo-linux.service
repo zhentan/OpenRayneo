@@ -1,4 +1,10 @@
 # OpenRayneo Linux bridge (systemd user unit).
+# Default startup exposes a single plug-and-play PipeWire microphone
+# ("OpenRayneo iO Microphone", openrayneo.channel1) in on-demand auto mode.
+# Optional overrides via `systemctl --user edit openrayneo-linux` or EnvironmentFile:
+#   OPENRAYNEO_MIC_MODE=auto|on|off          (default: auto)
+#   OPENRAYNEO_MIC_SOURCE=wearer|ambient|mix (default: wearer)
+#   Add `--enable-ch2` to ExecStart to also expose legacy openrayneo.channel2.
 # Install: cp openrayneo-linux ~/.local/bin/ && cp this file ~/.config/systemd/user/
 #          systemctl --user daemon-reload && systemctl --user enable --now openrayneo-linux
 [Unit]
@@ -8,6 +14,7 @@ Wants=pipewire.service
 
 [Service]
 Type=simple
+# Optional drop-in overrides: EnvironmentFile=-%h/.config/openrayneo/linux-bridge.env
 ExecStart=%h/.local/bin/openrayneo-linux
 Restart=on-failure
 RestartSec=3

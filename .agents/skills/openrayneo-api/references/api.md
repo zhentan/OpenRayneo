@@ -101,7 +101,7 @@ JSON
 
 结束：`POST /v1/captions/stop`。start 超时也可能留下待确认会话，需要 stop。重复 stop 没有匹配会话时会返回 `409`，并非通用幂等接口。
 
-实时提示：使用对应的 `/v1/prompts/start`、`/text`、`/clear`、`/stop`。start 正文 `{}` 默认仅显示文字；传 `{"microphone_enabled":true}` 开启两路内置麦克风转送，需已安装驱动；`duration` 默认 3600、允许 10–21600 秒。返回 `accepted:true`、共享 SID 和音频状态。只显示文字时用 `{"microphone_enabled":false}`。更新正文沿用同一会话，不中断音频；stop 同时关闭页面和两路输出。AI 实时收音由 `/v1/assistant-audio/start` 启动时也允许 `/v1/prompts/text`，但须传该次返回的 `sid`；旧/缺 SID 或停止中返回 409，不得为更新回答另起会话。正文示例：
+实时提示：使用对应的 `/v1/prompts/start`、`/text`、`/clear`、`/stop`。macOS 下 start 正文 `{}` 默认仅显示文字；传 `{"microphone_enabled":true}` 开启主虚拟麦克风 `OpenRayneo iO Microphone` 转送（按需活跃时就地升级为手动持有，需已安装驱动；Linux 端 `/v1/prompts/start` 必须显式传 `microphone_enabled:true`，否则返回 `400`）；`duration` 默认 3600、允许 10–21600 秒。返回 `accepted:true`、共享 SID 和音频状态（与 `POST /v1/virtual-mic/start` 同属 POST 响应，不含 4 个 GET-only 模式键）。只显示文字时用 `{"microphone_enabled":false}`（仅 macOS）。更新正文沿用同一会话，不中断音频；`/v1/prompts/stop` 结束共享提示音频会话或纯文字提示。AI 实时收音由 `/v1/assistant-audio/start` 启动时也允许 `/v1/prompts/text`，但须传该次返回的 `sid`；旧/缺 SID 或停止中返回 409，不得为更新回答另起会话。正文示例：
 
 ```json
 {"text":"固定标题","translation":"正文或回答放在这里","final":true}
@@ -277,17 +277,31 @@ WAV 是单个持续追加的 48 kHz、16-bit 双声道文件，默认在 `~/Musi
 
 用户指定的眼镜双路策略为通道1默认本人、通道2完整说话人分析，助手与“声音与说话人”测试页按此执行；导入立体声眼镜录音同样保留两路，单声道全量识别。上表 `/v1/asr/*` 的 Apple 旧接口继续混合两路，普通 `/v1/recording/*` 仍保存实际双声道；需要带出处的输入使用上述助手双路路径。
 
-## 两路内置虚拟麦克风
+## 虚拟麦克风与按需共存（Linux / macOS）
 
-App 的“设备与 API”页面提供内置驱动安装包，安装由系统请求管理员授权；API 不安装驱动、不处理密码。安装后应出现 `OpenRayneo Microphone Channel 1/2`，UID 分别是 `com.openrayneo.microphone.channel1`、`com.openrayneo.microphone.channel2`。如未加载，由用户按安装指引重启 Mac，不自行重启系统音频服务。
+单一主系统麦克风在 Linux 与 macOS 上统一显示为 **`OpenRayneo iO Microphone`**（Linux PipeWire `node.name`: `openrayneo.channel1`；macOS CoreAudio Device UID: `com.openrayneo.microphone.channel1`），用于配合蓝牙耳机 A2DP 高音质输出而避免耳机切入 HFP/HSP 降质。
 
-`GET /v1/virtual-mic/devices` 返回在线虚拟双向设备的 `devices` 列表（`uid`、`name`、输入/输出通道数）。`POST /v1/virtual-mic/start` 使用 `{}` 或 `{"duration":3600}` 同时转送两路；duration 默认 3600、允许 10–21600 秒，两路内置设备均需就绪。声道 1 是佩戴者声音，声道 2 是前方声音，接收方分别选择对应输入设备。App 打包包含 Opus；单独运行 Swift 命令行构建时仍需本机解码库。
+- **macOS 驱动版本与隐藏次通道：** App“设备与 API”页面提供内置 CoreAudio HAL 驱动安装包，安装由系统请求管理员授权；API 不安装驱动、不处理密码。自 **v0.4.0** 驱动起仅 `OpenRayneo iO Microphone`（`com.openrayneo.microphone.channel1`）对系统拾音列表可见并可作默认输入，第二路 `com.openrayneo.microphone.channel2` 保留但默认隐藏，仅在显式传 `deviceUID` 时定向使用。旧版 **v0.3.0** 驱动保持原双名可见并回退至 `IsRunningSomewhere` 采样存在检测。如未加载，由用户按安装指引重启 Mac，不自行重启系统音频服务。
+- **Linux 单麦与可选第二路：** `openrayneo-linux` 默认仅创建主节点 `openrayneo.channel1`（`OpenRayneo iO Microphone`），支持 `--mic-mode`/`OPENRAYNEO_MIC_MODE`（`auto|on|off`）与 `--mic-source`/`OPENRAYNEO_MIC_SOURCE`（`wearer|ambient|mix`），需兼容旧双节点时用 `--enable-ch2` 显式开启 `openrayneo.channel2`。内部 `0x0d` 录音客户端自动标记 `openrayneo.internal=native` 与 `application.id=com.openrayneo.voice-agent`，不计入按需消费者。
 
-`GET /v1/virtual-mic` 返回共享音频状态，`engine:virtual-microphone`、`recording:null`，`virtualMicrophones` 为两路目标设备、通道、引擎状态和缓冲计数的数组，单数 `virtualMicrophone` 是第一路的兼容字段。转送不保存 WAV、不执行 ASR、不修改系统默认输入/输出；API 成功不能证明 Codex 已收到声音。
+| 方法与路径 | 正文 / 返回与约束 |
+| --- | --- |
+| `GET /v1/virtual-mic/devices` | 返回在线可见虚拟设备列表（`uid`、`name`、`inputChannels`、`outputChannels`）；默认仅返回主设备 `OpenRayneo iO Microphone` |
+| `GET /v1/virtual-mic/mode` | 返回精确 8 键：`demandMode`（`auto`/`off`/`on`，默认 `auto`）、`sourceMode`（`wearer`/`ambient`/`mix`，默认 `wearer`）、`startDebounceMs`（`0..=5000`，默认 `250`）、`stopGraceMs`（`0..=30000`，默认 `3000`）、`preemptCaptions`（布尔，默认 `true`）、`activeConsumers`、`demandOwned`、`running` |
+| `POST /v1/virtual-mic/mode` | 部分更新上述 5 个可配字段并返回同一精确 8 键。严格校验原始 HTTP JSON：拒绝 query 参数、非对象、显式 `null`、布尔冒充整数、浮点或指数写法（如 `250.0`、`2.5e2`）及越界定时器值，失败返回 `400` 且零部分写入 |
+| `GET /v1/virtual-mic` | 返回共享音频状态（`engine:virtual-microphone`、`recording:null`、`virtualMicrophones`、`virtualMicrophone`）并附加 4 个 GET-only 模式键：`demandMode`、`sourceMode`、`activeConsumers`、`demandOwned`（Linux 共 18 键，macOS 共 32 键） |
+| `POST /v1/virtual-mic/start` | `{}` 或 `{"duration":3600}`（10–21600 秒，默认 3600；Linux 支持可选 `language` 默认 `"en-US"` 并向后兼容忽略 Mac 字段 `deviceUID`/`channel`/`clientOperationID`）；仅返回基础状态，**不含** 4 个 GET-only 模式键（Linux 14 键，macOS 28 键）。若按需会话已就绪，同语言（Linux）或同主目标（macOS）就地升级为手动持有，不同语言或显式其他 `deviceUID` 执行保留替换 |
+| `POST /v1/virtual-mic/stop` | 停止虚拟麦克风会话（返回基础状态，不含 4 个 GET-only 模式键）；若当前为 `demandMode:"on"` 则降级为 `"auto"`，并抑制当前消费者区间直至清零或重连；重复 stop 安全 |
 
-旧的显式 `{"deviceUID":"已安装的回环设备 uid","channel":1}` 请求保留为单路兼容模式，channel 可选 1 或 2；它不会同时启动内置两路。
-
-ASR、录音和转送共享一个独占会话，任一 stop 均会结束该会话。仅在用户要求时启动，先结束自己拥有的显示/音频会话，记录模式和 SID。用 `POST /v1/virtual-mic/stop` 结束自己启动的转送；检查顶层 `running:false`、两路引擎 `running:false`、`error:null`，重复 stop 安全。转送与 `/v1/prompts/text` 共用实时提示页，可持续更新完整回答；短暂无音频或输出重配会保留页面，状态 `audioState` 为 `waiting`/`recovering`；`POST /v1/virtual-mic/recover` 在同一 SID 内重试输出并重置解码器；独立字幕、提词器与 ASR/录音仍互斥。声道归属取决于会话格式和decoder输出，单声道来源不能仅靠复制成双路就获得两种身份。
+- **`activeConsumers` 平台语义：** Linux 报告 `openrayneo.channel1` 非 monitor 端口上当前活跃且未被排除的独立消费节点精确计数（`0, 1, 2, ...`）；macOS 报告驱动级活跃 I/O 存在指示（空闲为 `0`，有任意客户端占用 I/O 时 `>= 1`；v0.4.0 通过 `'ORCS'` 无损感知 `0->1`/`1->0` 翻转，v0.3.0 回退 `IsRunningSomewhere` 0/1 采样，不承诺精确多进程基数）。
+- **实时音频源切换（`sourceMode`）：** `wearer`（通道 1 骨传导）、`ambient`（通道 2 环境声，单路回退通道 1）、`mix`（`0.5*ch1 + 0.5*ch2` 限幅混音）在下一帧 `0x17` 双路 Opus 包生效，不重启音频设备、不更换 SID，不影响 `0x0d` 原生单路或 WAV 录音。macOS 显式 `{"deviceUID":"...","channel":1|2}` 仍可定向至隐藏的 `com.openrayneo.microphone.channel2` 或第三方虚拟双工设备（非法 `deviceUID`/`channel` 返回 `400` 且零副作用）。
+- **可选 `clientOperationID`（macOS）：** macOS 启动与停止路由支持可选 `"clientOperationID":"<uuid>"` 以关联挂起操作与退出清理；若停止早于延迟启动到达，服务端保留有界取消墓碑并以 `409` 拒绝迟到启动；Linux 忽略此字段。
+- **按路由分属停止范围与会话互斥：** ASR、录音、实时助手收音与虚拟麦克风共享独占采集资源，但各 stop 路由严格按归属匹配，不再互相跨模式误停：
+  - `/v1/asr/stop` <-> `/v1/recording/stop`：互为别名，仅停止 ASR / WAV 录音会话（macOS 上遇到虚拟麦克风或助手收音返回 `409`）。
+  - `/v1/virtual-mic/stop`：仅停止虚拟麦克风会话（macOS 上遇到 ASR/WAV 或助手收音返回 `409`；Linux 上无目标空闲调用返回 `200` 并保留进行中的 `0x0d` 原生单路收音）。
+  - `/v1/assistant-audio/stop`：仅停止 `/v1/assistant-audio/start` 启动的助手收音会话。
+  - `/v1/prompts/stop`：停止共享提示音频会话（虚拟麦克风或助手收音）或纯文字提示会话（纯文字提示返回 `202`；macOS 上遇到不匹配或 ASR/WAV 返回 `409`）。
+  - macOS 显式停止携带 `sid` 时必须为非空字符串（否则 `400`），不匹配当前会话返回 `409`。转送不保存 WAV、不执行 ASR、不修改系统默认输入/输出，与 `/v1/prompts/text` 共用实时提示页；短暂无音频或输出重配会保留页面（`audioState` 为 `waiting`/`recovering`），macOS 可用 `POST /v1/virtual-mic/recover` 在同一 SID 内重试输出并重置解码器；独立字幕、提词器与 ASR/录音仍互斥。声道归属取决于会话格式和 decoder 输出，单声道来源不能仅靠复制成双路就获得两种身份。
 
 ## 全天智记诊断（仅按要求使用）
 

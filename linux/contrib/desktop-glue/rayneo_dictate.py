@@ -303,8 +303,10 @@ class Dictator:
     def __init__(self, client: BridgeClient, recorder, transcriber,
                  paster: Callable[[str, bool], object] | None = None,
                  terminal_detector: Callable[[], bool] = focused_window_is_terminal,
-                 language: str = "en-US", native_duration: int = 60):
+                 language: str = "en-US", native_duration: int = 60,
+                 crown_recorder=None):
         self.client, self.recorder, self.transcriber = client, recorder, transcriber
+        self.crown_recorder = recorder if crown_recorder is None else crown_recorder
         self.paster = paster or (lambda text, terminal: paste_text(text, terminal))
         self.terminal_detector = terminal_detector
         self.language, self.native_duration = language, native_duration
@@ -384,9 +386,10 @@ class Dictator:
             _log(f"stop {mode} failed: {error}")
 
     def _capture(self, mode: str, wake_id: str | None, stop_event: threading.Event):
+        active_recorder = self.crown_recorder if mode == "crown" else self.recorder
         try:
             try:
-                pcm = self.recorder.record(stop_event)
+                pcm = active_recorder.record(stop_event)
             finally:
                 self._end_session(mode, wake_id)
             text = self.transcriber.transcribe(pcm)
@@ -560,12 +563,14 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as error:
         parser.error(str(error))
     transcriber = build_transcriber(args, parser, whisper_cls=WhisperTranscriber, log_fn=_log)
-    recorder = PipeWireRecorder(
+    rec_kw = dict(
         silence_rms=args.silence_rms, silence_s=args.silence_s, turn_detector=turn_detector,
         min_silence_s=args.min_silence_s, max_pause_s=args.max_pause_s,
         recheck_s=args.turn_recheck_s, short_silence_s=args.short_silence_s,
     )
-    dictator = Dictator(client, recorder, transcriber, language=args.language)
+    recorder = PipeWireRecorder(internal_native=False, **rec_kw)
+    crown_recorder = PipeWireRecorder(internal_native=True, **rec_kw)
+    dictator = Dictator(client, recorder, transcriber, language=args.language, crown_recorder=crown_recorder)
     if args.daemon:
         if not args.no_preload:
             transcriber.preload()
