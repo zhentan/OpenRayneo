@@ -118,24 +118,29 @@ def post_reply_outcome(
 def capture_and_transcribe(
     client: object, recorder, transcriber, wake_id: str, stop_event: threading.Event,
     cancel_event: threading.Event, post_error: Callable[..., None], log_fn: Callable[[str], None],
+    *, relisten_budget_s: float = 0.0, monotonic: Callable[[], float] = time.monotonic,
 ) -> tuple[str | None, bool]:
-    pcm = b""
-    for stage, fn in (("recorder", lambda: capture_pcm(recorder, stop_event)),
-                      ("transcription", lambda: transcribe_pcm(transcriber, pcm).strip())):
-        try:
-            val = fn()
-        except Exception as error:
-            log_fn(f"{stage} failed for {wake_id}: {error}")
-            stop_native_safe(client, wake_id, log_fn)
-            post_error(wake_id, f"{stage} failed: {error or type(error).__name__}", "", cancel_event)
-            return None, True
-        if cancel_event.is_set():
-            return None, False
-        if stage == "recorder":
-            pcm = val
-        else:
-            return val, False
-    return None, False
+    deadline = (monotonic() + max(0.0, relisten_budget_s - 2.0)) if relisten_budget_s > 2.0 else 0.0
+    for attempt in range(5 if deadline else 1):
+        pcm = b""
+        for stage, fn in (("recorder", lambda: capture_pcm(recorder, stop_event)),
+                          ("transcription", lambda: transcribe_pcm(transcriber, pcm).strip())):
+            try:
+                val = fn()
+            except Exception as error:
+                log_fn(f"{stage} failed for {wake_id}: {error}")
+                stop_native_safe(client, wake_id, log_fn)
+                post_error(wake_id, f"{stage} failed: {error or type(error).__name__}", "", cancel_event)
+                return None, True
+            if cancel_event.is_set():
+                return None, False
+            if stage == "recorder":
+                pcm = val
+            else:
+                if val or not deadline or not pcm or attempt >= 4 or monotonic() >= deadline or stop_event.is_set():
+                    return val, False
+                log_fn(f"ignoring non-speech audio on {wake_id}; continuing follow-up listen")
+    return "", False
 
 
 def build_cli_io(
@@ -369,6 +374,7 @@ def build_voice_parser(
     parser.add_argument("--agy-cmd", action=_TrackFlagAction,
                         default=(active.get("OPENRAYNEO_AGY_CMD") or "").strip() or "agy")
     parser.add_argument("--continue", dest="continue_last", action="store_true")
+    parser.add_argument("--dangerously-skip-permissions", dest="skip_permissions", action="store_true")
     parser.add_argument("--next-round-mode", choices=("follow-up", "hold", "dismiss"), default="follow-up")
     for flag, default in (
         ("--agent-cmd", None), ("--cwd", None), ("--project", None), ("--resume", None),
@@ -405,17 +411,21 @@ def validate_voice_args(
             ("--project", args.project is not None), ("--agy-model", "--agy-model" in explicit_tracked),
             ("--agy-cmd", "--agy-cmd" in explicit_tracked), ("--resume", args.resume is not None),
             ("--continue", bool(args.continue_last)), ("--state-file", args.state_file is not None),
+            ("--dangerously-skip-permissions", bool(getattr(args, "skip_permissions", False))),
         ) if explicit]
         if bad_flags:
             parser.error(f"{', '.join(bad_flags)} require --backend agy-stream (not supported with oneshot backend)")
-        args.mode, args.agy_cmd = DEFAULT_AGY_MODE, "agy"
-    elif env is not None:
-        if "--mode" not in explicit_tracked:
-            args.mode = (active.get("OPENRAYNEO_AGY_MODE") or DEFAULT_AGY_MODE).strip() or DEFAULT_AGY_MODE
-        if "--agy-model" not in explicit_tracked:
-            args.agy_model = (active.get("OPENRAYNEO_AGY_MODEL") or "").strip() or None
-        if "--agy-cmd" not in explicit_tracked:
-            args.agy_cmd = (active.get("OPENRAYNEO_AGY_CMD") or "").strip() or "agy"
+        args.mode, args.agy_cmd, args.skip_permissions = DEFAULT_AGY_MODE, "agy", False
+    else:
+        if not getattr(args, "skip_permissions", False):
+            args.skip_permissions = (active.get("OPENRAYNEO_AGY_SKIP_PERMISSIONS") or "").strip().lower() in ("1", "true", "yes")
+        if env is not None:
+            if "--mode" not in explicit_tracked:
+                args.mode = (active.get("OPENRAYNEO_AGY_MODE") or DEFAULT_AGY_MODE).strip() or DEFAULT_AGY_MODE
+            if "--agy-model" not in explicit_tracked:
+                args.agy_model = (active.get("OPENRAYNEO_AGY_MODEL") or "").strip() or None
+            if "--agy-cmd" not in explicit_tracked:
+                args.agy_cmd = (active.get("OPENRAYNEO_AGY_CMD") or "").strip() or "agy"
     if args.mode not in AGY_MODES:
         parser.error(f"invalid --mode {args.mode!r}; expected one of {', '.join(AGY_MODES)}")
     if args.resume is not None and not args.resume.strip():

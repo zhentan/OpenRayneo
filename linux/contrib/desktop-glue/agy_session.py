@@ -194,7 +194,7 @@ def _assemble_result_answer(res: dict[str, Any], step_texts: list[str]) -> str:
               for it in (res.get("denied_actions") if isinstance(res.get("denied_actions"), list) else [])
               if (isinstance(it, str) and it.strip()) or isinstance(it, dict)]
     if not res_text and denied:
-        raise AgentCommandError(f"agy denied action(s): {', '.join(denied)} (use --mode auto or add a settings.json allow-rule)")
+        raise AgentCommandError(f"agy denied action(s): {', '.join(denied)} (use --dangerously-skip-permissions, --mode auto, or a settings.json allow-rule)")
     norm = [s.strip() for s in step_texts if s.strip()]
     if res_text and len(norm) > 1:
         joined = "\n".join(norm)
@@ -222,7 +222,8 @@ class AgySession:
     def __init__(
         self, *, agy_cmd: Sequence[str] | str = ("agy",), cwd: str | os.PathLike[str] | None = None,
         mode: str = DEFAULT_AGY_MODE, project: str | None = None, model: str | None = None,
-        resume_id: str | None = None, continue_last: bool = False, timeout_s: float = DEFAULT_AGY_TIMEOUT_S,
+        resume_id: str | None = None, continue_last: bool = False, skip_permissions: bool = False,
+        timeout_s: float = DEFAULT_AGY_TIMEOUT_S,
         on_state: Callable[[AgySessionInfo], None] | None = None, on_activity: Callable[[ToolActivity], None] | None = None,
         log_fn: Callable[[str], None] | None = None, popen=subprocess.Popen,
     ) -> None:
@@ -240,7 +241,7 @@ class AgySession:
         self._agy_cmd, self.cwd, self.mode, self.timeout_s = tuple(cmd), (os.fspath(cwd) if cwd is not None else os.getcwd()), mode, timeout
         self._project = project.strip() if isinstance(project, str) and project.strip() else None
         self._model = model.strip() if isinstance(model, str) and model.strip() else None
-        self._resume_id, self._continue_last = clean_resume, bool(continue_last)
+        self._resume_id, self._continue_last, self._skip_permissions = clean_resume, bool(continue_last), bool(skip_permissions)
         self._on_state, self._on_activity, self._popen = on_state, on_activity, popen
         self._log_fn = log_fn if log_fn is not None else (lambda m: print(f"[agy_session] {m}", file=sys.stderr, flush=True))
         self._turn_lock, self._proc_lock = threading.Lock(), threading.Lock()
@@ -283,6 +284,8 @@ class AgySession:
             return self._snapshot_locked()
     def build_argv(self, *, resume_id: str | None = None, continue_last: bool = False) -> list[str]:
         argv = [*self._agy_cmd, "--input-format", "stream-json", "--output-format", "stream-json", "--mode", self.mode]
+        if self._skip_permissions:
+            argv.append("--dangerously-skip-permissions")
         for flag, val in (("--project", self._project), ("--model", self._model), ("--resume", resume_id)):
             if val:
                 argv.extend((flag, val))

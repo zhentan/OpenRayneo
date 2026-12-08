@@ -302,6 +302,46 @@ class VoiceAgentUxTests(unittest.TestCase):
         with mock.patch("importlib.util.find_spec", side_effect=ModuleNotFoundError("No module named 'nvidia'")):
             dictate_backends._preload_cuda_libs()
 
+    def test_empty_follow_up_clean_exit_relisten_on_noise_and_skip_permissions_flag(self):
+        import voice_remote_helpers as vrh
+
+        # 1. dismiss_empty_follow_up=True exits native directly (no stop_native -> no 120s Strix OS hang) and preserves history.
+        client = StreamVoiceClient()
+        tx = iter(["turn one", ""])
+        agent = rayneo_voice_agent.VoiceAgent(
+            client, lambda _s: b"\x10\x00" * 4000, lambda _p: next(tx), lambda _p, _c: "ok",
+            next_round_mode="follow-up", history_ttl_s=600.0,
+            dismiss_on_empty=True, dismiss_empty_follow_up=True,
+        )
+        self.assertTrue(agent.start_turn(event(1, "wake", "w1", rc=2)))
+        agent.wait(5.0)
+        stops_before = [c for c in client.calls if c[0] == "stop_native_assistant"]
+        self.assertTrue(agent.start_turn(event(2, "next_round", "w2", rc=2)))
+        agent.wait(5.0)
+        self.assertEqual(client.exit_calls, ["w2"])
+        self.assertEqual([c for c in client.calls if c[0] == "stop_native_assistant"], stops_before)
+        self.assertEqual(len(agent.history), 1)
+
+        # 2. relisten_budget_s ignores brief non-speech noise (empty Whisper output) and captures real follow-up speech.
+        heard = iter(["", "check git status"])
+        clk = [100.0]
+        text, stopped = vrh.capture_and_transcribe(
+            client, lambda _s: b"\x10\x00" * 4000, lambda _p: next(heard), "w3",
+            threading.Event(), threading.Event(), lambda *a, **kw: None, lambda _m: None,
+            relisten_budget_s=60.0, monotonic=lambda: clk[0],
+        )
+        self.assertEqual((text, stopped), ("check git status", False))
+
+        # 3. --dangerously-skip-permissions works on agy-stream (+ env var) and exits 2 on oneshot.
+        p = rayneo_voice_agent.build_parser(env={"OPENRAYNEO_AGY_SKIP_PERMISSIONS": "1"})
+        a_env = p.parse_args([])
+        vrh.validate_voice_args(p, a_env)
+        self.assertTrue(a_env.skip_permissions)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                vrh.validate_voice_args(p, p.parse_args(["--backend", "oneshot", "--dangerously-skip-permissions"]))
+            self.assertEqual(ctx.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

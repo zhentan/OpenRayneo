@@ -67,7 +67,8 @@ class VoiceAgent:
         max_history: int = DEFAULT_MAX_HISTORY, system_prompt: str = "",
         next_round_mode: str = "follow-up", history_ttl_s: float = 0.0,
         show_thinking: bool = False, stream_replies: bool = False,
-        dismiss_on_empty: bool = False, enable_voice_dismiss: bool = False,
+        dismiss_on_empty: bool = False, dismiss_empty_follow_up: bool = False,
+        enable_voice_dismiss: bool = False,
         follow_up_recorder=None, monotonic: Callable[[], float] = time.monotonic,
         state_tracker: RemoteStateTracker | None = None,
         enable_meta_commands: bool = False, cwd: str = "", mode: str = "",
@@ -78,7 +79,8 @@ class VoiceAgent:
         self.max_history, self.system_prompt, self.next_round_mode = max_history, system_prompt, next_round_mode
         self.history_ttl_s, self._monotonic = max(0.0, float(history_ttl_s)), monotonic
         self.show_thinking, self.stream_replies = bool(show_thinking), bool(stream_replies)
-        self.dismiss_on_empty, self.enable_voice_dismiss = bool(dismiss_on_empty), bool(enable_voice_dismiss)
+        self.dismiss_on_empty, self.dismiss_empty_follow_up = bool(dismiss_on_empty), bool(dismiss_empty_follow_up)
+        self.enable_voice_dismiss = bool(enable_voice_dismiss)
         self.state_tracker, self.enable_meta_commands = state_tracker, bool(enable_meta_commands)
         self.cwd, self.mode = cwd or os.getcwd(), mode
         self._lock, self._state_lock, self._state_owner = threading.Lock(), threading.Lock(), None
@@ -351,13 +353,15 @@ class VoiceAgent:
     ) -> tuple[str | None, str | None, bool]:
         """Record, transcribe, handle empty/voice-dismiss, and echo ASR; returns ``(transcript, meta_cmd, capture_stopped)``."""
         recorder = self.follow_up_recorder if kind == "next_round" else self.recorder
+        relisten_s = float(self.native_duration) if (kind == "next_round" and isinstance(recorder, PipeWireRecorder)) else 0.0
         transcript, capture_stopped = capture_and_transcribe(
             self.client, recorder, self.transcriber, wake_id, stop_event, cancel_event, self._post_error, _log,
+            relisten_budget_s=relisten_s, monotonic=self._monotonic,
         )
         if transcript is None:
             return None, None, capture_stopped
         if not transcript:
-            if self.dismiss_on_empty and kind != "next_round":
+            if self.dismiss_on_empty and (kind != "next_round" or self.dismiss_empty_follow_up):
                 _log(f"no speech on {kind}; closing native assistant")
                 self._exit_native(wake_id)
                 return None, None, True
@@ -544,7 +548,7 @@ def run_voice_agent_cli(
                 responder = AgySession(
                     agy_cmd=args.agy_cmd, cwd=cwd, mode=args.mode, project=args.project,
                     model=args.agy_model, resume_id=args.resume, continue_last=args.continue_last,
-                    timeout_s=timeout_s, log_fn=_log,
+                    skip_permissions=args.skip_permissions, timeout_s=timeout_s, log_fn=_log,
                 )
             except ValueError as error:
                 parser.error(str(error))
@@ -560,8 +564,9 @@ def run_voice_agent_cli(
             max_reply_chars=args.max_reply_chars, max_history=args.max_history, system_prompt=args.system_prompt,
             next_round_mode=args.next_round_mode, history_ttl_s=args.history_ttl_s,
             show_thinking=not args.no_thinking, stream_replies=not args.no_stream,
-            dismiss_on_empty=True, enable_voice_dismiss=True, follow_up_recorder=follow_up_recorder,
-            state_tracker=state_tracker, enable_meta_commands=(backend == "agy-stream"), cwd=cwd, mode=args.mode,
+            dismiss_on_empty=True, dismiss_empty_follow_up=True, enable_voice_dismiss=True,
+            follow_up_recorder=follow_up_recorder, state_tracker=state_tracker,
+            enable_meta_commands=(backend == "agy-stream"), cwd=cwd, mode=args.mode,
         )
         _log(f"voice agent ready (bridge {args.base_url}, backend {backend}, cmd {cmd_label}, "
              f"next-round {args.next_round_mode}, timeout {timeout_s:g}s)")

@@ -198,6 +198,8 @@ class AgySessionUnitAndProtocolTests(unittest.TestCase):
         self.assertFalse(agy.AgySession(resume_id="cid-r").needs_initial_system_prompt)
         self.assertFalse(agy.AgySession(continue_last=True).needs_initial_system_prompt)
         self.assertIn("--continue", agy.AgySession(continue_last=True).build_argv(continue_last=True))
+        self.assertNotIn("--dangerously-skip-permissions", agy.AgySession().build_argv())
+        self.assertIn("--dangerously-skip-permissions", agy.AgySession(skip_permissions=True).build_argv())
 
     def test_warm_multi_turn_lazy_init_flags_cwd_env_and_single_handoff_banner(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -283,7 +285,7 @@ class AgySessionUnitAndProtocolTests(unittest.TestCase):
                 with self.assertRaises(AgentCommandError) as denied_ctx:
                     sess.respond("denied turn")
                 dmsg = str(denied_ctx.exception)
-                for needle in ("run_command", "edit_file", "--mode auto", "settings.json"):
+                for needle in ("run_command", "edit_file", "--dangerously-skip-permissions", "--mode auto", "settings.json"):
                     self.assertIn(needle, dmsg)
                 with self.assertRaisesRegex(AgentCommandError, "quota hit"):
                     sess.respond("status error")
