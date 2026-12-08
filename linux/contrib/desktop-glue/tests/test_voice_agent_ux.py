@@ -342,6 +342,107 @@ class VoiceAgentUxTests(unittest.TestCase):
                 vrh.validate_voice_args(p, p.parse_args(["--backend", "oneshot", "--dangerously-skip-permissions"]))
             self.assertEqual(ctx.exception.code, 2)
 
+    def test_dismiss_variants_end_conversation_and_overlay_cancel(self):
+        import tempfile
+        import remote_state as rs
+
+        for phrase in ("Bye-bye.", "Bye bye!", "By.", "Buy.", "Good bye", "Okay, bye.", "All done!", "I'm done.", "好的拜拜", "先这样"):
+            self.assertTrue(voice_agent_responder.is_dismiss_phrase(phrase), phrase)
+        for non in ("buy a domain", "sort by date", "bye for now check git", "/exit", "/bye"):
+            self.assertFalse(voice_agent_responder.is_dismiss_phrase(non), non)
+        for phrase in ("end conversation", "End chat!", "stop and exit", "close and reset", "结束对话", "停止并退出"):
+            self.assertTrue(voice_agent_responder.is_end_conversation_phrase(phrase), phrase)
+        for non in ("end conversation later", "/end", "bye"):
+            self.assertFalse(voice_agent_responder.is_end_conversation_phrase(non), non)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "remote.json"
+            tracker = rs.RemoteStateTracker(path=state_path, cwd=tmp, mode="accept-edits", conversation_id="cid-1")
+            in_resp = threading.Event()
+            resets: list[str] = []
+            cancels: list[str] = []
+
+            class FakeSession:
+                manages_history = True
+                conversation_id = "cid-1"
+
+                def respond(self, prompt, cancel_event=None, **_kw):
+                    if prompt == "long work":
+                        in_resp.set()
+                        cancel_event.wait(4.0)
+                        raise voice_agent_responder.TurnCancelledError("cancelled")
+                    return "ok"
+
+                def cancel(self):
+                    cancels.append("cancel")
+
+                def reset(self):
+                    self.conversation_id = None
+                    resets.append("reset")
+
+                def snapshot(self):
+                    return type("S", (), {"conversation_id": self.conversation_id})()
+
+            # 1. Overlay "bye-bye" cancels active turn, closes UI, and preserves conversation_id.
+            sess, client = FakeSession(), StreamVoiceClient()
+            tx = iter(["long work", "Bye-bye."])
+            ag = rayneo_voice_agent.VoiceAgent(
+                client, lambda _s: b"\x10\x00" * 4000, lambda _p: next(tx), sess,
+                enable_voice_dismiss=True, enable_meta_commands=True, state_tracker=tracker,
+            )
+            try:
+                self.assertTrue(ag.start_turn(event(1, "wake", "w1", rc=2)))
+                self.assertTrue(in_resp.wait(3.0))
+                self.assertTrue(ag.start_turn(event(2, "wake", "w2", rc=2)))
+                ag.wait(4.0)
+                self.assertEqual(client.exit_calls, ["w2"])
+                self.assertEqual(sess.conversation_id, "cid-1")
+                self.assertEqual(resets, [])
+                self.assertTrue(cancels)
+
+                # 2. "End conversation." resets conversation_id, clears remote state cid, and closes UI.
+                tx2 = iter(["End conversation."])
+                ag.transcriber = lambda _p: next(tx2)
+                self.assertTrue(ag.start_turn(event(3, "wake", "w3", rc=2)))
+                ag.wait(4.0)
+                self.assertEqual(client.exit_calls, ["w2", "w3"])
+                self.assertEqual(resets, ["reset"])
+                self.assertIsNone(sess.conversation_id)
+                st = rs.read_remote_state(state_path)
+                self.assertEqual((st.state, st.conversation_id), ("idle", ""))
+            finally:
+                ag.stop(wait=True, timeout=3.0)
+
+    def test_saving_transcriber_writes_0600_wav_and_manifest_jsonl(self):
+        import json, os, stat, tempfile, wave
+        import stt_backends
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "eval-clips"
+            parser = rayneo_voice_agent.build_parser(env={"OPENRAYNEO_SAVE_AUDIO_DIR": str(out_dir)})
+            args = parser.parse_args(["--stt-backend", "faster-whisper"])
+            wrapped = stt_backends.build_transcriber(
+                args, parser, whisper_cls=lambda *_a: (lambda _pcm: "hello 世界"),
+            )
+            self.assertIsInstance(wrapped, stt_backends.SavingTranscriber)
+            # Short PCM (<100ms) is not saved.
+            self.assertEqual(wrapped.transcribe(b"\x00\x00" * 100), "hello 世界")
+            self.assertFalse((out_dir / "manifest.jsonl").exists())
+            # Real utterance (>=100ms) writes 0600 WAV + 0600 manifest.jsonl.
+            pcm = b"\x10\x00" * 8000  # 0.5 s @ 16 kHz
+            self.assertEqual(wrapped.transcribe(pcm), "hello 世界")
+            manifest = out_dir / "manifest.jsonl"
+            lines = manifest.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            row = json.loads(lines[0])
+            self.assertEqual((row["transcript"], row["duration_s"], row["reference"]), ("hello 世界", 0.5, ""))
+            wav_path = out_dir / row["wav"]
+            self.assertTrue(wav_path.is_file())
+            self.assertEqual(stat.S_IMODE(os.stat(wav_path).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(manifest).st_mode), 0o600)
+            with wave.open(str(wav_path), "rb") as wf:
+                self.assertEqual((wf.getnchannels(), wf.getsampwidth(), wf.getframerate(), wf.getnframes()), (1, 2, 16000, 8000))
+
 
 if __name__ == "__main__":
     unittest.main()

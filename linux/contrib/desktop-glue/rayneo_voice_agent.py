@@ -35,7 +35,7 @@ from voice_agent_responder import (  # noqa: E402
     AGENT_POLL_S, AGENT_PRESETS, AgentCommandError, AgentResponder, AgentTimeoutError,
     DEFAULT_AGENT_TIMEOUT_S, DEFAULT_HUD_SYSTEM_PROMPT, DISMISS_PHRASES, MAX_REPLY_CHARS,
     THINKING_TEXT, TurnCancelledError, clip_reply, format_prompt, is_dismiss_phrase,
-    resolve_agent_argv,
+    is_end_conversation_phrase, resolve_agent_argv,
 )
 from voice_remote_helpers import (  # noqa: E402
     BACKENDS, AppendStreamSender, PostOutcome, VoiceBridgeClient, build_cli_io,
@@ -163,11 +163,11 @@ class VoiceAgent:
             self._state_owner = None
             return ok
 
-    def _ensure_idle_state(self) -> None:
+    def _ensure_idle_state(self, *, force: bool = False) -> None:
         if self.state_tracker is None:
             return
         with self._state_lock:
-            if self._state_owner is None and self.state_tracker.current_state.state != "idle":
+            if self._state_owner is None and (force or self.state_tracker.current_state.state != "idle"):
                 self.state_tracker.update("idle", conversation_id=self._responder_cid(), active_tool="", subagents=())
 
     def _responder_cid(self) -> str | None:
@@ -357,12 +357,16 @@ class VoiceAgent:
         self.last_transcript = transcript
         _log(f"{kind} heard{' (overlay)' if overlay else ''}: {transcript!r}")
         meta_cmd = classify_meta_command(transcript) if (overlay or self.enable_meta_commands) else None
-        if meta_cmd is None and self.enable_voice_dismiss and not transcript.lstrip().startswith("/") and is_dismiss_phrase(transcript):
-            _log(f"voice dismiss phrase {transcript!r}; closing native assistant")
-            if not overlay:
+        end_conv = meta_cmd is None and self.enable_voice_dismiss and is_end_conversation_phrase(transcript)
+        if end_conv or (meta_cmd is None and self.enable_voice_dismiss and is_dismiss_phrase(transcript)):
+            _log(f"voice {'end conversation' if end_conv else 'dismiss'} phrase {transcript!r}; closing native assistant")
+            if overlay:
+                self._cancel_primary_and_wait()
+            if end_conv or not overlay:
                 with self._lock:
-                    self._history.clear()
-                    self._last_turn_at = None
+                    self._history.clear(); self._last_turn_at = None
+            if end_conv and callable(reset_fn := getattr(self.responder, "reset", None)):
+                reset_fn(); self._ensure_idle_state(force=True)
             self._exit_native(wake_id)
             return None, None, True
         if not echo_native_asr(self.client, wake_id, transcript, cancel_event, self._post_error, _log):
