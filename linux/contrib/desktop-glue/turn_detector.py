@@ -250,7 +250,8 @@ def add_endpoint_flags(
 ) -> None:
     """Attach shared adaptive-endpointing CLI flags to a voice/dictate parser."""
     env = os.environ if env is None else env
-    mode_default = default_mode or (env.get("OPENRAYNEO_ENDPOINT_MODE") or "timer").strip().lower()
+    env_mode = (env.get("OPENRAYNEO_ENDPOINT_MODE") or "").strip().lower()
+    mode_default = env_mode or default_mode or "timer"
     parser.add_argument(
         "--endpoint-mode", choices=ENDPOINT_MODES, default=mode_default,
         help="end-of-speech mode: timer (fixed --silence-s) or smart (Smart Turn v3 ONNX)",

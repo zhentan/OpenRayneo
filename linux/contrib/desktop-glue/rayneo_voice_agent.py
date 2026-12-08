@@ -534,6 +534,7 @@ def run_voice_agent_cli(
         parser, args, validate_url=validate_loopback_url, read_token=_read_token,
         client_cls=VoiceBridgeClient, transcriber_cls=WhisperTranscriber, recorder_cls=PipeWireRecorder,
         client_factory=client_factory, transcriber_factory=transcriber_factory, recorder_factory=recorder_factory,
+        log_fn=_log,
     )
 
     responder, state_tracker, agent = None, None, None
@@ -569,7 +570,7 @@ def run_voice_agent_cli(
             enable_meta_commands=(backend == "agy-stream"), cwd=cwd, mode=args.mode,
         )
         _log(f"voice agent ready (bridge {args.base_url}, backend {backend}, cmd {cmd_label}, "
-             f"next-round {args.next_round_mode}, timeout {timeout_s:g}s)")
+             f"next-round {args.next_round_mode}, endpoint {args.endpoint_mode}, timeout {timeout_s:g}s)")
         run_loop(agent, client, interval_s=args.poll_interval_s, stop_event=stop, on_ready=on_ready)
     except KeyboardInterrupt:
         stop.set()
