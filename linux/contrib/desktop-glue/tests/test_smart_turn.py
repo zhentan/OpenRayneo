@@ -347,6 +347,89 @@ class EndpointFlagTests(unittest.TestCase):
         self.assertEqual(calls, [("start", 120), ("stop",)])
         self.assertIn("failed to stop glasses virtual mic", err_buf.getvalue())
 
+    def test_voice_agent_smart_turn_defaults_env_override_and_preload_fallback(self):
+        import rayneo_voice_agent as va
+        import voice_remote_helpers as vrh
+
+        # 1. Default mode is smart; OPENRAYNEO_ENDPOINT_MODE=timer overrides default; CLI overrides env.
+        p_def = va.build_parser(env={})
+        self.assertEqual(p_def.parse_args([]).endpoint_mode, "smart")
+        p_env = va.build_parser(env={"OPENRAYNEO_ENDPOINT_MODE": "timer"})
+        self.assertEqual(p_env.parse_args([]).endpoint_mode, "timer")
+        self.assertEqual(p_env.parse_args(["--endpoint-mode", "smart"]).endpoint_mode, "smart")
+
+        # 2. Invalid Smart Turn flags fail validation with exit code 2.
+        for bad in (
+            ["--turn-threshold", "1.0"],
+            ["--min-silence-s", "2.0", "--max-pause-s", "1.0"],
+            ["--turn-recheck-s", "0"],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                vrh.validate_voice_args(p_def, p_def.parse_args(bad))
+            self.assertEqual(ctx.exception.code, 2, bad)
+        p_bad_env = va.build_parser(env={"OPENRAYNEO_ENDPOINT_MODE": "bogus"})
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            vrh.validate_voice_args(p_bad_env, p_bad_env.parse_args([]))
+        self.assertEqual(ctx.exception.code, 2)
+
+        # 3. build_cli_io wires one shared SmartTurnDetector into both wake & follow-up recorders and preloads once.
+        seen_recorders, preload_calls, logs = [], [], []
+
+        class StubRecorder:
+            def __init__(self, **kwargs):
+                seen_recorders.append(kwargs)
+
+        class StubDetector:
+            def __init__(self, fail_preload=False):
+                self.fail_preload = fail_preload
+
+            def preload(self):
+                preload_calls.append("preload")
+                if self.fail_preload:
+                    raise turn_detector.TurnDetectorError("offline")
+
+        stub_det = StubDetector()
+        args = p_def.parse_args(["--min-silence-s", "0.6", "--max-pause-s", "4.0", "--turn-recheck-s", "0.4"])
+        with mock.patch.object(vrh, "build_turn_detector", return_value=stub_det):
+            vrh.build_cli_io(
+                p_def, args, validate_url=lambda u: u, read_token=lambda: "tok",
+                client_cls=lambda u, t: (u, t), transcriber_cls=lambda *_a: object(),
+                recorder_cls=StubRecorder, transcriber_factory=lambda _a: object(), log_fn=logs.append,
+            )
+        self.assertEqual(len(seen_recorders), 2)
+        self.assertIs(seen_recorders[0]["turn_detector"], stub_det)
+        self.assertIs(seen_recorders[1]["turn_detector"], stub_det)
+        self.assertEqual(seen_recorders[0]["no_speech_s"], 6.0)
+        self.assertIsNone(seen_recorders[1]["no_speech_s"])
+        self.assertEqual(seen_recorders[0]["min_silence_s"], 0.6)
+        self.assertEqual(seen_recorders[0]["max_pause_s"], 4.0)
+        self.assertEqual(seen_recorders[0]["recheck_s"], 0.4)
+        self.assertEqual(preload_calls, ["preload"])
+        self.assertEqual(logs, [])
+
+        # 4. Preload failure falls back cleanly to timer endpointing (turn_detector=None) with a warning.
+        seen_recorders.clear()
+        with mock.patch.object(vrh, "build_turn_detector", return_value=StubDetector(fail_preload=True)):
+            vrh.build_cli_io(
+                p_def, p_def.parse_args([]), validate_url=lambda u: u, read_token=lambda: "tok",
+                client_cls=lambda u, t: (u, t), transcriber_cls=lambda *_a: object(),
+                recorder_cls=StubRecorder, transcriber_factory=lambda _a: object(), log_fn=logs.append,
+            )
+        self.assertIsNone(seen_recorders[0]["turn_detector"])
+        self.assertIsNone(seen_recorders[1]["turn_detector"])
+        self.assertTrue(any("falling back to timer" in m for m in logs))
+
+        # 5. --endpoint-mode timer passes turn_detector=None and skips preload.
+        seen_recorders.clear()
+        vrh.build_cli_io(
+            p_def, p_def.parse_args(["--endpoint-mode", "timer", "--no-preload"]),
+            validate_url=lambda u: u, read_token=lambda: "tok",
+            client_cls=lambda u, t: (u, t), transcriber_cls=lambda *_a: object(),
+            recorder_cls=StubRecorder, transcriber_factory=lambda _a: object(), log_fn=logs.append,
+        )
+        self.assertIsNone(seen_recorders[0]["turn_detector"])
+        self.assertIsNone(seen_recorders[1]["turn_detector"])
+
 
 if __name__ == "__main__":
     unittest.main()

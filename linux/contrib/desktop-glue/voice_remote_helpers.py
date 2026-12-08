@@ -10,6 +10,7 @@ from typing import Callable, Literal, Mapping
 
 from agy_session import AGY_MODES, DEFAULT_AGY_MODE, DEFAULT_AGY_TIMEOUT_S
 from rayneo_dictate import BRIDGE_ERRORS, BridgeClient, BridgeHTTPError, CrownPoller, POLL_INTERVAL_S
+from turn_detector import TurnDetectorError, add_endpoint_flags, build_turn_detector
 from voice_agent_responder import (
     AGENT_PRESETS, DEFAULT_AGENT_TIMEOUT_S, DEFAULT_HUD_SYSTEM_PROMPT,
     MAX_REPLY_CHARS, THINKING_TEXT, clip_reply, resolve_agent_argv,
@@ -148,6 +149,7 @@ def build_cli_io(
     validate_url: Callable[[str], str], read_token: Callable[[], str],
     client_cls, transcriber_cls, recorder_cls,
     client_factory=None, transcriber_factory=None, recorder_factory=None,
+    log_fn: Callable[[str], None] = lambda _m: None,
 ) -> tuple[object, object, object, object]:
     """Construct validated bridge client, transcriber, and wake/follow-up recorders for CLI startup."""
     try:
@@ -161,8 +163,18 @@ def build_cli_io(
     if not args.no_preload and callable(getattr(transcriber, "preload", None)):
         transcriber.preload()
     if recorder_factory is None:
-        recorder = recorder_cls(silence_s=args.silence_s, no_speech_s=args.no_speech_s if args.no_speech_s > 0 else None, max_s=float(args.native_duration))
-        follow_up = recorder_cls(silence_s=args.silence_s, no_speech_s=None, max_s=float(args.native_duration))
+        turn_detector = build_turn_detector(args, parser)
+        if not args.no_preload and turn_detector is not None:
+            try:
+                turn_detector.preload()
+            except TurnDetectorError as error:
+                log_fn(f"Smart Turn preload failed ({error}); falling back to timer endpointing")
+                turn_detector = None
+        ep_kw = dict(turn_detector=turn_detector, min_silence_s=args.min_silence_s,
+                     max_pause_s=args.max_pause_s, recheck_s=args.turn_recheck_s)
+        recorder = recorder_cls(silence_s=args.silence_s, no_speech_s=args.no_speech_s if args.no_speech_s > 0 else None,
+                                max_s=float(args.native_duration), **ep_kw)
+        follow_up = recorder_cls(silence_s=args.silence_s, no_speech_s=None, max_s=float(args.native_duration), **ep_kw)
     else:
         rec_val = call_factory(recorder_factory, args)
         recorder, follow_up = rec_val if isinstance(rec_val, tuple) and len(rec_val) == 2 else (rec_val, rec_val)
@@ -392,6 +404,7 @@ def build_voice_parser(
         parser.add_argument(flag, type=typ, default=default)
     for flag in ("--no-thinking", "--no-stream", "--no-preload"):
         parser.add_argument(flag, action="store_true")
+    add_endpoint_flags(parser, env=active, default_mode="smart")
     return parser
 
 def validate_voice_args(
@@ -447,6 +460,7 @@ def validate_voice_args(
     for name, val in (("--history-ttl-s", args.history_ttl_s), ("--no-speech-s", args.no_speech_s)):
         if not math.isfinite(val) or val < 0:
             parser.error(f"{name} must be finite and non-negative")
+    build_turn_detector(args, parser)
 
     cwd, agent_argv = (resolve_cwd(args.cwd, active) if backend == "agy-stream" else os.path.abspath(os.getcwd())), []
     if backend == "agy-stream":
