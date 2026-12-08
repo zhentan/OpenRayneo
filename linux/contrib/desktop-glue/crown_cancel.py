@@ -8,6 +8,7 @@ import math
 import threading
 from typing import Callable
 
+from rayneo_dictate import BRIDGE_ERRORS, BridgeHTTPError
 from voice_agent_responder import MAX_REPLY_CHARS, clip_reply
 
 REWAKEUP_ABORT_RC = 15
@@ -15,12 +16,13 @@ BUTTON_WAKE_RC = 3
 CROWN_INTERRUPT_WINDOW_S = 2.0
 CROWN_CLICK_GRACE_S = 0.35
 CANCELLED_TEXT = "Cancelled."
+CROWN_CANCEL_QUERY = "Stop"
 _EPOCH_MATCH_S = 86400.0
 _REAL_EPOCH_MIN_S = 1_000_000_000.0
 
 __all__ = [
-    "BUTTON_WAKE_RC", "CANCELLED_TEXT", "CROWN_CLICK_GRACE_S", "CROWN_INTERRUPT_WINDOW_S",
-    "REWAKEUP_ABORT_RC", "CrownCancelTracker", "begin_crown_inference",
+    "BUTTON_WAKE_RC", "CANCELLED_TEXT", "CROWN_CANCEL_QUERY", "CROWN_CLICK_GRACE_S",
+    "CROWN_INTERRUPT_WINDOW_S", "REWAKEUP_ABORT_RC", "CrownCancelTracker", "begin_crown_inference",
     "complete_crown_button_cancel", "event_received_at", "finish_crown_inference",
     "format_cancelled_chunk", "handle_voice_exit", "is_button_wake", "is_rewakeup_abort_exit",
     "post_crown_cancelled", "snapshot_crown_click_received_at", "snapshot_crown_click_seq",
@@ -452,6 +454,36 @@ def handle_voice_exit(agent, event: dict) -> None:
         agent._cancel_responder_safe()
 
 
+def _prepare_crown_button_reply(agent, wake_id: str, log_fn: Callable[[str], None]) -> bool:
+    """Drive Strix OS ``0x0d`` start -> stop -> final ASR handshake before posting ``Cancelled.``."""
+    if agent._shutdown_event.is_set():
+        return False
+    started = False
+    try:
+        agent._start_native_capture(wake_id)
+        started = True
+    except BridgeHTTPError as error:
+        if error.status == 409:
+            log_fn(f"crown cancel (button wake): {wake_id} superseded before start")
+            return False
+        log_fn(f"crown cancel (button wake): start native failed ({error}); trying ASR/reply")
+    except BRIDGE_ERRORS as error:
+        log_fn(f"crown cancel (button wake): start native failed ({error}); trying ASR/reply")
+    if started:
+        agent._stop_native(wake_id)
+    if callable(asr_fn := getattr(agent.client, "post_native_asr", None)):
+        try:
+            asr_fn(wake_id, CROWN_CANCEL_QUERY, final=True)
+        except BridgeHTTPError as error:
+            if error.status == 409:
+                log_fn(f"crown cancel (button wake): {wake_id} superseded before ASR")
+                return False
+            log_fn(f"crown cancel (button wake): post ASR failed ({error}); trying reply")
+        except BRIDGE_ERRORS as error:
+            log_fn(f"crown cancel (button wake): post ASR failed ({error}); trying reply")
+    return not agent._shutdown_event.is_set()
+
+
 def complete_crown_button_cancel(
     agent, wake_id: str, source_wake_id: str | None, log_fn: Callable[[str], None],
 ) -> bool:
@@ -466,8 +498,10 @@ def complete_crown_button_cancel(
         log_fn(f"crown cancel (button wake): {source_wake_id} already posted Cancelled.; dismissing {wake_id}")
         agent._exit_native(wake_id)
         return True
+    if not _prepare_crown_button_reply(agent, wake_id, log_fn):
+        return True
     post_crown_cancelled(
-        agent, wake_id, "", has_emitted=False, suppressed=None, log_fn=log_fn, reason="button wake",
+        agent, wake_id, CROWN_CANCEL_QUERY, has_emitted=False, suppressed=None, log_fn=log_fn, reason="button wake",
     )
     return True
 

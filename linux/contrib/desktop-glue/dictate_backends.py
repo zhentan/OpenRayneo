@@ -22,6 +22,7 @@ from typing import Callable
 CHANNEL1_NODE = "openrayneo.channel1"
 SAMPLE_RATE = 16000
 PIPE_POLL_S = 0.1
+MAX_SMART_TURN_TAIL_S = 0.5
 KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_V = 29, 42, 47
 TERMINAL_WM_CLASSES = frozenset({
     "gnome-terminal-server", "org.gnome.terminal", "org.gnome.ptyxis", "ptyxis",
@@ -164,11 +165,13 @@ class PipeWireRecorder:
     """
 
     def __init__(self, target: str = CHANNEL1_NODE, rate: int = SAMPLE_RATE,
-                 silence_rms: float = 0.01, silence_s: float = 1.2, max_s: float = 120.0,
+                 silence_rms: float = 0.005, silence_s: float = 1.2, max_s: float = 120.0,
                  no_speech_s: float | None = None, backend: str | None = None,
                  popen=subprocess.Popen, turn_detector=None,
-                 min_silence_s: float = 0.5, max_pause_s: float = 3.5,
-                 recheck_s: float = 0.5, on_turn_eval: Callable[..., object] | None = None):
+                 min_silence_s: float = 1.2, max_pause_s: float = 4.5,
+                 recheck_s: float = 0.5, short_speech_s: float = 1.0,
+                 short_silence_s: float = 1.8, vad=None,
+                 on_turn_eval: Callable[..., object] | None = None):
         self.target, self.rate = target, rate
         self.silence_rms, self.silence_s, self.max_s = silence_rms, silence_s, max_s
         self.no_speech_s = no_speech_s
@@ -176,6 +179,9 @@ class PipeWireRecorder:
         self.min_silence_s = max(0.1, float(min_silence_s))
         self.max_pause_s = max(self.min_silence_s, float(max_pause_s))
         self.recheck_s = max(0.1, float(recheck_s))
+        self.short_speech_s = max(0.0, float(short_speech_s))
+        self.short_silence_s = max(0.0, float(short_silence_s))
+        self.vad = vad
         self.on_turn_eval = on_turn_eval
         self.backend = backend or ("pw-record" if shutil.which("pw-record") else "parecord")
         self.popen = popen
@@ -190,9 +196,18 @@ class PipeWireRecorder:
     def record_stream(self, read: Callable[[int], bytes | None],
                       stop_event: threading.Event) -> bytes:
         chunk_bytes = int(self.rate * 0.1) * 2  # 100 ms
+        max_tail_bytes = int(self.rate * MAX_SMART_TURN_TAIL_S) * 2
         captured = bytearray()
-        heard_speech, silent_for, pre_speech_s = False, 0.0, 0.0
-        next_turn_check, detector_disabled = self.min_silence_s, False
+        heard_speech, speech_s, silent_for, pre_speech_s = False, 0.0, 0.0, 0.0
+        speech_end_idx, pause_checked, detector_disabled = 0, False, False
+        vad_stream, vad_disabled = None, False
+        if self.vad is not None:
+            try:
+                vad_stream = self.vad.new_stream() if hasattr(self.vad, "new_stream") else self.vad
+            except Exception as err:
+                vad_disabled = True
+                print(f"[PipeWireRecorder] VAD init failed ({err}); falling back to RMS {self.silence_rms:g}",
+                      file=sys.stderr, flush=True)
         started = time.monotonic()
         while not stop_event.is_set() and time.monotonic() - started < self.max_s:
             if not heard_speech and self.no_speech_s is not None:
@@ -205,9 +220,21 @@ class PipeWireRecorder:
                 break
             captured.extend(chunk)
             seconds = len(chunk) / 2 / self.rate
-            if pcm_rms(chunk) >= self.silence_rms:
-                heard_speech, silent_for = True, 0.0
-                next_turn_check = self.min_silence_s
+            if vad_stream is not None and not vad_disabled:
+                try:
+                    is_speech = bool(vad_stream.is_speech(chunk, self.rate)
+                                     if hasattr(vad_stream, "is_speech") else vad_stream(chunk))
+                except Exception as err:
+                    vad_disabled = True
+                    print(f"[PipeWireRecorder] VAD failed ({err}); falling back to RMS {self.silence_rms:g}",
+                          file=sys.stderr, flush=True)
+                    is_speech = pcm_rms(chunk) >= self.silence_rms
+            else:
+                is_speech = pcm_rms(chunk) >= self.silence_rms
+            if is_speech:
+                heard_speech, silent_for, pause_checked = True, 0.0, False
+                speech_s += seconds
+                speech_end_idx = len(captured)
             elif heard_speech:
                 silent_for += seconds
                 if self.turn_detector is None or detector_disabled:
@@ -216,9 +243,17 @@ class PipeWireRecorder:
                 else:
                     if silent_for >= self.max_pause_s - 1e-9:
                         break
-                    if silent_for >= next_turn_check - 1e-9:
+                    wait_s = (
+                        self.min_silence_s
+                        if (self.short_speech_s <= 0.0 or speech_s >= self.short_speech_s)
+                        else min(self.max_pause_s, max(self.min_silence_s, self.short_silence_s))
+                    )
+                    if not pause_checked and silent_for >= wait_s - 1e-9:
+                        pause_checked = True
+                        eval_end = min(len(captured), speech_end_idx + max_tail_bytes)
+                        eval_pcm = bytes(captured[: eval_end - (eval_end % 2)])
                         try:
-                            pred = _eval_turn_detector(self.turn_detector, bytes(captured), self.rate)
+                            pred = _eval_turn_detector(self.turn_detector, eval_pcm, self.rate)
                         except Exception as err:
                             detector_disabled = True
                             print(
@@ -240,7 +275,6 @@ class PipeWireRecorder:
                                 complete = bool(pred.complete) if hasattr(pred, "complete") else bool(pred)
                                 if complete:
                                     break
-                                next_turn_check = silent_for + self.recheck_s
             elif self.no_speech_s is not None:
                 pre_speech_s += seconds
                 if pre_speech_s >= self.no_speech_s or time.monotonic() - started >= self.no_speech_s:

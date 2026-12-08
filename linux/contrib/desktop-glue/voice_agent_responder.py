@@ -50,6 +50,11 @@ DISMISS_PHRASES: frozenset[str] = frozenset({
     "好了",
 })
 
+FILLER_PHRASES: frozenset[str] = frozenset({
+    "um", "umm", "uh", "uhh", "hmm", "hm", "hmmm", "er", "erm", "ah", "ahh", "eh", "mm", "mhm",
+    "嗯", "嗯嗯", "呃", "额", "啊", "唔", "噢", "哦",
+})
+
 AGENT_PRESETS: dict[str, tuple[str, ...]] = {
     "claude": ("claude", "-p"),
     "codex": ("codex", "exec", "-s", "read-only"),
@@ -107,6 +112,13 @@ def is_dismiss_phrase(text: str) -> bool:
     if unicodedata.normalize("NFKC", text or "").lstrip().startswith("/"):
         return False
     return normalize_voice_phrase(text) in DISMISS_PHRASES
+
+
+def is_filler_phrase(text: str) -> bool:
+    """True when ``text`` is only a standalone hesitation filler (never a command or confirmation)."""
+    if unicodedata.normalize("NFKC", text or "").lstrip().startswith("/"):
+        return False
+    return normalize_voice_phrase(text) in FILLER_PHRASES
 
 
 def resolve_agent_argv(preset: str = "claude", agent_cmd: str | None = None) -> list[str]:

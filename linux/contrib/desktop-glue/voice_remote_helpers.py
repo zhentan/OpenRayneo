@@ -11,10 +11,10 @@ from typing import Callable, Literal, Mapping
 from agy_session import AGY_MODES, DEFAULT_AGY_MODE, DEFAULT_AGY_TIMEOUT_S
 from rayneo_dictate import BRIDGE_ERRORS, BridgeClient, BridgeHTTPError, CrownPoller, POLL_INTERVAL_S
 from stt_backends import add_stt_flags, build_transcriber, validate_stt_args
-from turn_detector import TurnDetectorError, add_endpoint_flags, build_turn_detector
+from turn_detector import add_endpoint_flags, build_recorder_endpoint_kwargs, build_turn_detector
 from voice_agent_responder import (
     AGENT_PRESETS, DEFAULT_AGENT_TIMEOUT_S, DEFAULT_HUD_SYSTEM_PROMPT,
-    MAX_REPLY_CHARS, THINKING_TEXT, clip_reply, normalize_voice_phrase, resolve_agent_argv,
+    MAX_REPLY_CHARS, THINKING_TEXT, clip_reply, is_filler_phrase, normalize_voice_phrase, resolve_agent_argv,
 )
 
 BACKENDS: tuple[str, ...] = ("auto", "agy-stream", "oneshot")
@@ -139,6 +139,12 @@ def capture_and_transcribe(
             if stage == "recorder":
                 pcm = val
             else:
+                if val and is_filler_phrase(val):
+                    if deadline and attempt < 4 and monotonic() < deadline and not stop_event.is_set():
+                        log_fn(f"ignoring filler {val!r} on {wake_id}; continuing listen")
+                        break
+                    log_fn(f"ignoring standalone filler {val!r} on {wake_id}")
+                    return "", False
                 if val or not deadline or not pcm or attempt >= 4 or monotonic() >= deadline or stop_event.is_set():
                     return val, False
                 log_fn(f"ignoring non-speech audio on {wake_id}; continuing follow-up listen")
@@ -165,14 +171,7 @@ def build_cli_io(
         transcriber.preload()
     if recorder_factory is None:
         turn_detector = build_turn_detector(args, parser)
-        if not args.no_preload and turn_detector is not None:
-            try:
-                turn_detector.preload()
-            except TurnDetectorError as error:
-                log_fn(f"Smart Turn preload failed ({error}); falling back to timer endpointing")
-                turn_detector = None
-        ep_kw = dict(turn_detector=turn_detector, min_silence_s=args.min_silence_s,
-                     max_pause_s=args.max_pause_s, recheck_s=args.turn_recheck_s)
+        ep_kw = build_recorder_endpoint_kwargs(args, turn_detector, preload=not args.no_preload, log_fn=log_fn)
         recorder = recorder_cls(silence_s=args.silence_s, no_speech_s=args.no_speech_s if args.no_speech_s > 0 else None,
                                 max_s=float(args.native_duration), **ep_kw)
         follow_up = recorder_cls(silence_s=args.silence_s, no_speech_s=None, max_s=float(args.native_duration), **ep_kw)

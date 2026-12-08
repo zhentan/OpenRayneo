@@ -140,14 +140,14 @@ class CrownCancelTests(unittest.TestCase):
                 ))
                 stub_pid = int(sig.read_text(encoding="utf-8").strip())
 
-                # Same poll delivers exit(rc=15) + button wake(rc=3): must cancel & post "Cancelled." without overlay/mic/exit!
+                # Same poll delivers exit(rc=15) + button wake(rc=3): drives Strix OS start->stop->asr->reply without recording!
                 clk[0] = 101.0
                 agent.sync_snapshot(poller.poll_once())
                 self.assertTrue(_wait_dead(stub_pid))
                 self.assertFalse(agent.busy)
                 self.assertEqual(client.exit_calls, [])
-                starts = [c[1] for c in client.calls if c[0] == "start_native_assistant"]
-                self.assertEqual(starts, ["w1"], "button wake rc=3 must NOT open mic or launch overlay turn")
+                w2_ops = [c[0] for c in client.calls if len(c) > 1 and c[1] == "w2"]
+                self.assertEqual(w2_ops, ["start_native_assistant", "stop_native_assistant", "post_native_asr", "post_native_reply"])
                 w2_replies = [(t, f) for wid, t, f in client.reply_events if wid == "w2"]
                 self.assertEqual(w2_replies, [("Cancelled.", True)])
                 self.assertEqual(agent.last_reply, "Cancelled.")
@@ -208,12 +208,11 @@ class CrownCancelTests(unittest.TestCase):
             agent.wait(3.0)
             self.assertEqual(agent.history, [("first q", "ans-1")])
 
-            # Poll 2: wake(rc=3) arrives 0.1s later -> posts "Cancelled." without opening mic, preserves history.
+            # Poll 2: wake(rc=3) drives start/stop/asr/"Cancelled." without recording and preserves history.
             clk[0] = 11.1
             self.assertTrue(agent.start_turn(event(4, "wake", "w3", rc=3)))
-            self.assertEqual([c[1] for c in client.calls if c[0] == "start_native_assistant"], ["w1", "w2"])
-            self.assertEqual([r for r in client.reply_events if r[0] == "w3"], [("w3", "Cancelled.", True)])
-            self.assertEqual(agent.history, [("first q", "ans-1")])
+            self.assertEqual([c[0] for c in client.calls if len(c) > 1 and c[1] == "w3"], ["start_native_assistant", "stop_native_assistant", "post_native_asr", "post_native_reply"])
+            self.assertEqual(([r for r in client.reply_events if r[0] == "w3"], agent.history), ([("w3", "Cancelled.", True)], [("first q", "ans-1")]))
 
             # Follow-up next_round carries prior history!
             clk[0] = 11.5
@@ -488,9 +487,8 @@ class CrownCancelTests(unittest.TestCase):
                     ag.on_exit(_exit_event(3, "wt", {"rc": 15, "text": "Rewakeup abort"}))
                     go_think.set()
                     self.assertTrue(ag.start_turn(event(4, "wake", "wb", rc=3)))
-                    self.assertEqual([r for r in c.reply_events if r[0] == "wb"], [("wb", "Cancelled.", True)])
-                    self.assertEqual(ag.history, [("seed", "s1")])
-                    self.assertNotIn("wb", [x[1] for x in c.calls if x[0] == "start_native_assistant"])
+                    self.assertEqual(([r for r in c.reply_events if r[0] == "wb"], ag.history), ([("wb", "Cancelled.", True)], [("seed", "s1")]))
+                    self.assertEqual([x[0] for x in c.calls if len(x) > 1 and x[1] == "wb"], ["start_native_assistant", "stop_native_assistant", "post_native_asr", "post_native_reply"])
                 else:
                     clk[0] = 11.0
                     ag.sync_snapshot(_native_click(2, [], active=True, wake_id="wt", rc=1, click_seq=1))
@@ -525,7 +523,8 @@ class CrownCancelTests(unittest.TestCase):
                 t_btn = threading.Thread(target=lambda: btn_res.append(ag2.start_turn(event(3, "wake", "wr2", rc=3))), daemon=True)
                 t_btn.start(); time.sleep(0.05); go_post.set(); t_btn.join(3.0); ag2.wait(3.0)
                 self.assertEqual(btn_res, [True])
-                self.assertNotIn("wr2", [x[1] for x in c2.calls if x[0] == "start_native_assistant"])
+                w2_ops = [x[0] for x in c2.calls if len(x) > 1 and x[1] == "wr2"]
+                self.assertEqual(w2_ops, ["start_native_assistant", "stop_native_assistant", "post_native_asr", "post_native_reply"] if w1_status == 409 else ["exit_native"])
                 finals = [r for r in c2.reply_events if r[2]]
                 self.assertEqual(finals, [("wr2", "Cancelled.", True)] if w1_status == 409 else [("wr1", "\nCancelled.", True)])
                 self.assertEqual(c2.exit_calls, [] if w1_status == 409 else ["wr2"])

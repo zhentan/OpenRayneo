@@ -162,7 +162,7 @@ class AdaptiveRecorderTests(unittest.TestCase):
         detector.predict_pcm.return_value = turn_detector.TurnPrediction(True, 0.93, 15.0)
         recorder = dictate_backends.PipeWireRecorder(
             silence_s=1.2, turn_detector=detector, min_silence_s=0.5, max_pause_s=3.5,
-            recheck_s=0.5, on_turn_eval=lambda p, s: evals.append((p.complete, round(s, 1))),
+            recheck_s=0.5, short_speech_s=0.0, on_turn_eval=lambda p, s: evals.append((p.complete, round(s, 1))),
             backend="pw-record",
         )
         chunks = [self.loud] * 3 + [self.quiet] * 15
@@ -172,19 +172,19 @@ class AdaptiveRecorderTests(unittest.TestCase):
         self.assertEqual(evals, [(True, 0.5)])
 
     def test_smart_turn_waits_through_stutter_pause_resets_and_stops_on_finish(self):
-        evals = []
-        # Pause #1 (1.3 s stutter/thinking pause): incomplete at 0.5s & 1.0s, then speaker resumes!
-        # Pause #2 (after finishing thought): complete at 0.5s!
+        evals, seen_lens = [], []
+        # Pause #1 (1.3 s stutter/thinking pause): evaluated ONCE at 0.5s (incomplete -> holds without re-scoring
+        # growing trailing silence!), then speaker resumes and resets pause state!
+        # Pause #2 (after finishing thought): evaluated once at 0.5s -> complete!
         preds = iter([
             turn_detector.TurnPrediction(False, 0.12, 14.0),
-            turn_detector.TurnPrediction(False, 0.19, 13.0),
             turn_detector.TurnPrediction(True, 0.91, 12.0),
         ])
         detector = mock.Mock()
-        detector.predict_pcm.side_effect = lambda _pcm, sample_rate=16000: next(preds)
+        detector.predict_pcm.side_effect = lambda pcm, sample_rate=16000: (seen_lens.append(len(pcm)), next(preds))[1]
         recorder = dictate_backends.PipeWireRecorder(
-            silence_s=0.7, turn_detector=detector, min_silence_s=0.5, max_pause_s=3.5,
-            recheck_s=0.5, on_turn_eval=lambda p, s: evals.append((p.complete, round(s, 1))),
+            silence_s=0.7, turn_detector=detector, min_silence_s=0.5, max_pause_s=4.5,
+            recheck_s=0.5, short_speech_s=0.0, on_turn_eval=lambda p, s: evals.append((p.complete, round(s, 1))),
             backend="pw-record",
         )
         chunks = (
@@ -194,24 +194,83 @@ class AdaptiveRecorderTests(unittest.TestCase):
             + [self.quiet] * 10  # trailing silence
         )
         pcm = recorder.record_stream(self._stream(chunks), threading.Event())
-        # Must capture 4 + 13 + 4 + 5 = 26 chunks (did NOT cut off at 0.7 s!).
+        # Must capture 4 + 13 + 4 + 5 = 26 chunks (did NOT cut off at 0.7 s or 1.0 s!).
         self.assertEqual(len(pcm), 26 * len(self.loud))
-        self.assertEqual(evals, [(False, 0.5), (False, 1.0), (True, 0.5)])
+        self.assertEqual(evals, [(False, 0.5), (True, 0.5)])
+        self.assertEqual(seen_lens, [9 * len(self.loud), 26 * len(self.loud)])
 
-    def test_smart_turn_honors_max_pause_ceiling_when_always_incomplete(self):
-        evals = []
+    def test_smart_turn_honors_max_pause_ceiling_and_caps_trailing_silence(self):
+        evals, seen_lens = [], []
         detector = mock.Mock()
-        detector.predict_pcm.return_value = turn_detector.TurnPrediction(False, 0.25, 10.0)
+        detector.predict_pcm.side_effect = lambda pcm, sample_rate=16000: (
+            seen_lens.append(len(pcm)), turn_detector.TurnPrediction(False, 0.25, 10.0),
+        )[1]
         recorder = dictate_backends.PipeWireRecorder(
-            silence_s=0.7, turn_detector=detector, min_silence_s=0.5, max_pause_s=1.5,
-            recheck_s=0.5, on_turn_eval=lambda p, s: evals.append(round(s, 1)),
+            silence_s=0.7, turn_detector=detector, min_silence_s=1.0, max_pause_s=1.5,
+            recheck_s=0.5, short_speech_s=0.0, on_turn_eval=lambda p, s: evals.append(round(s, 1)),
             backend="pw-record",
         )
         chunks = [self.loud] * 2 + [self.quiet] * 30
         pcm = recorder.record_stream(self._stream(chunks), threading.Event())
-        # 2 speech + 15 quiet (1.5 s max_pause_s ceiling).
+        # 2 speech + 15 quiet (1.5 s max_pause_s ceiling); evaluated ONCE at 1.0 s with <= 0.5 s tail (2 + 5 = 7 chunks).
         self.assertEqual(len(pcm), 17 * len(self.loud))
-        self.assertEqual(evals, [0.5, 1.0])
+        self.assertEqual(evals, [1.0])
+        self.assertEqual(seen_lens, [7 * len(self.loud)])
+
+    def test_short_starter_grace_and_vad_speech_gate_with_rms_fallback(self):
+        # 1. Short starter ("Okay," = 0.4 s) waits up to short_silence_s (1.8 s) before checking,
+        # so a 1.4 s pause before "let's do something" (1.2 s) is never cut off; full sentence stops at 1.2 s!
+        evals = []
+        detector = mock.Mock()
+        detector.predict_pcm.return_value = turn_detector.TurnPrediction(True, 0.92, 10.0)
+        rec = dictate_backends.PipeWireRecorder(
+            silence_s=1.2, turn_detector=detector, min_silence_s=1.2, max_pause_s=4.5,
+            short_speech_s=1.0, short_silence_s=1.8,
+            on_turn_eval=lambda p, s: evals.append(round(s, 1)), backend="pw-record",
+        )
+        chunks = [self.loud] * 4 + [self.quiet] * 14 + [self.loud] * 12 + [self.quiet] * 20
+        pcm = rec.record_stream(self._stream(chunks), threading.Event())
+        self.assertEqual(len(pcm), (4 + 14 + 12 + 12) * len(self.loud))
+        self.assertEqual(evals, [1.2])
+
+        # 2. Standalone short command ("bye" = 0.4 s) stops cleanly at short_silence_s (1.8 s).
+        evals.clear()
+        pcm_short = rec.record_stream(self._stream([self.loud] * 4 + [self.quiet] * 30), threading.Event())
+        self.assertEqual(len(pcm_short), (4 + 18) * len(self.loud))
+        self.assertEqual(evals, [1.8])
+
+        # 3. Custom VAD detects soft speech (< silence_rms) and falls back cleanly to RMS on error.
+        soft = struct.pack("<" + "h" * 1600, *([100] * 1600))  # RMS ~0.003 < 0.005
+        vad_calls = []
+
+        class FakeVadStream:
+            def is_speech(self, chunk, rate=16000):
+                vad_calls.append(len(chunk))
+                return chunk == soft
+
+        class FakeVad:
+            def new_stream(self):
+                return FakeVadStream()
+
+        rec_vad = dictate_backends.PipeWireRecorder(
+            silence_rms=0.005, silence_s=0.3, vad=FakeVad(), backend="pw-record",
+        )
+        pcm_vad = rec_vad.record_stream(self._stream([soft] * 2 + [self.quiet] * 5), threading.Event())
+        self.assertEqual(len(pcm_vad), 5 * len(soft))
+        self.assertEqual(len(vad_calls), 5)
+
+        class BrokenVad:
+            def new_stream(self):
+                raise RuntimeError("ort crash")
+
+        rec_fb = dictate_backends.PipeWireRecorder(
+            silence_rms=0.005, silence_s=0.3, vad=BrokenVad(), backend="pw-record",
+        )
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            pcm_fb = rec_fb.record_stream(self._stream([self.loud] * 2 + [self.quiet] * 5), threading.Event())
+        self.assertEqual(len(pcm_fb), 5 * len(self.loud))
+        self.assertIn("falling back to RMS", err_buf.getvalue())
 
     def test_smart_turn_runtime_error_falls_back_to_silence_timer(self):
         class FakeOrtError(Exception):
@@ -221,7 +280,7 @@ class AdaptiveRecorderTests(unittest.TestCase):
         detector.predict_pcm.side_effect = FakeOrtError("NoSuchFile")
         recorder = dictate_backends.PipeWireRecorder(
             silence_s=1.2, turn_detector=detector, min_silence_s=0.5, max_pause_s=3.5,
-            recheck_s=0.5, backend="pw-record",
+            recheck_s=0.5, short_speech_s=0.0, backend="pw-record",
         )
         chunks = [self.loud] * 2 + [self.quiet] * 25
         err_buf = io.StringIO()
@@ -351,9 +410,14 @@ class EndpointFlagTests(unittest.TestCase):
         import rayneo_voice_agent as va
         import voice_remote_helpers as vrh
 
-        # 1. Default mode is smart; OPENRAYNEO_ENDPOINT_MODE=timer overrides default; CLI overrides env.
+        # 1. Default mode is smart (threshold 0.65, min_silence 1.2, short_silence 1.8, max_pause 4.5, rms 0.005).
         p_def = va.build_parser(env={})
-        self.assertEqual(p_def.parse_args([]).endpoint_mode, "smart")
+        def_args = p_def.parse_args([])
+        self.assertEqual(
+            (def_args.endpoint_mode, def_args.turn_threshold, def_args.min_silence_s,
+             def_args.short_silence_s, def_args.max_pause_s, def_args.silence_rms),
+            ("smart", 0.65, 1.2, 1.8, 4.5, 0.005),
+        )
         p_env = va.build_parser(env={"OPENRAYNEO_ENDPOINT_MODE": "timer"})
         self.assertEqual(p_env.parse_args([]).endpoint_mode, "timer")
         self.assertEqual(p_env.parse_args(["--endpoint-mode", "smart"]).endpoint_mode, "smart")
@@ -363,6 +427,8 @@ class EndpointFlagTests(unittest.TestCase):
             ["--turn-threshold", "1.0"],
             ["--min-silence-s", "2.0", "--max-pause-s", "1.0"],
             ["--turn-recheck-s", "0"],
+            ["--silence-rms", "0"],
+            ["--short-silence-s", "-0.5"],
         ):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
                 vrh.validate_voice_args(p_def, p_def.parse_args(bad))
@@ -382,6 +448,7 @@ class EndpointFlagTests(unittest.TestCase):
         class StubDetector:
             def __init__(self, fail_preload=False):
                 self.fail_preload = fail_preload
+                self.threshold = 0.65
 
             def preload(self):
                 preload_calls.append("preload")
@@ -404,8 +471,14 @@ class EndpointFlagTests(unittest.TestCase):
         self.assertEqual(seen_recorders[0]["min_silence_s"], 0.6)
         self.assertEqual(seen_recorders[0]["max_pause_s"], 4.0)
         self.assertEqual(seen_recorders[0]["recheck_s"], 0.4)
+        self.assertIsNotNone(seen_recorders[0]["on_turn_eval"])
         self.assertEqual(preload_calls, ["preload"])
         self.assertEqual(logs, [])
+        seen_recorders[0]["on_turn_eval"](turn_detector.TurnPrediction(False, 0.18, 12.0), 0.5)
+        seen_recorders[0]["on_turn_eval"](turn_detector.TurnPrediction(True, 0.92, 11.0), 0.5)
+        self.assertIn("incomplete -> waiting up to 4s", logs[0])
+        self.assertIn("complete", logs[1])
+        logs.clear()
 
         # 4. Preload failure falls back cleanly to timer endpointing (turn_detector=None) with a warning.
         seen_recorders.clear()
@@ -429,6 +502,63 @@ class EndpointFlagTests(unittest.TestCase):
         )
         self.assertIsNone(seen_recorders[0]["turn_detector"])
         self.assertIsNone(seen_recorders[1]["turn_detector"])
+
+    def test_filler_phrases_relisten_and_never_block_real_confirmations(self):
+        import voice_agent_responder as var
+        import voice_remote_helpers as vrh
+
+        for filler in ("um", "Um...", "uh", "hmm!", "嗯。", "呃", "啊？"):
+            self.assertTrue(var.is_filler_phrase(filler), filler)
+        for keep in ("ok", "okay", "yes", "好的", "stop", "bye", "um check git status", "/plan"):
+            self.assertFalse(var.is_filler_phrase(keep), keep)
+
+        # Filler with relisten budget continues listening and returns the real prompt.
+        tx = iter(["嗯。", "check git status"])
+        logs: list[str] = []
+        val, stopped = vrh.capture_and_transcribe(
+            object(), lambda _s: b"\x10\x00" * 1600, lambda _p: next(tx), "w1",
+            threading.Event(), threading.Event(), lambda *_a: None, logs.append,
+            relisten_budget_s=30.0, monotonic=lambda: 10.0,
+        )
+        self.assertEqual((val, stopped), ("check git status", False))
+        self.assertTrue(any("ignoring filler" in m for m in logs))
+
+        # Standalone filler without relisten returns empty instead of triggering an LLM turn.
+        logs.clear()
+        val2, stopped2 = vrh.capture_and_transcribe(
+            object(), lambda _s: b"\x10\x00" * 1600, lambda _p: "Um...", "w2",
+            threading.Event(), threading.Event(), lambda *_a: None, logs.append,
+            relisten_budget_s=0.0,
+        )
+        self.assertEqual((val2, stopped2), ("", False))
+        self.assertTrue(any("ignoring standalone filler" in m for m in logs))
+
+    def test_silero_vad_stream_batches_frames_and_preserves_state_across_chunks(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed in this Python environment")
+
+        seen_shapes = []
+
+        class FakeVadSession:
+            def run(self, _out, feed):
+                seen_shapes.append(feed["input"].shape)
+                k = feed["input"].shape[0]
+                peak = float(np.abs(feed["input"][:, 64:]).max())
+                probs = np.full((k,), 0.9 if peak > 0.1 else 0.05, dtype=np.float32)
+                return probs, feed["h"] + 1.0, feed["c"] + 1.0
+
+        det = turn_detector.SileroSpeechDetector(threshold=0.35, session_factory=FakeVadSession)
+        stream = det.new_stream()
+        loud_100ms = struct.pack("<" + "h" * 1600, *([8000] * 1600))
+        quiet_100ms = b"\x00\x00" * 1600
+        self.assertTrue(stream.is_speech(loud_100ms))
+        # Chunk 2 carries the 64-sample loud tail from chunk 1 into frame 0; chunk 3 is pure silence.
+        self.assertTrue(stream.is_speech(quiet_100ms))
+        self.assertFalse(stream.is_speech(quiet_100ms))
+        # 1600 -> 3 frames (64 rem) -> +1600=1664 -> 3 frames (128 rem) -> +1600=1728 -> 3 frames (192 rem).
+        self.assertEqual(seen_shapes, [(3, 576), (3, 576), (3, 576)])
 
 
 if __name__ == "__main__":
