@@ -335,6 +335,9 @@ class AgySessionUnitAndProtocolTests(unittest.TestCase):
                 self.assertFalse(sess.snapshot().alive)
                 self.assertEqual(sess.respond("t2"), "ok")
                 self.assertNotEqual(sess.pid, pid1)
+            spawns = [e for e in _read_jsonl(log_path) if e["kind"] == "spawn"]
+            self.assertEqual(len(spawns), 2)
+            self.assertEqual(spawns[1]["argv"][spawns[1]["argv"].index("--resume") + 1], "cid-respawn")
 
         # (a2) Child exiting right after result (during on_state callback while _turn_active is still True) is reaped in finally.
         with tempfile.TemporaryDirectory() as tmp:
@@ -348,9 +351,6 @@ class AgySessionUnitAndProtocolTests(unittest.TestCase):
                 self.assertTrue(_wait_dead(procs[0].pid, timeout_s=2.0), "post-result exiting child remained zombie")
                 self.assertIsNotNone(procs[0].poll())
                 self.assertFalse(sess.snapshot().alive)
-            spawns = [e for e in _read_jsonl(log_path) if e["kind"] == "spawn"]
-            self.assertEqual(len(spawns), 2)
-            self.assertEqual(spawns[1]["argv"][spawns[1]["argv"].index("--resume") + 1], "cid-respawn")
 
         # (b) Live stub records durable marker and exits with ZERO step_updates -> marker == 1 (ZERO replay!), preserves cid.
         with tempfile.TemporaryDirectory() as tmp:
