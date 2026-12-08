@@ -352,7 +352,9 @@ impl SessionCoordinator {
         };
         let mut inner = self.lock();
         if telemetry == CrownTelemetry::Click {
+            let received_ms = if msg.received_at_ms == 0 { now_unix_ms() } else { msg.received_at_ms };
             inner.native.crown_click_sequence += 1;
+            inner.native.crown_click_received_at = Some(received_ms as f64 / 1000.0);
         }
         if matches!(inner.state, SessionState::PromptAlert(_)) && inner.alert.accepted {
             if let Some(opened_at) = inner.alert.opened_at {

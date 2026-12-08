@@ -273,6 +273,7 @@ async fn crown_cancel_path_a_rewakeup_abort_and_button_wake_end_to_end() {
     assert_eq!(reply_done_count(&h.sent_frames()), 1);
     let snap = h.coordinator.native_snapshot();
     assert_eq!(snap["crownClickSequence"], json!(1));
+    assert!(snap["crownClickReceivedAt"].as_f64().is_some_and(|t| t > 0.0));
     let cancel_sid = snap["lastReplySID"].as_str().expect("lastReplySID").to_string();
     assert_eq!(reply_chunks(&h.sent_frames(), &cancel_sid), vec![("Cancelled.".into(), true)]);
     assert!(!h.sent_frames().iter().any(|m| m.protocol_id == PROTO_NATIVE_ASSISTANT && m.message_type == Some(NATIVE_TYPE_HOST_EXIT)));

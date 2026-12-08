@@ -30,15 +30,17 @@ import remote_state as rs  # noqa: E402
 
 
 def _native_click(
-    sequence=0, events=(), *, active=False, capturing=False, wake_id=None, rc=None, click_seq=0,
+    sequence=0, events=(), *, active=False, capturing=False, wake_id=None, rc=None,
+    click_seq=0, click_ts=None,
 ) -> dict:
     snap = native(sequence, events, active=active, capturing=capturing, wake_id=wake_id, rc=rc)
     snap["crownClickSequence"] = click_seq
+    snap["crownClickReceivedAt"] = click_ts
     return snap
 
 
-def _exit_event(sequence: int, wake_id: str | None, body: dict | None) -> dict:
-    return {"sequence": sequence, "kind": "exit", "wakeID": wake_id, "receivedAt": 1.0, "body": body}
+def _exit_event(sequence: int, wake_id: str | None, body: dict | None, received_at: float = 1.0) -> dict:
+    return {"sequence": sequence, "kind": "exit", "wakeID": wake_id, "receivedAt": received_at, "body": body}
 
 
 class CrownCancelTests(unittest.TestCase):
@@ -461,6 +463,136 @@ class CrownCancelTests(unittest.TestCase):
         finally:
             rel_cap.set()
             ag_cap.stop(wait=True, timeout=3.0)
+
+    def test_audit_p1_thinking_window_and_inflight_path_b_to_path_a_handoff(self):
+        # 1a & 1b. Path A and Path B while Thinking... POST is in-flight (before invoke_responder).
+        for mode in ("path_a", "path_b"):
+            in_think, go_think, clk = threading.Event(), threading.Event(), [10.0]
+            class GateClient(StreamVoiceClient):
+                def post_native_reply(self, wid, text, query="", final=True):
+                    if wid == "wt" and text == va.THINKING_TEXT and not final:
+                        in_think.set(); go_think.wait(4.0)
+                    return super().post_native_reply(wid, text, query, final=final)
+            c, resp_mock = GateClient(), mock.Mock(return_value="should not run")
+            tx = iter(["seed", "think q"])
+            ag = va.VoiceAgent(
+                c, lambda _s: _PCM, lambda _p: next(tx),
+                lambda p, _cx: "s1" if p == "seed" else resp_mock(p),
+                history_ttl_s=0.0, show_thinking=True, stream_replies=True, monotonic=lambda: clk[0],
+            )
+            try:
+                ag.start_turn(event(1, "wake", "ws", rc=1)); ag.wait(3.0)
+                ag.start_turn(event(2, "next_round", "wt", rc=1))
+                self.assertTrue(in_think.wait(3.0))
+                if mode == "path_a":
+                    ag.on_exit(_exit_event(3, "wt", {"rc": 15, "text": "Rewakeup abort"}))
+                    go_think.set()
+                    self.assertTrue(ag.start_turn(event(4, "wake", "wb", rc=3)))
+                    self.assertEqual([r for r in c.reply_events if r[0] == "wb"], [("wb", "Cancelled.", True)])
+                    self.assertEqual(ag.history, [("seed", "s1")])
+                    self.assertNotIn("wb", [x[1] for x in c.calls if x[0] == "start_native_assistant"])
+                else:
+                    clk[0] = 11.0
+                    ag.sync_snapshot(_native_click(2, [], active=True, wake_id="wt", rc=1, click_seq=1))
+                    go_think.set(); ag.wait(3.0)
+                    self.assertEqual([r for r in c.reply_events if r[0] == "wt" and r[2]], [("wt", "\nCancelled.", True)])
+                resp_mock.assert_not_called()
+            finally:
+                go_think.set(); ag.stop(wait=True, timeout=3.0)
+
+        # 2a (w1 gets 409 -> w2 posts Cancelled.) & 2b (w1 gets 202 -> w2 skips duplicate).
+        for w1_status in (409, 202):
+            in_resp, in_post, go_post, clk = threading.Event(), threading.Event(), threading.Event(), [20.0]
+            class RaceClient(StreamVoiceClient):
+                def post_native_reply(self, wid, text, query="", final=True):
+                    if wid == "wr1" and final and "Cancelled." in text:
+                        in_post.set(); go_post.wait(4.0)
+                        if w1_status == 409:
+                            raise rayneo_dictate.BridgeHTTPError(409, {"error": "round changed"})
+                    return super().post_native_reply(wid, text, query, final=final)
+            c2 = RaceClient()
+            def _slow(_p, cancel, ir=in_resp):
+                ir.set(); cancel.wait(4.0); raise va.TurnCancelledError("crown")
+            ag2 = va.VoiceAgent(c2, lambda _s: _PCM, lambda _p: "go", _slow, show_thinking=True, monotonic=lambda: clk[0])
+            try:
+                ag2.start_turn(event(1, "wake", "wr1", rc=1))
+                self.assertTrue(in_resp.wait(3.0))
+                clk[0] = 21.0
+                ag2.sync_snapshot(_native_click(1, [], active=True, wake_id="wr1", rc=1, click_seq=1))
+                self.assertTrue(in_post.wait(3.0))
+                ag2.on_exit(_exit_event(2, "wr1", {"rc": 15, "text": "Rewakeup abort"}))
+                btn_res = []
+                t_btn = threading.Thread(target=lambda: btn_res.append(ag2.start_turn(event(3, "wake", "wr2", rc=3))), daemon=True)
+                t_btn.start(); time.sleep(0.05); go_post.set(); t_btn.join(3.0); ag2.wait(3.0)
+                self.assertEqual(btn_res, [True])
+                self.assertNotIn("wr2", [x[1] for x in c2.calls if x[0] == "start_native_assistant"])
+                finals = [r for r in c2.reply_events if r[2]]
+                self.assertEqual(finals, [("wr2", "Cancelled.", True)] if w1_status == 409 else [("wr1", "\nCancelled.", True)])
+            finally:
+                go_post.set(); ag2.stop(wait=True, timeout=3.0)
+
+    def test_audit_p2_stale_guard_direct_cancel_and_bridge_timestamps(self):
+        # 3 & 4. Stale worker guard + join timeout skips Cancelled./idle + direct_active_cancel atomically cancels.
+        with tempfile.TemporaryDirectory() as tmp:
+            st_p = Path(tmp) / "st.json"
+            tracker = rs.RemoteStateTracker(path=st_p, cwd=tmp, mode="plan", state="tool")
+            c_g = StreamVoiceClient()
+            ag_g = va.VoiceAgent(c_g, lambda _s: _PCM, lambda _p: "q", lambda _p, _c: "ok", state_tracker=tracker)
+            old_ev, new_ev = threading.Event(), threading.Event()
+            ag_g._in_responder, ag_g._crown_cancel_event = True, new_ev
+            cc.finish_crown_inference(ag_g, "old", old_ev, threading.Event())
+            self.assertTrue(ag_g._in_responder and ag_g._crown_cancel_event is new_ev)
+
+            # Direct active cancel sets _cancel_event atomically under _lock.
+            ag_g._wake_id, ag_g._capturing = "wa1", False
+            ag_g._stop_event, ag_g._cancel_event, ag_g._reply_suppressed = threading.Event(), threading.Event(), threading.Event()
+            with ag_g._lock:
+                claimed, src = cc.try_consume_crown_button_wake(ag_g, event(2, "wake", "wa2", rc=3))
+                self.assertTrue(claimed and src == "wa1" and ag_g._cancel_event.is_set())
+
+            # Join timeout must NOT post Cancelled. or flip state_tracker to idle.
+            with mock.patch.object(ag_g, "_cancel_primary_and_wait", return_value=False):
+                self.assertTrue(cc.complete_crown_button_cancel(ag_g, "wa2", "wa1", lambda _m: None))
+            self.assertEqual((c_g.reply_events, rs.read_remote_state(st_p).state), ([], "tool"))
+            ag_g.stop(wait=True, timeout=2.0)
+
+        # 5. Bridge timestamps under slow poll (>=2s), idle wake rc=3 delayed KEY_PRESS, and sequence-drop reset.
+        clk, wall, in_r = [100.0], [1700000010.0], threading.Event()
+        c_ts = StreamVoiceClient()
+        def _resp_ts(p, cancel):
+            if p == "long":
+                in_r.set(); cancel.wait(5.0); raise va.TurnCancelledError("crown")
+            return "ok"
+        tx_ts = iter(["long", "idle q", "after restart"])
+        ag_ts = va.VoiceAgent(c_ts, lambda _s: _PCM, lambda _p: next(tx_ts), _resp_ts, monotonic=lambda: clk[0], wall_time=lambda: wall[0])
+        try:
+            w1 = {**event(1, "wake", "wt1", rc=1), "receivedAt": 1700000010.0}
+            ag_ts.start_turn(w1); self.assertTrue(in_r.wait(3.0))
+            # Path A with 3s poll delay: bridge timestamps 35ms apart still pair cleanly!
+            ag_ts.on_exit(_exit_event(2, "wt1", {"rc": 15, "text": "Rewakeup abort"}, received_at=1700000010.500))
+            ag_ts.wait(3.0)
+            clk[0], wall[0] = 103.5, 1700000013.5
+            w2 = {**event(3, "wake", "wt2", rc=3), "receivedAt": 1700000010.535}
+            self.assertTrue(ag_ts.start_turn(w2))
+            self.assertEqual([r for r in c_ts.reply_events if r[0] == "wt2"], [("wt2", "Cancelled.", True)])
+            # Idle wake rc=3 whose +63ms KEY_PRESS is polled after capture + 0.5s grace must NOT cancel itself!
+            in_r.clear(); clk[0], wall[0] = 110.0, 1700000020.0
+            w3 = {**event(4, "wake", "wt3", rc=3), "receivedAt": 1700000020.0}
+            ag_ts.responder = lambda _p, c: (in_r.set(), c.wait(5.0), (_ for _ in ()).throw(va.TurnCancelledError("c")))
+            ag_ts.start_turn(w3); self.assertTrue(in_r.wait(3.0))
+            clk[0], wall[0] = 111.5, 1700000021.5
+            ag_ts.sync_snapshot(_native_click(4, [], active=True, wake_id="wt3", rc=3, click_seq=1, click_ts=1700000020.063))
+            self.assertTrue(ag_ts.busy, "delayed KEY_PRESS from idle wake rc=3 must not cancel turn it started")
+            # Real click after grace DOES cancel!
+            ag_ts.sync_snapshot(_native_click(4, [], active=True, wake_id="wt3", rc=3, click_seq=2, click_ts=1700000021.5))
+            ag_ts.wait(3.0)
+            self.assertEqual([r for r in c_ts.reply_events if r[0] == "wt3" and r[2]], [("wt3", "Cancelled.", True)])
+            # Sequence drop (bridge restart) clears armed _interrupt_until!
+            ag_ts._crown_cancel._interrupt_until = 999.0
+            ag_ts.sync_snapshot(_native_click(0, [], active=False, click_seq=0, click_ts=None))
+            self.assertFalse(ag_ts._crown_cancel.is_interrupt_pending(112.0))
+        finally:
+            ag_ts.stop(wait=True, timeout=3.0)
 
 
 if __name__ == "__main__":

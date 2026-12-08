@@ -424,10 +424,14 @@ async fn crown_click_sequence_tracks_live_key_press_without_dismissing_native() 
     };
 
     assert_eq!(c.native_snapshot()["crownClickSequence"], json!(0));
+    assert_eq!(c.native_snapshot()["crownClickReceivedAt"], Value::Null);
 
-    // Live KEY_PRESS increments; scroll and analytics_log_bulk are ignored.
+    // Live KEY_PRESS increments and records receivedAt; scroll and analytics_log_bulk are ignored.
     c.handle_inbound(click_str());
-    assert_eq!(c.native_snapshot()["crownClickSequence"], json!(1));
+    assert_eq!(
+        (c.native_snapshot()["crownClickSequence"].clone(), c.native_snapshot()["crownClickReceivedAt"].clone()),
+        (json!(1), json!(1_700_000_000.0))
+    );
     c.handle_inbound(scroll_str());
     c.handle_inbound(bulk_click());
     assert_eq!(c.native_snapshot()["crownClickSequence"], json!(1));
