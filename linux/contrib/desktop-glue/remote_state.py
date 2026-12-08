@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 import fcntl, json, math, os, sys, time, uuid
 from pathlib import Path
-from typing import Callable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Callable, Iterator, Mapping, Sequence
 
 DEFAULT_STATE_FILENAME = "openrayneo-remote.json"
 DEFAULT_HOOKS_FILENAME = "openrayneo-hooks.json"
@@ -23,9 +23,10 @@ _AGENT_ALIASES: dict[str, str] = {
     "codex": "codex", "openai codex": "codex", "openai-codex": "codex",
     "gemini": "gemini", "gemini cli": "gemini", "gemini-cli": "gemini",
 }
-PathArg = str | os.PathLike[str] | None
-EnvMap = Mapping[str, str] | None
-IdentityFn = Callable[[int], tuple[str, int] | None]
+if TYPE_CHECKING:
+    PathArg = str | os.PathLike[str] | None
+    EnvMap = Mapping[str, str] | None
+    IdentityFn = Callable[[int], tuple[str, int] | None]
 
 
 def canonical_agent_name(name: str) -> str:

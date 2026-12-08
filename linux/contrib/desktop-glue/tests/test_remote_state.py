@@ -453,6 +453,17 @@ class NotifyHookPersistenceSubprocessTests(unittest.TestCase):
             self.assertFalse(hooks_path.exists())
             self.assertEqual(bridge.posts(), [])
 
+    def test_remote_state_module_has_no_python39_incompatible_runtime_unions(self):
+        import ast
+        tree = ast.parse((GLUE_DIR / "remote_state.py").read_text(encoding="utf-8"))
+        bad = [
+            node.lineno for node in tree.body
+            if not (isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING")
+            and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and any(isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr) for sub in ast.walk(node))
+        ]
+        self.assertEqual(bad, [], f"module-level runtime '|' union breaks Python 3.9 import at lines {bad}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -158,6 +158,30 @@ class AgySessionUnitAndProtocolTests(unittest.TestCase):
         self.assertTrue(t1.is_active)
         self.assertEqual((t1.label, t1.hud_line), ("run_command: cargo test", "[run_command: cargo test]\n"))
 
+        # Real agy 1.5.25 tool_info.parameters (capitalized keys) and subagent_info.subagents[] multi-worker list.
+        t_real = agy.format_tool_status({
+            "step_index": 6, "step_type": "tool_call",
+            "tool_info": {"name": "run_command", "parameters": {"CommandLine": "ls -la linux/systemd"}},
+            "status": "STEP_STATUS_RUNNING",
+        })
+        self.assertEqual((t_real.tool_name, t_real.label), ("run_command", "run_command: ls -la linux/systemd"))
+        t_path = agy.format_tool_status({
+            "step_index": 7, "step_type": "tool_call",
+            "tool_info": {"name": "read_file", "parameters": {"Path": "src/main.rs"}},
+        })
+        self.assertEqual(t_path.label, "read_file: src/main.rs")
+        s_multi = agy.format_tool_status({
+            "step_index": 8, "step_type": "subagent", "status": "STEP_STATUS_RUNNING",
+            "subagent_info": {"subagents": [
+                {"name": "verifier", "status": "RUNNING"},
+                {"role": "reviewer", "status": "RUNNING"},
+                {"name": "finished", "status": "COMPLETED"},
+            ]},
+        })
+        self.assertTrue(s_multi.is_subagent and s_multi.is_active)
+        self.assertEqual(s_multi.subagent_names, ("verifier", "reviewer"))
+        self.assertEqual(s_multi.label, "subagent: verifier, reviewer")
+
         # All 3 subagent representations: subagent_info dict, tool_name=="invoke_subagent", step_type=="subagent".
         s1 = agy.format_tool_status({"step_index": 3, "step_type": "tool_call", "subagent_info": {"name": "verifier"}, "status": "RUNNING"})
         s2 = agy.format_tool_status({"step_index": 4, "step_type": "tool_call", "tool_name": "invoke_subagent", "tool_args": {"name": "reviewer"}, "status": "running"})
@@ -220,19 +244,21 @@ class AgySessionUnitAndProtocolTests(unittest.TestCase):
 
     def test_monotonic_on_delta_authoritative_result_rule_and_denied_actions(self):
         cases = [
-            ("ab_ws_tool_cd", [_ev_delta(1, "ab  "), _ev_tool(2), _ev_tool(2, status="done"), _ev_delta(3, "cd"), _ev_res("cd")],
+            ("ab_ws_tool_cd", [_ev_delta(1, "ab  "), _ev_tool(2), _ev_tool(2, status="done"), _ev_delta(3, "cd"), _ev_res("ab\ncd")],
              ["ab", "ab\ncd"], "ab\ncd"),
             ("same_step_ws_then_char", [_ev_delta(1, "ab"), _ev_delta(1, "  "), _ev_delta(1, "c"), _ev_res("ab  c")],
              ["ab", "ab  c"], "ab  c"),
-            ("leading_ws_x_tool_y", [_ev_delta(1, "  "), _ev_delta(1, "  x"), _ev_tool(2, "run_command"), _ev_delta(3, "y"), _ev_res("y")],
+            ("leading_ws_x_tool_y", [_ev_delta(1, "  "), _ev_delta(1, "  x"), _ev_tool(2, "run_command"), _ev_delta(3, "y"), _ev_res("x\ny")],
              ["x", "x\ny"], "x\ny"),
-            ("x_tool_x_nl_y", [_ev_delta(1, "x"), _ev_tool(2), _ev_delta(3, "x\ny"), _ev_res("x\ny")],
+            ("x_tool_x_nl_y", [_ev_delta(1, "x"), _ev_tool(2), _ev_delta(3, "x\ny"), _ev_res("x\nx\ny")],
              ["x", "x\nx\ny"], "x\nx\ny"),
             ("x_x_res_x_nl_x", [_ev_delta(1, "x"), _ev_tool(2), _ev_delta(3, "x"), _ev_res("x\nx")],
-             ["x", "x\nx"], "x\nx\nx"),
+             ["x", "x\nx"], "x\nx"),
             ("x_x_res_x_nl_x_nl_z", [_ev_delta(1, "x"), _ev_tool(2), _ev_delta(3, "x"), _ev_res("x\nx\nz")],
-             ["x", "x\nx"], "x\nx\nx\nz"),
-            ("cat_tool_dog", [_ev_delta(1, "cat"), _ev_tool(2, "run_command"), _ev_delta(3, "dog"), _ev_res("dog")],
+             ["x", "x\nx"], "x\nx\nz"),
+            ("cat_tool_dog_nl", [_ev_delta(1, "cat"), _ev_tool(2, "run_command"), _ev_delta(3, "dog"), _ev_res("cat\ndog")],
+             ["cat", "cat\ndog"], "cat\ndog"),
+            ("cat_tool_dog_concat", [_ev_delta(1, "cat"), _ev_tool(2, "run_command"), _ev_delta(3, "dog"), _ev_res("catdog")],
              ["cat", "cat\ndog"], "cat\ndog"),
             ("zero_steps_res", [_ev_res("direct only")], [], "direct only"),
             ("single_step_empty_res", [_ev_delta(1, "only step"), _ev_res("")], ["only step"], "only step"),
@@ -270,11 +296,11 @@ class AgySessionUnitAndProtocolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             plan = {"turns": [{"events": [
                 _ev_init("cid-sub"),
-                _ev_tool(1, "run_command", "running", tool_args={"command": "pytest"}),
-                {"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool_call", "subagent_info": {"name": "verifier"}, "status": "running"}},
-                {"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool_call", "subagent_info": {"name": "verifier"}, "status": "RUNNING"}},
+                _ev_tool(1, "run_command", "running", tool_info={"name": "run_command", "parameters": {"CommandLine": "pytest"}}),
+                {"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool_call", "subagent_info": {"subagents": [{"name": "verifier", "status": "RUNNING"}, {"role": "auditor", "status": "RUNNING"}]}, "status": "running"}},
+                {"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool_call", "subagent_info": {"subagents": [{"name": "verifier", "status": "RUNNING"}, {"role": "auditor", "status": "RUNNING"}]}, "status": "RUNNING"}},
                 _ev_tool(3, "invoke_subagent", "running", tool_args={"name": "reviewer"}),
-                {"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool_call", "subagent_info": {"name": "verifier"}, "status": "done"}},
+                {"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool_call", "subagent_info": {"subagents": [{"name": "verifier", "status": "COMPLETED"}, {"role": "auditor", "status": "COMPLETED"}]}, "status": "done"}},
                 _ev_tool(1, "run_command", "completed"),
                 {"event": "step_update", "step_update": {"step_index": 3, "step_type": "subagent", "status": "done"}},
                 _ev_delta(4, "all good"),
@@ -285,16 +311,16 @@ class AgySessionUnitAndProtocolTests(unittest.TestCase):
             with agy.AgySession(agy_cmd=cmd, cwd=tmp, timeout_s=5.0, on_state=states.append, on_activity=activities.append, popen=popen, log_fn=lambda _: None) as sess:
                 self.assertEqual(sess.respond("check all"), "all good")
 
-            self.assertEqual([(a.step_index, a.is_subagent, a.subagent_name) for a in activities],
-                             [(1, False, ""), (2, True, "verifier"), (3, True, "reviewer")])
+            self.assertEqual([(a.step_index, a.is_subagent, a.subagent_names) for a in activities],
+                             [(1, False, ()), (2, True, ("verifier", "auditor")), (3, True, ("reviewer",))])
             snaps = [(s.state, s.active_tool, s.subagents) for s in states]
-            self.assertIn(("tool", "run_command: pytest", ("verifier", "reviewer")), snaps)
+            self.assertIn(("tool", "run_command: pytest", ("verifier", "auditor", "reviewer")), snaps)
             self.assertIn(("tool", "run_command: pytest", ("reviewer",)), snaps)
             self.assertIn(("tool", "", ("reviewer",)), snaps)
             self.assertEqual((states[-1].state, states[-1].active_tool, states[-1].subagents), ("idle", "", ()))
 
     def test_zero_replay_crash_safety_and_post_init_prompt_lifetime(self):
-        # (a) Dead BEFORE stdin write -> auto-respawns with --resume <cid> and succeeds.
+        # (a) Warm child killed while idle -> reaped automatically (ZERO zombie without test calling wait!) -> respawns with --resume.
         with tempfile.TemporaryDirectory() as tmp:
             plan = {"turns": [{"events": [_ev_init("cid-respawn"), _ev_res("ok")]}]}
             cmd, _, log_path, _, popen, procs = self._make_harness(tmp, plan)
@@ -302,7 +328,9 @@ class AgySessionUnitAndProtocolTests(unittest.TestCase):
                 self.assertEqual(sess.respond("t1"), "ok")
                 pid1 = sess.pid
                 procs[0].kill()
-                procs[0].wait(timeout=2.0)
+                self.assertTrue(_wait_dead(pid1, timeout_s=2.5), f"idle dead warm child {pid1} lingered as zombie")
+                self.assertIsNotNone(procs[0].poll())
+                self.assertFalse(sess.snapshot().alive)
                 self.assertEqual(sess.respond("t2"), "ok")
                 self.assertNotEqual(sess.pid, pid1)
             spawns = [e for e in _read_jsonl(log_path) if e["kind"] == "spawn"]

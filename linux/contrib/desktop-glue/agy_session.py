@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-import json, math, os, select, shlex, subprocess, sys, threading, time
+import ctypes, json, math, os, queue, select, shlex, signal, subprocess, sys, threading, time
 from typing import Any, Callable, Sequence
 from voice_agent_responder import (AGENT_POLL_S, AgentCommandError, AgentTimeoutError, TurnCancelledError,
                                    _child_env, _close_pipes, _decode, _stop_process_group)
@@ -16,8 +16,15 @@ DEFAULT_AGY_MODE, DEFAULT_AGY_TIMEOUT_S = "accept-edits", 180.0
 _NON_TOOL = frozenset({"agent_response", "thinking", "thought", "reasoning", "user", "system", "plan"})
 _TERMINAL = frozenset({"done", "completed", "complete", "finished", "succeeded", "success", "failed", "failure", "error", "cancelled", "canceled", "denied", "skipped", "aborted"})
 _STATE_ALIAS = {"completed": "done", "complete": "done", "finished": "done", "succeeded": "done", "success": "done", "failed": "error", "failure": "error", "cancelled": "canceled"}
-_DETAIL_KEYS = ("command", "cmd", "CommandLine", "path", "file_path", "Path", "TargetFile", "query", "Query", "pattern", "url", "Url", "description", "summary", "title")
-_SUB_KEYS = ("name", "subagent_name", "agent_name", "agent", "role", "type")
+_DETAIL_KEYS = ("CommandLine", "command", "cmd", "Path", "AbsolutePath", "TargetFile", "SearchPath", "DirectoryPath", "file_path", "path", "Query", "query", "Pattern", "pattern", "Url", "url", "Role", "TypeName", "Description", "description", "summary", "title")
+_SUB_KEYS = ("Role", "role", "name", "subagent_name", "agent_name", "agent", "agent_type", "TypeName", "type_name", "type", "id")
+_PR_SET_PDEATHSIG = 1
+_PGID_WATCHDOG_SH = (
+    'IFS= read -r m || true; [ "$m" = "ok" ] && exit 0; '
+    'kill -TERM -"$1" 2>/dev/null || true; '
+    'i=0; while [ "$i" -lt 6 ] && kill -0 -"$1" 2>/dev/null; do sleep 0.05; i=$((i+1)); done; '
+    'kill -KILL -"$1" 2>/dev/null || true'
+)
 __all__ = ["AGY_MODES", "DEFAULT_AGY_MODE", "DEFAULT_AGY_TIMEOUT_S", "AgySessionInfo", "ToolActivity", "parse_stream_event", "format_tool_status", "format_handoff_banner", "AgySession"]
 
 
@@ -28,58 +35,82 @@ def _compact(text: str, limit: int = 48) -> str:
     return s if len(s) <= limit else s[: max(1, limit - 3)].rstrip() + "..."
 def _cid(obj: dict[str, Any], payload: Any = None) -> str:
     return _first_str(payload, ("conversation_id", "conversationId")) or _first_str(obj, ("conversation_id", "conversationId"))
-def _reap(proc: Any, err_t: threading.Thread | None = None) -> None:
+def _start_pgid_watchdog(pgid: int) -> tuple[Any, int] | None:
+    if not sys.platform.startswith("linux") or pgid <= 0:
+        return None
+    r_fd, w_fd = os.pipe()
+    try:
+        wd = subprocess.Popen(["/bin/sh", "-c", _PGID_WATCHDOG_SH, "_", str(pgid)], stdin=r_fd,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+    except OSError:
+        os.close(r_fd); os.close(w_fd); return None
+    os.close(r_fd)
+    return wd, w_fd
+def _disarm_watchdog(wd: tuple[Any, int] | None) -> None:
+    if wd is None:
+        return
+    proc, w_fd = wd
+    for op in (lambda: os.write(w_fd, b"ok\n"), lambda: os.close(w_fd)):
+        try: op()
+        except OSError: pass
+    try: proc.wait(timeout=1.0)
+    except (OSError, subprocess.TimeoutExpired):
+        try: proc.kill(); proc.wait(timeout=0.5)
+        except OSError: pass
+def _reap(proc: Any, err_t: threading.Thread | None = None, wd: tuple[Any, int] | None = None) -> None:
     if proc is not None:
         _stop_process_group(proc)
         _close_pipes(proc)
+    _disarm_watchdog(wd)
     if err_t is not None:
         err_t.join(timeout=0.2)
 def _emit(cb1: Callable[[Any], None] | None, cb2: Callable[[Any], None] | None, arg: Any) -> None:
     for cb in (cb1, cb2 if cb2 is not cb1 else None):
         if cb is not None:
             cb(arg)
-def _drain_stderr(proc: Any, err_buf: deque[str]) -> None:
+def _drain_stderr(proc: Any, err_buf: deque[str], on_eof: Callable[[Any], None] | None = None) -> None:
     try:
         while (s := getattr(proc, "stderr", None)) is not None and (chunk := s.readline()):
             if text := _decode(chunk).strip():
                 err_buf.append(text)
     except OSError:
         pass
-def _read_chunk(fd: int) -> bytes:
+    finally:
+        if on_eof is not None:
+            on_eof(proc)
+
+def _linux_pdeathsig_preexec(parent_pid: int) -> Callable[[], None] | None:
+    if not sys.platform.startswith("linux"):
+        return None
     try:
-        return os.read(fd, 4096)
-    except OSError:
-        return b""
+        prctl = ctypes.CDLL(None).prctl
+        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        prctl.restype = ctypes.c_int
+    except (OSError, AttributeError):
+        return None
+    def _preexec() -> None:
+        os.setsid()
+        prctl(_PR_SET_PDEATHSIG, int(signal.SIGTERM), 0, 0, 0)
+        if os.getppid() != parent_pid:
+            os.kill(os.getpid(), signal.SIGTERM)
+    return _preexec
+def _read_chunk(fd: int) -> bytes:
+    try: return os.read(fd, 4096)
+    except OSError: return b""
 
 @dataclass(frozen=True)
 class ToolActivity:
-    step_index: int
-    step_type: str
-    tool_name: str
-    state: str
-    label: str
-    hud_line: str
-    is_subagent: bool = False
-    subagent_name: str = ""
+    step_index: int; step_type: str; tool_name: str; state: str; label: str; hud_line: str
+    is_subagent: bool = False; subagent_name: str = ""; subagent_names: tuple[str, ...] = ()
     @property
-    def is_active(self) -> bool:
-        return self.state not in _TERMINAL
+    def is_active(self) -> bool: return self.state not in _TERMINAL
 
 @dataclass(frozen=True)
 class AgySessionInfo:
-    state: str = "idle"
-    conversation_id: str | None = None
-    cwd: str = ""
-    mode: str = DEFAULT_AGY_MODE
-    model: str | None = None
-    project: str | None = None
-    pid: int | None = None
-    alive: bool = False
-    num_turns: int = 0
-    active_tool: str = ""
-    subagents: tuple[str, ...] = ()
-    needs_initial_system_prompt: bool = True
-    last_error: str = ""
+    state: str = "idle"; conversation_id: str | None = None; cwd: str = ""; mode: str = DEFAULT_AGY_MODE
+    model: str | None = None; project: str | None = None; pid: int | None = None; alive: bool = False
+    num_turns: int = 0; active_tool: str = ""; subagents: tuple[str, ...] = ()
+    needs_initial_system_prompt: bool = True; last_error: str = ""
 
 def parse_stream_event(line: str) -> dict[str, Any] | None:
     """Parse one NDJSON line emitted by ``agy --output-format stream-json``."""
@@ -92,16 +123,39 @@ def parse_stream_event(line: str) -> dict[str, Any] | None:
 def format_handoff_banner(conversation_id: str) -> str:
     return f"Resume session in terminal: agy -r {cid}" if (cid := (conversation_id or "").strip()) else ""
 
+def _extract_subagent_workers(sub: Any) -> tuple[tuple[str, ...], bool]:
+    """Return ``(active_worker_names, saw_list)`` from ``subagent_info.subagents[]``."""
+    if not isinstance(sub, dict) or not isinstance(raw_list := sub.get("subagents"), list):
+        return (), False
+    active: list[str] = []
+    for entry in raw_list:
+        if not isinstance(entry, dict):
+            if isinstance(entry, str) and entry.strip():
+                active.append(_compact(entry.strip(), 32))
+            continue
+        raw_st = entry.get("status") if "status" in entry else entry.get("state")
+        norm = raw_st.strip().lower().removeprefix("step_status_") if isinstance(raw_st, str) else ""
+        if _STATE_ALIAS.get(norm, norm) in _TERMINAL:
+            continue
+        worker = _first_str(entry, _SUB_KEYS) or _first_str(entry, ("task", "description", "summary", "title")) or "subagent"
+        active.append(_compact(worker, 32))
+    return tuple(dict.fromkeys(active)), True
+
 def format_tool_status(step_update: dict[str, Any]) -> ToolActivity | None:
     """Parse a ``step_update`` into a ``ToolActivity``, or ``None`` for non-tool steps."""
     if not isinstance(step_update, dict):
         return None
-    st, tn = str(step_update.get("step_type") or "").strip(), str(step_update.get("tool_name") or "").strip()
+    tool_info = step_update.get("tool_info") if isinstance(step_update.get("tool_info"), dict) else None
+    st = str(step_update.get("step_type") or "").strip()
+    tn = str(step_update.get("tool_name") or "").strip() or _first_str(tool_info, ("name", "tool_name"))
     sub = step_update.get("subagent_info")
     is_sub = (isinstance(sub, dict) and bool(sub)) or tn == "invoke_subagent" or st == "subagent"
     if not is_sub and (st in _NON_TOOL or not (tn or st)):
         return None
-    args = step_update.get("tool_args") or step_update.get("arguments") or step_update.get("args") or step_update.get("input")
+    args = (
+        (tool_info.get("parameters") or tool_info.get("arguments") or tool_info.get("args") if tool_info else None)
+        or step_update.get("tool_args") or step_update.get("arguments") or step_update.get("args") or step_update.get("input")
+    )
     if isinstance(args, str) and args.strip().startswith("{"):
         try:
             args = p if isinstance(p := json.loads(args), dict) else args
@@ -111,17 +165,26 @@ def format_tool_status(step_update: dict[str, Any]) -> ToolActivity | None:
     state = _STATE_ALIAS.get(norm := (raw_s.strip().lower().removeprefix("step_status_") if isinstance(raw_s, str) else ""), norm or "running")
     idx = raw_i if isinstance(raw_i := step_update.get("step_index"), int) and not isinstance(raw_i, bool) else -1
     if is_sub:
+        workers, has_list = _extract_subagent_workers(sub)
+        if has_list:
+            eff_state = "done" if (not workers or state in _TERMINAL) else state
+            joined = _compact(", ".join(workers), 40) if workers else ""
+            label = f"subagent: {joined}" if joined else "subagent"
+            return ToolActivity(idx, st or "subagent", tn or "subagent", eff_state, label, f"[{label}]\n",
+                                True, workers[0] if workers else "subagent", workers if eff_state not in _TERMINAL else ())
         name = _first_str(sub, _SUB_KEYS) or _first_str(args, _SUB_KEYS) or _first_str(step_update, ("subagent_name", "agent_name", "name")) or (tn if tn and tn != "invoke_subagent" else "")
         detail = _first_str(sub, ("task", "description", "summary", "title")) or _first_str(args, ("task", "description", "prompt", "summary")) or _first_str(step_update, ("summary", "title", "description"))
-        label = f"subagent: {tag}" if (tag := _compact(name or detail, 40)) else "subagent"
-        return ToolActivity(idx, st or "subagent", tn or "subagent", state, label, f"[{label}]\n", True, _compact(name or detail or "subagent", 32))
+        tag = _compact(name or detail, 40)
+        label = f"subagent: {tag}" if tag else "subagent"
+        wname = _compact(name or detail or "subagent", 32)
+        return ToolActivity(idx, st or "subagent", tn or "subagent", state, label, f"[{label}]\n", True, wname, (wname,))
     eff = tn or st
-    detail = _first_str(args, _DETAIL_KEYS) or _first_str(step_update, _DETAIL_KEYS)
+    detail = _first_str(args, _DETAIL_KEYS) or _first_str(tool_info, _DETAIL_KEYS) or _first_str(step_update, _DETAIL_KEYS)
     label = f"{eff}: {_compact(detail, 44)}" if detail and detail != eff else eff
     return ToolActivity(idx, st or "tool_call", eff, state, label, f"[{label}]\n")
 
 def _assemble_result_answer(res: dict[str, Any], step_texts: list[str]) -> str:
-    """Apply Contract 1's single unconditional authoritative final-step rule."""
+    """Assemble final answer: ``agy`` accumulates response steps in ``result.response``."""
     status, err = res.get("status"), res.get("error")
     err_s = err.strip() if isinstance(err, str) and err.strip() else ""
     if (status is not None and str(status).strip().upper() != "SUCCESS") or (status is None and err_s):
@@ -133,7 +196,13 @@ def _assemble_result_answer(res: dict[str, Any], step_texts: list[str]) -> str:
     if not res_text and denied:
         raise AgentCommandError(f"agy denied action(s): {', '.join(denied)} (use --mode auto or add a settings.json allow-rule)")
     norm = [s.strip() for s in step_texts if s.strip()]
-    answer = "\n".join([*norm[:-1], res_text or norm[-1]]) if len(norm) > 1 else (res_text or (norm[0] if norm else ""))
+    if res_text and len(norm) > 1:
+        joined = "\n".join(norm)
+        for variant in ("".join(norm), "\n\n".join(norm), "".join(step_texts).strip(), "\n".join(step_texts).strip()):
+            if variant and res_text.startswith(variant) and (len(res_text) == len(variant) or res_text[len(variant)] in "\n\r \t.!?,:;"):
+                res_text = joined + res_text[len(variant) :]
+                break
+    answer = res_text or "\n".join(norm)
     if not answer:
         raise AgentCommandError("agy returned an empty reply")
     return answer
@@ -175,36 +244,37 @@ class AgySession:
         self._on_state, self._on_activity, self._popen = on_state, on_activity, popen
         self._log_fn = log_fn if log_fn is not None else (lambda m: print(f"[agy_session] {m}", file=sys.stderr, flush=True))
         self._turn_lock, self._proc_lock = threading.Lock(), threading.Lock()
-        self._proc, self._stdout_buf, self._stderr_buf, self._stderr_thread = None, bytearray(), deque(maxlen=64), None
+        self._proc, self._stdout_buf, self._stderr_buf, self._stderr_thread, self._watchdog = None, bytearray(), deque(maxlen=64), None, None
         self._turn_active, self._turn_cancel = False, None
         self._state, self._conversation_id, self._num_turns, self._last_error = "idle", clean_resume, 0, ""
-        self._active_tools, self._active_subagents = {}, {}
+        self._active_tools: dict[int, str] = {}
+        self._active_subagents: dict[int, tuple[str, ...]] = {}
         self._needs_initial_system_prompt, self._announced_cids = not (bool(clean_resume) or self._continue_last), set()
+        self._spawner_q: queue.Queue[Any] | None = None
+        self._spawner_thread: threading.Thread | None = None
 
     @property
-    def conversation_id(self) -> str | None:
-        return self.snapshot().conversation_id
+    def conversation_id(self) -> str | None: return self.snapshot().conversation_id
     @property
-    def needs_initial_system_prompt(self) -> bool:
-        return self.snapshot().needs_initial_system_prompt
+    def needs_initial_system_prompt(self) -> bool: return self.snapshot().needs_initial_system_prompt
     @property
-    def pid(self) -> int | None:
-        return self.snapshot().pid
+    def pid(self) -> int | None: return self.snapshot().pid
 
-    def _clear_proc_locked(self) -> tuple[Any, threading.Thread | None]:
-        proc, err_t = self._proc, self._stderr_thread
-        self._proc, self._stderr_thread, self._stdout_buf, self._stderr_buf = None, None, bytearray(), deque(maxlen=64)
-        return proc, err_t
+    def _clear_proc_locked(self) -> tuple[Any, threading.Thread | None, tuple[Any, int] | None]:
+        proc, err_t, wd = self._proc, self._stderr_thread, self._watchdog
+        self._proc, self._stderr_thread, self._watchdog, self._stdout_buf, self._stderr_buf = None, None, None, bytearray(), deque(maxlen=64)
+        return proc, err_t, wd
     def _finish_locked(self, *, last_error: str = "", bump_turns: bool = False) -> AgySessionInfo:
         self._num_turns += int(bump_turns)
         self._active_tools, self._active_subagents, self._state, self._last_error = {}, {}, "idle", last_error
         return self._snapshot_locked()
     def _snapshot_locked(self) -> AgySessionInfo:
         alive = self._proc is not None and self._proc.poll() is None
+        sub_flat = tuple(dict.fromkeys(w for ws in self._active_subagents.values() for w in ws))
         return AgySessionInfo(
             self._state, self._conversation_id, self.cwd, self.mode, self._model, self._project,
             getattr(self._proc, "pid", None) if alive else None, alive, self._num_turns,
-            next(reversed(self._active_tools.values()), ""), tuple(self._active_subagents.values()),
+            next(reversed(self._active_tools.values()), ""), sub_flat,
             self._needs_initial_system_prompt, self._last_error,
         )
     def snapshot(self) -> AgySessionInfo:
@@ -231,31 +301,78 @@ class AgySession:
         if banner:
             self._log_fn(banner)
         return snap
+    def _on_stderr_eof(self, proc: Any) -> None:
+        """Reap a warm child immediately if it dies between turns while idle."""
+        with self._proc_lock:
+            if self._proc is not proc or self._turn_active:
+                return
+        try: proc.wait(timeout=1.5)
+        except (OSError, subprocess.TimeoutExpired): pass
+        snap, wd = None, None
+        with self._proc_lock:
+            if self._proc is proc and not self._turn_active and proc.poll() is not None:
+                _, _, wd = self._clear_proc_locked()
+                _close_pipes(proc)
+                snap = self._snapshot_locked()
+        _disarm_watchdog(wd)
+        if snap is not None:
+            _emit(self._on_state, None, snap)
+
+    def _spawn_process(self, argv: list[str]) -> Any:
+        preexec = _linux_pdeathsig_preexec(os.getpid())
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+            "cwd": self.cwd, "shell": False, "env": _child_env(),
+            **({"preexec_fn": preexec} if preexec is not None else {"start_new_session": True}),
+        }
+        if preexec is None:
+            return self._popen(argv, **kwargs)
+        # Dedicated long-lived spawner thread so PR_SET_PDEATHSIG fires only on session close or parent SIGKILL.
+        if self._spawner_thread is None or not self._spawner_thread.is_alive():
+            q: queue.Queue[Any] = queue.Queue()
+            def _worker() -> None:
+                while (item := q.get()) is not None:
+                    req_argv, req_kw, reply_q = item
+                    try: reply_q.put((self._popen(req_argv, **req_kw), None))
+                    except BaseException as exc: reply_q.put((None, exc))
+            t = threading.Thread(target=_worker, name="agy-spawner", daemon=True)
+            t.start()
+            self._spawner_q, self._spawner_thread = q, t
+        reply_q: queue.Queue[Any] = queue.Queue(maxsize=1)
+        assert self._spawner_q is not None
+        self._spawner_q.put((argv, kwargs, reply_q))
+        proc, exc = reply_q.get()
+        if exc is not None:
+            raise exc
+        return proc
+
     def _spawn_if_needed(self) -> tuple[Any, bytearray, deque[str], threading.Thread | None]:
         with self._proc_lock:
             if self._proc is not None and self._proc.poll() is None:
                 return self._proc, self._stdout_buf, self._stderr_buf, self._stderr_thread
-            stale_proc, stale_err = self._clear_proc_locked()
+            stale_proc, stale_err, stale_wd = self._clear_proc_locked()
             resume_id = self._conversation_id or self._resume_id
             continue_last = (not resume_id) and self._continue_last
-        _reap(stale_proc, stale_err)
+        _reap(stale_proc, stale_err, stale_wd)
         argv = self.build_argv(resume_id=resume_id, continue_last=continue_last)
         try:
-            proc = self._popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               cwd=self.cwd, shell=False, start_new_session=True, env=_child_env())
+            proc = self._spawn_process(argv)
         except OSError as err:
             raise AgentCommandError(f"failed to launch {argv[0]}: {err}") from None
+        wd = _start_pgid_watchdog(proc.pid) if isinstance(proc, subprocess.Popen) else None
         buf, err_buf = bytearray(), deque(maxlen=64)
-        err_t = threading.Thread(target=_drain_stderr, args=(proc, err_buf), name="agy-stderr-drain", daemon=True)
+        err_t = threading.Thread(target=_drain_stderr, args=(proc, err_buf, self._on_stderr_eof), name="agy-stderr-drain", daemon=True)
         err_t.start()
         with self._proc_lock:
-            self._proc, self._stdout_buf, self._stderr_buf, self._stderr_thread = proc, buf, err_buf, err_t
+            self._proc, self._stdout_buf, self._stderr_buf, self._stderr_thread, self._watchdog = proc, buf, err_buf, err_t, wd
         return proc, buf, err_buf, err_t
     def _reap_and_detach(self, proc: Any, err_t: threading.Thread | None, *, last_error: str = "") -> AgySessionInfo:
-        _reap(proc, err_t)
         with self._proc_lock:
+            wd = self._watchdog if self._proc is proc else None
             if self._proc is proc:
                 self._clear_proc_locked()
+        _reap(proc, err_t, wd)
+        with self._proc_lock:
             return self._finish_locked(last_error=last_error)
     def start(self) -> int | None:
         with self._turn_lock:
@@ -265,23 +382,29 @@ class AgySession:
         with self._proc_lock:
             if self._turn_cancel is not None:
                 self._turn_cancel.set()
-            proc, err_t, active = self._proc, self._stderr_thread, self._turn_active
+            proc, err_t, wd, active = self._proc, self._stderr_thread, self._watchdog, self._turn_active
             snap = self._finish_locked() if (not active and proc is not None and self._clear_proc_locked()) else None
         if proc is not None:
-            _stop_process_group(proc) if active else _reap(proc, err_t)
+            _stop_process_group(proc) if active else _reap(proc, err_t, wd)
         if snap is not None:
             _emit(self._on_state, None, snap)
     def _teardown(self, *, clear_meta: bool) -> None:
         self.cancel()
         with self._turn_lock:
             with self._proc_lock:
-                proc, err_t = self._clear_proc_locked()
+                proc, err_t, wd = self._clear_proc_locked()
                 if clear_meta:
                     self._conversation_id = self._resume_id = None
                     self._continue_last, self._num_turns, self._needs_initial_system_prompt = False, 0, True
                     self._announced_cids.clear()
                 snap = self._finish_locked()
-            _reap(proc, err_t)
+            _reap(proc, err_t, wd)
+            if not clear_meta and self._spawner_q is not None:
+                q, t = self._spawner_q, self._spawner_thread
+                self._spawner_q = self._spawner_thread = None
+                q.put(None)
+                if t is not None:
+                    t.join(timeout=0.5)
         if clear_meta:
             _emit(self._on_state, None, snap)
     def reset(self) -> None:
@@ -385,7 +508,10 @@ class AgySession:
                     epoch += 1
                     with self._proc_lock:
                         if act.is_active:
-                            (self._active_subagents if act.is_subagent else self._active_tools)[act.step_index] = act.subagent_name if act.is_subagent else act.label
+                            if act.is_subagent:
+                                self._active_subagents[act.step_index] = act.subagent_names or (act.subagent_name or "subagent",)
+                            else:
+                                self._active_tools[act.step_index] = act.label
                             self._state = "tool"
                         else:
                             self._active_tools.pop(act.step_index, None)
@@ -393,8 +519,9 @@ class AgySession:
                             self._state = "tool" if (self._active_tools or self._active_subagents) else ("streaming" if saw_delta else "thinking")
                         snap = self._snapshot_locked()
                     _emit(self._on_state, on_state, snap)
-                    if act.is_active and (act.step_index, act.state) not in seen_act:
-                        seen_act.add((act.step_index, act.state))
+                    act_key = (act.step_index, act.state, act.label)
+                    if act.is_active and act_key not in seen_act:
+                        seen_act.add(act_key)
                         if not is_cancelled():
                             _emit(self._on_activity, on_activity, act)
                     return False, ""

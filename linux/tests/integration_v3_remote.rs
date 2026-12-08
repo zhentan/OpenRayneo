@@ -27,12 +27,14 @@ const STRIP_ENV: &[&str] = &[
     "OPENRAYNEO_SUPERVISOR_CMD", "OPENRAYNEO_VOICE_AGENT", "OPENRAYNEO_URL", "OPENRAYNEO_NOTIFY_MODE", "OPENRAYNEO_NOTIFY_DURATION_MS",
 ];
 
-const AGY_STUB_PY: &str = r#"import json, os, queue, sys, threading, time
+const AGY_STUB_PY: &str = r#"import json, os, queue, subprocess, sys, threading, time
 from pathlib import Path
-q = queue.Queue()
+q, no_eof = queue.Queue(), os.environ.get("V3_NO_EOF_EXIT") == "1"
 def _rd():
     while True:
-        if not (ln := sys.stdin.buffer.readline()): os._exit(0)
+        if not (ln := sys.stdin.buffer.readline()):
+            if no_eof: return
+            os._exit(0)
         q.put(ln.decode("utf-8", "replace"))
 threading.Thread(target=_rd, daemon=True).start()
 plan, logp = json.loads(Path(os.environ["V3_PLAN"]).read_text("utf-8")), Path(os.environ["V3_LOG"])
@@ -44,7 +46,10 @@ while True:
     idx = sum(1 for l in logp.read_text("utf-8").splitlines() if l.strip() and json.loads(l).get("k") == "turn")
     rec({"k": "turn", "pid": os.getpid(), "turn": idx, "content": json.loads(raw).get("message", {}).get("content", "")})
     for ev in plan["turns"][min(idx, len(plan["turns"]) - 1)].get("events", []):
-        if gate := ev.get("_wait"):
+        if ev.get("_spawn_worker"):
+            subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif gate := ev.get("_wait"):
             if sig := ev.get("_sig"): t = Path(sig + ".tmp"); t.write_text(str(os.getpid()), "utf-8"); os.replace(t, sig)
             while not Path(gate).exists(): time.sleep(0.01)
         else: sys.stdout.write(json.dumps(ev) + "\n"); sys.stdout.flush()
@@ -247,9 +252,9 @@ fn ev_init(cid: &str) -> Value { json!({"event": "init", "init": {"conversation_
 fn ev_delta(i: u64, t: &str) -> Value { json!({"event": "step_update", "step_update": {"step_index": i, "step_type": "agent_response", "text_delta": t}}) }
 fn ev_res(r: &str) -> Value { json!({"event": "result", "result": {"status": "SUCCESS", "response": r}}) }
 fn ev_tool(i: u64, name: &str, st: &str, cmd: Option<&str>) -> Value {
-    let mut u = json!({"step_index": i, "step_type": "tool_call", "tool_name": name, "status": st});
-    if let Some(c) = cmd { u["tool_args"] = json!({"command": c}); }
-    json!({"event": "step_update", "step_update": u})
+    let mut info = json!({"name": name});
+    if let Some(c) = cmd { info["parameters"] = json!({"CommandLine": c}); }
+    json!({"event": "step_update", "step_update": {"step_index": i, "step_type": "tool_call", "tool_info": info, "status": st}})
 }
 
 fn spawn_hud_prompt_responder(transport: Arc<FakeTransport>) -> tokio::task::JoinHandle<()> {
@@ -317,11 +322,11 @@ async fn stop_voice_driver(mut run: VoiceRun) {
 async fn v3_warm_multiturn_streaming_and_workspace_propagation() {
     let (h, env) = (V3Harness::start("v3-tok-1").await, TempEnv::new("PlanWork"));
     let (gate, tool_sig) = (env.root.join("t1.gate"), env.root.join("t1.sig"));
-    let sub = |st: &str| json!({"event": "step_update", "step_update": {"step_index": 2, "step_type": "subagent", "subagent_info": {"name": "reviewer"}, "status": st}});
+    let sub = |st: &str| json!({"event": "step_update", "step_update": {"step_index": 2, "step_type": "subagent", "subagent_info": {"subagents": [{"name": "reviewer", "status": st}]}, "status": st}});
     let plan = json!({"turns": [
-        {"events": [ev_init("cid-v3-1"), ev_delta(0, "ab  "), ev_tool(1, "run_command", "running", Some("cargo test")), sub("running"),
-                    {"_wait": gate.to_string_lossy(), "_sig": tool_sig.to_string_lossy()}, sub("done"), ev_tool(1, "run_command", "done", None), ev_delta(3, "cd"), ev_res("cd")]},
-        {"events": [ev_delta(0, "x"), ev_tool(1, "read_file", "running", None), ev_tool(1, "read_file", "done", None), ev_delta(2, "x\ny"), ev_res("x\ny")]}
+        {"events": [ev_init("cid-v3-1"), ev_delta(0, "ab  "), ev_tool(1, "run_command", "running", Some("cargo test")), sub("RUNNING"),
+                    {"_wait": gate.to_string_lossy(), "_sig": tool_sig.to_string_lossy()}, sub("COMPLETED"), ev_tool(1, "run_command", "done", None), ev_delta(3, "cd"), ev_res("ab\ncd")]},
+        {"events": [ev_delta(0, "x"), ev_tool(1, "read_file", "running", None), ev_tool(1, "read_file", "done", None), ev_delta(2, "x\ny"), ev_res("x\nx\ny")]}
     ]});
     let run = launch_voice_driver(&env, &h, DriverSpec {
         with_xdg_rt: true, extra_argv: &["--mode", "plan", "--project", "custom-proj", "--agy-model", "custom-llm"],
@@ -459,34 +464,35 @@ async fn v3_meta_commands_and_bye_http_contract() {
 async fn v3_hybrid_hud_liveness_hook_delivery_and_cache_fallback() {
     let (h, env) = (V3Harness::start("v3-tok-3").await, TempEnv::new("VoiceProj"));
     let responder = spawn_hud_prompt_responder(h.transport.clone());
-    let (notify_py, hud_py) = (glue_dir().join("rayneo_notify.py"), glue_dir().join("rayneo_hud.py"));
+    let (notify_py, hud_py, gate, sig) = (glue_dir().join("rayneo_notify.py"), glue_dir().join("rayneo_hud.py"), env.root.join("hud.gate"), env.root.join("hud.sig"));
     let run = launch_voice_driver(&env, &h, DriverSpec {
-        with_xdg_rt: true, extra_argv: &[], transcripts: vec!["hi", "bye"],
-        plan: json!({"turns": [{"events": [ev_init("cid-hud-1"), ev_res("ok")]}]}),
+        with_xdg_rt: true, extra_argv: &[], transcripts: vec!["run tests", "status"],
+        plan: json!({"turns": [{"events": [ev_init("cid-hud-1"), ev_tool(1, "run_command", "running", Some("cargo test")), {"_wait": gate.to_string_lossy(), "_sig": sig.to_string_lossy()}, ev_tool(1, "run_command", "done", None), ev_res("ok")]}]}),
         extra_cfg: json!({}), extra_env: &[], reg_file: None,
     }).await;
-
+    let state_path = env.rt.join("openrayneo-remote.json");
     h.emit_wake();
-    let sid1 = wait_reply_done(&h, 1).await;
-    h.emit_next_round(&sid1);
-    wait_until(Duration::from_secs(8), || (h.coordinator.state() == SessionState::Idle).then_some(())).await.expect("Idle");
+    let stub_pid = wait_until(Duration::from_secs(8), || {
+        let p = std::fs::read_to_string(&sig).ok()?.trim().parse::<u32>().ok()?;
+        (serde_json::from_str::<Value>(&std::fs::read_to_string(&state_path).ok()?).ok()?["state"] == json!("tool")).then_some(p)
+    }).await.expect("tool state active");
+    // Live "status" overlay wake while tool is running reports active tool WITHOUT killing agy!
+    h.emit_wake();
+    let sid_st = wait_reply_done(&h, 1).await;
+    let st_txt: String = reply_chunks(&h.decode_sent_frames(), &sid_st).into_iter().map(|(t, _)| t).collect();
+    assert!(st_txt.contains("Status: tool") && st_txt.contains("cargo test") && proc_live_identity(stub_pid).is_some(), "live status: {st_txt}");
 
     let run_hook = |suppress: bool, payload: &'static str| {
         let mut cmd = env.uv_python(&h.base_url(), &h.token, true);
         cmd.arg(&notify_py).args(["--hook", "antigravity"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if suppress { cmd.env("OPENRAYNEO_VOICE_AGENT", "1"); }
-        tokio::task::spawn_blocking(move || {
-            let mut c = cmd.spawn().expect("notify");
-            c.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
-            c.wait_with_output().expect("notify out")
-        })
+        tokio::task::spawn_blocking(move || { let mut c = cmd.spawn().expect("notify"); c.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap(); c.wait_with_output().expect("notify out") })
     };
     let sup = run_hook(true, r#"{"workspacePaths":["/tmp/DeskSupp"],"lastUserInput":"skip"}"#).await.unwrap();
     assert!(sup.status.success() && String::from_utf8_lossy(&sup.stdout) == "{}");
     tokio::time::sleep(Duration::from_millis(120)).await;
     let hooks_path = env.rt.join("openrayneo-hooks.json");
     assert!(!hooks_path.exists() && !h.decode_sent_frames().iter().any(|m| m.protocol_id == PROTO_NOTIFICATION || m.protocol_id == PROTO_PROMPT));
-
     let ok = run_hook(false, r#"{"workspacePaths":["/tmp/DeskProj"],"lastUserInput":"build green"}"#).await.unwrap();
     assert!(ok.status.success() && String::from_utf8_lossy(&ok.stdout) == "{}");
     wait_until(Duration::from_secs(8), || {
@@ -495,25 +501,26 @@ async fn v3_hybrid_hud_liveness_hook_delivery_and_cache_fallback() {
         (frame && hooks["entries"].as_array()?.iter().any(|e| e["agent"] == "agy" && e["project"] == "DeskProj")).then_some(())
     }).await.expect("detached hook delivery + canonical agy");
 
-    let state_path = env.rt.join("openrayneo-remote.json");
-    let live_bytes = std::fs::read(&state_path).expect("live state");
     let spawn_hud = |e: &TempEnv, with_rt: bool| {
         let mut c = e.uv_python(&h.base_url(), &h.token, with_rt);
-        c.arg(&hud_py).args(["--watch-agents", "--interval", "0.15", "--supervisor-cmd", &TempEnv::empty_sup()])
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        c.arg(&hud_py).args(["--watch-agents", "--interval", "0.15", "--supervisor-cmd", &TempEnv::empty_sup()]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         ChildGuard::spawn(c, None)
     };
     let cap_frames = || -> Vec<(String, String)> {
         h.decode_sent_frames().into_iter().filter(|m| m.protocol_id == PROTO_CAPTIONS && m.message_type == Some(CAPTIONS_TYPE_TEXT))
             .filter_map(|m| { let j = m.json?; Some((j["sid"].as_str()?.into(), j["content"]["source_transcript"].as_str()?.into())) }).collect()
     };
-
+    // Open --watch-agents WHILE agy is actively running cargo test (takes over 0x13 WITHOUT cancelling agy!).
     let mut hud = spawn_hud(&env, true);
     let (hud_sid, idx_a) = wait_until(Duration::from_secs(8), || {
         let fs = cap_frames(); let (sid, txt) = fs.last()?;
-        (txt.contains("VoiceProj") && txt.contains("voice") && txt.contains("DeskProj") && txt.contains("agy"))
+        (txt.contains("VoiceProj") && txt.contains("voice") && txt.contains("cargo test") && txt.contains("DeskProj") && txt.contains("agy"))
             .then(|| { assert_5x20(txt, false); (sid.clone(), fs.len()) })
-    }).await.expect("Frame A");
+    }).await.expect("Frame A live tool + desk");
+    assert!(proc_live_identity(stub_pid).is_some() && read_json(&state_path)["state"] == json!("tool"));
+    std::fs::write(&gate, "go").expect("release hud gate");
+    wait_until(Duration::from_secs(8), || (read_json(&state_path)["state"] == json!("idle")).then_some(())).await.expect("background agy finished idle");
+    let live_bytes = std::fs::read(&state_path).expect("live state");
     let mut zombie = Command::new("sh").args(["-c", "exit 0"]).spawn().expect("zombie");
     let zpid = zombie.id();
     let (zboot, zticks) = wait_until(Duration::from_secs(4), || { let (b, st, t) = proc_stat_raw(zpid)?; (st == "Z").then_some((b, t)) }).await.expect("Z");
@@ -551,11 +558,12 @@ async fn assert_sigkill_zero_survivors(h: &V3Harness, tag: &str, pre_reg_pause: 
     let (reg, marker, gate) = (env.root.join("reg.txt"), env.root.join("marker.sig"), env.root.join("never.gate"));
     std::fs::write(&reg, "").expect("empty reg");
     let plan = if pre_reg_pause { json!({"turns": [{"events": []}]}) } else {
-        json!({"turns": [{"events": [ev_init("cid-4b"), ev_tool(0, "run_command", "running", Some("sleep 60")), {"_wait": gate.to_string_lossy(), "_sig": marker.to_string_lossy()}]}]})
+        json!({"turns": [{"events": [ev_init("cid-4b"), ev_tool(0, "run_command", "running", Some("sleep 60")), {"_spawn_worker": true}, {"_wait": gate.to_string_lossy(), "_sig": marker.to_string_lossy()}]}]})
     };
     let mut extra = json!({"reg_file": reg.to_string_lossy(), "pause_before_reg": pre_reg_pause});
     if pre_reg_pause { extra["spawned_marker"] = json!(marker.to_string_lossy()); }
-    let mut drv = launch_voice_driver(&env, h, DriverSpec { with_xdg_rt: true, extra_argv: &[], transcripts: vec!["go"], plan, extra_cfg: extra, extra_env: &[("OPENRAYNEO_TEST_RUN_ID", &run_id)], reg_file: Some(reg.clone()) }).await;
+    let env_4b: Vec<(&str, &str)> = if pre_reg_pause { vec![("OPENRAYNEO_TEST_RUN_ID", &run_id)] } else { vec![("OPENRAYNEO_TEST_RUN_ID", &run_id), ("V3_NO_EOF_EXIT", "1")] };
+    let mut drv = launch_voice_driver(&env, h, DriverSpec { with_xdg_rt: true, extra_argv: &[], transcripts: vec!["go"], plan, extra_cfg: extra, extra_env: &env_4b, reg_file: Some(reg.clone()) }).await;
     h.emit_wake();
     wait_until(Duration::from_secs(8), || {
         if !marker.exists() { return None; }
@@ -563,8 +571,9 @@ async fn assert_sigkill_zero_survivors(h: &V3Harness, tag: &str, pre_reg_pause: 
         (serde_json::from_str::<Value>(&std::fs::read_to_string(env.rt.join("openrayneo-remote.json")).ok()?).ok()?["state"] == json!("tool")).then_some(())
     }).await.expect("marker not reached");
     assert_eq!(std::fs::read_to_string(&reg).unwrap().trim().is_empty(), pre_reg_pause, "reg_file emptiness mismatch");
-    let live = wait_until(Duration::from_secs(4), || { let p = scan_proc_run_id(&run_id, true); (!p.is_empty()).then_some(p) }).await.expect("positive /proc control");
-    assert!(!live.is_empty());
+    let min_live = if pre_reg_pause { 1 } else { 2 }; // 4b requires BOTH stub AND SIGTERM-ignoring grandchild worker!
+    let live = wait_until(Duration::from_secs(4), || { let p = scan_proc_run_id(&run_id, true); (p.len() >= min_live).then_some(p) }).await.expect("positive /proc control");
+    assert!(live.len() >= min_live);
     let t0 = Instant::now();
     drv.child.sigkill_group();
     assert!(wait_until(Duration::from_secs(2), || scan_proc_run_id(&run_id, false).is_empty().then_some(())).await.is_some(),

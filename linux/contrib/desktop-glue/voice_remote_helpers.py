@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable, Literal, Mapping
 
 from agy_session import AGY_MODES, DEFAULT_AGY_MODE, DEFAULT_AGY_TIMEOUT_S
+from rayneo_dictate import BRIDGE_ERRORS, BridgeClient, BridgeHTTPError, CrownPoller, POLL_INTERVAL_S
 from voice_agent_responder import (
     AGENT_PRESETS, DEFAULT_AGENT_TIMEOUT_S, DEFAULT_HUD_SYSTEM_PROMPT,
     MAX_REPLY_CHARS, THINKING_TEXT, clip_reply, resolve_agent_argv,
@@ -24,17 +25,202 @@ DEFAULT_STREAM_INTERVAL_S, DEFAULT_MAX_STATUS_LINES, _GIT_TIMEOUT_S = 0.30, 8, 0
 __all__ = [
     "BACKENDS", "DEFAULT_MAX_STATUS_LINES", "DEFAULT_STREAM_INTERVAL_S",
     "META_CANCEL_PHRASES", "META_RESET_PHRASES", "META_STATUS_PHRASES",
-    "PostOutcome", "AppendStreamSender", "build_voice_parser", "call_factory",
-    "classify_meta_command", "detect_git_repo_branch", "format_status_reply",
-    "invoke_responder", "resolve_backend", "resolve_cwd", "validate_voice_args",
+    "PostOutcome", "AppendStreamSender", "VoiceBridgeClient", "build_cli_io",
+    "build_voice_parser", "call_factory", "captions_active", "capture_and_transcribe",
+    "capture_pcm", "classify_meta_command", "close_optional", "detect_git_repo_branch",
+    "echo_native_asr", "exit_native_safe", "format_status_reply", "invoke_responder",
+    "post_reply_outcome", "resolve_backend", "resolve_cwd", "run_voice_loop",
+    "stop_native_safe", "transcribe_pcm", "validate_voice_args",
 ]
+
+
+class VoiceBridgeClient(BridgeClient):
+    """Loopback-only bridge client with v2 ``0x0d`` ASR echo, streaming reply, exit, and captions status."""
+
+    def post_native_asr(self, wake_id: str, text: str, final: bool = True) -> dict:
+        return self._request("POST", "/v1/assistant/native/asr", {"wakeID": wake_id, "text": text, "final": bool(final)})
+
+    def post_native_reply(self, wake_id: str, text: str, query: str = "", final: bool = True) -> dict:
+        body: dict = {"wakeID": wake_id, "text": text, "query": query}
+        if not final:
+            body["final"] = False
+        return self._request("POST", "/v1/assistant/native/reply", body)
+
+    def exit_native(self, wake_id: str | None = None) -> dict:
+        return self._request("POST", "/v1/assistant/native/exit", {"wakeID": wake_id} if wake_id else {})
+
+    def get_captions(self) -> dict:
+        return self._request("GET", "/v1/captions")
+
+
+def capture_pcm(recorder, stop_event: threading.Event) -> bytes:
+    return recorder(stop_event) if callable(recorder) else recorder.record(stop_event)
+
+
+def transcribe_pcm(transcriber, pcm: bytes) -> str:
+    return (transcriber(pcm) if callable(transcriber) else transcriber.transcribe(pcm)) or ""
+
+
+def close_optional(obj: object) -> None:
+    if callable(close_fn := getattr(obj, "close", None)):
+        close_fn()
+
+
+def captions_active(client: object) -> bool:
+    """Return True when ``GET /v1/captions`` reports an active or starting ``0x13`` session."""
+    if not callable(fn := getattr(client, "get_captions", None)):
+        return False
+    try:
+        cap = fn()
+    except BRIDGE_ERRORS:
+        return False
+    return isinstance(cap, dict) and (bool(cap.get("active")) or cap.get("phase") in ("starting", "active"))
+
+
+def stop_native_safe(client: object, wake_id: str, log_fn: Callable[[str], None]) -> None:
+    try:
+        client.stop_native_assistant(wake_id)
+    except BRIDGE_ERRORS as error:
+        log_fn(f"stop native capture failed: {error}")
+
+
+def exit_native_safe(client: object, wake_id: str | None, log_fn: Callable[[str], None]) -> None:
+    if not callable(exit_fn := getattr(client, "exit_native", None)):
+        return
+    try:
+        exit_fn(wake_id)
+    except BRIDGE_ERRORS as error:
+        if not (isinstance(error, BridgeHTTPError) and error.status == 409):
+            log_fn(f"exit native failed: {error}")
+
+
+def post_reply_outcome(
+    client: object, wake_id: str, text: str, query: str, cancel_event: threading.Event,
+    *, final: bool = True, suppressed: threading.Event | None = None, log_fn: Callable[[str], None],
+) -> PostOutcome:
+    if cancel_event.is_set() or (suppressed is not None and suppressed.is_set()):
+        return "rejected"
+    try:
+        (client.post_native_reply(wake_id, text, query) if final
+         else client.post_native_reply(wake_id, text, query, final=False))
+        return "ok"
+    except BridgeHTTPError as error:
+        log_fn(f"turn {wake_id} superseded before reply; skipping overwrite" if error.status == 409
+               else f"post reply failed: {error}")
+        return "rejected" if 400 <= error.status < 500 else "unknown"
+    except BRIDGE_ERRORS as error:
+        log_fn(f"post reply failed: {error}")
+        return "unknown"
+
+
+def capture_and_transcribe(
+    client: object, recorder, transcriber, wake_id: str, stop_event: threading.Event,
+    cancel_event: threading.Event, post_error: Callable[..., None], log_fn: Callable[[str], None],
+) -> tuple[str | None, bool]:
+    pcm = b""
+    for stage, fn in (("recorder", lambda: capture_pcm(recorder, stop_event)),
+                      ("transcription", lambda: transcribe_pcm(transcriber, pcm).strip())):
+        try:
+            val = fn()
+        except Exception as error:
+            log_fn(f"{stage} failed for {wake_id}: {error}")
+            stop_native_safe(client, wake_id, log_fn)
+            post_error(wake_id, f"{stage} failed: {error or type(error).__name__}", "", cancel_event)
+            return None, True
+        if cancel_event.is_set():
+            return None, False
+        if stage == "recorder":
+            pcm = val
+        else:
+            return val, False
+    return None, False
+
+
+def build_cli_io(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, *,
+    validate_url: Callable[[str], str], read_token: Callable[[], str],
+    client_cls, transcriber_cls, recorder_cls,
+    client_factory=None, transcriber_factory=None, recorder_factory=None,
+) -> tuple[object, object, object, object]:
+    """Construct validated bridge client, transcriber, and wake/follow-up recorders for CLI startup."""
+    try:
+        validate_url(args.base_url)
+        token = read_token()
+        client = client_cls(args.base_url, token) if client_factory is None else call_factory(client_factory, args.base_url, token)
+    except ValueError as error:
+        parser.error(str(error))
+    transcriber = (transcriber_cls(args.model, args.device, args.compute_type, args.whisper_language or None)
+                   if transcriber_factory is None else call_factory(transcriber_factory, args))
+    if not args.no_preload and callable(getattr(transcriber, "preload", None)):
+        transcriber.preload()
+    if recorder_factory is None:
+        recorder = recorder_cls(silence_s=args.silence_s, no_speech_s=args.no_speech_s if args.no_speech_s > 0 else None, max_s=float(args.native_duration))
+        follow_up = recorder_cls(silence_s=args.silence_s, no_speech_s=None, max_s=float(args.native_duration))
+    else:
+        rec_val = call_factory(recorder_factory, args)
+        recorder, follow_up = rec_val if isinstance(rec_val, tuple) and len(rec_val) == 2 else (rec_val, rec_val)
+    return client, transcriber, recorder, follow_up
+
+
+def echo_native_asr(
+    client: object, wake_id: str, transcript: str, cancel_event: threading.Event,
+    post_error: Callable[..., None], log_fn: Callable[[str], None],
+) -> bool:
+    stop_native_safe(client, wake_id, log_fn)
+    try:
+        client.post_native_asr(wake_id, transcript, final=True)
+    except BridgeHTTPError as error:
+        if error.status == 409:
+            log_fn(f"turn {wake_id} superseded before ASR echo")
+        else:
+            log_fn(f"post ASR failed: {error}")
+            post_error(wake_id, f"ASR failed: {error}", "" if error.status == 413 else transcript, cancel_event)
+        return False
+    except BRIDGE_ERRORS as error:
+        log_fn(f"post ASR failed: {error}")
+        post_error(wake_id, f"ASR failed: {error}", transcript, cancel_event)
+        return False
+    return not cancel_event.is_set()
+
+
+def run_voice_loop(
+    agent, client: VoiceBridgeClient, stop_event: threading.Event | None = None,
+    interval_s: float = POLL_INTERVAL_S, on_ready: Callable[[], None] | None = None,
+    log_fn: Callable[[str], None] = lambda _m: None,
+) -> None:
+    """Poll ``GET /v1/assistant/native`` every ``interval_s`` until ``stop_event``."""
+    interval = float(interval_s)
+    if not math.isfinite(interval) or interval <= 0:
+        raise ValueError("interval_s must be finite and positive")
+    stop = stop_event if stop_event is not None else threading.Event()
+    def on_wake(event: dict) -> bool:
+        try:
+            return agent.start_turn(event)
+        except BRIDGE_ERRORS as error:
+            log_fn(f"voice start failed: {error}")
+            return False
+    poller, ready_fired = CrownPoller(client, on_wake, on_exit=agent.on_exit), False
+    while not stop.is_set():
+        try:
+            snapshot = poller.poll_once()
+        except BRIDGE_ERRORS:
+            pass
+        else:
+            agent.sync_snapshot(snapshot)
+            if not ready_fired:
+                ready_fired = True
+                if on_ready is not None:
+                    on_ready()
+        stop.wait(interval)
 
 
 def _normalize_phrase(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", "", (text or "").lower()).strip())
 
 def classify_meta_command(text: str) -> str | None:
-    """Classify a standalone spoken voice-remote meta-command, or ``None``."""
+    """Classify a standalone spoken voice-remote meta-command, or ``None`` (slash commands pass through)."""
+    if (text or "").lstrip().startswith("/"):
+        return None
     norm = _normalize_phrase(text)
     if norm in META_RESET_PHRASES:
         return "reset"
@@ -153,7 +339,6 @@ def build_voice_parser(
 ) -> argparse.ArgumentParser:
     """Construct the CLI argument parser for ``rayneo_voice_agent.py``."""
     active = os.environ if env is None else env
-    default_mode = (active.get("OPENRAYNEO_AGY_MODE") or DEFAULT_AGY_MODE).strip() or DEFAULT_AGY_MODE
     parser = argparse.ArgumentParser(
         prog="rayneo_voice_agent.py",
         description="RayNeo iO two-way 0x0d voice agent loop (Whisper ASR -> streaming coding agent -> reply).",
@@ -162,15 +347,13 @@ def build_voice_parser(
     parser.add_argument("--base-url", default=active.get("OPENRAYNEO_PRIMARY_URL", default_base_url))
     parser.add_argument("--preset", choices=tuple(AGENT_PRESETS), default="agy")
     parser.add_argument("--backend", choices=BACKENDS, default="auto")
-    parser.add_argument("--mode", choices=AGY_MODES, default=default_mode)
-    parser.add_argument("--agy-model", "--agent-model", dest="agy_model",
-                        default=(active.get("OPENRAYNEO_AGY_MODEL") or "").strip() or None)
+    parser.add_argument("--mode", choices=AGY_MODES, default=None)
+    parser.add_argument("--agy-model", "--agent-model", dest="agy_model", default=None)
     parser.add_argument("--continue", dest="continue_last", action="store_true")
     parser.add_argument("--next-round-mode", choices=("follow-up", "hold", "dismiss"), default="follow-up")
     for flag, default in (
         ("--agent-cmd", None), ("--cwd", None), ("--project", None), ("--resume", None),
-        ("--agy-cmd", (active.get("OPENRAYNEO_AGY_CMD") or "").strip() or "agy"),
-        ("--state-file", None), ("--system-prompt", DEFAULT_HUD_SYSTEM_PROMPT),
+        ("--agy-cmd", None), ("--state-file", None), ("--system-prompt", DEFAULT_HUD_SYSTEM_PROMPT),
         ("--model", "large-v3-turbo"), ("--device", "cuda"),
         ("--compute-type", "float16"), ("--whisper-language", "en"),
     ):
@@ -186,12 +369,30 @@ def build_voice_parser(
         parser.add_argument(flag, action="store_true")
     return parser
 
-def validate_voice_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> tuple[str, float, str, list[str]]:
+def validate_voice_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, env: Mapping[str, str] | None = None,
+) -> tuple[str, float, str, list[str]]:
     """Validate CLI flags before any HTTP call or subprocess spawn; returns ``(backend, timeout_s, cwd, agent_argv)``."""
+    active = os.environ if env is None else env
     try:
         backend = resolve_backend(args.backend, args.preset, args.agent_cmd)
     except ValueError as error:
         parser.error(str(error))
+    if backend == "oneshot":
+        bad_flags = [flag for flag, explicit in (
+            ("--cwd", args.cwd is not None), ("--mode", args.mode is not None),
+            ("--project", args.project is not None), ("--agy-model", args.agy_model is not None),
+            ("--agy-cmd", args.agy_cmd is not None), ("--resume", args.resume is not None),
+            ("--continue", bool(args.continue_last)), ("--state-file", args.state_file is not None),
+        ) if explicit]
+        if bad_flags:
+            parser.error(f"{', '.join(bad_flags)} require --backend agy-stream (not supported with oneshot backend)")
+        args.mode = DEFAULT_AGY_MODE
+        args.agy_cmd = "agy"
+    else:
+        args.mode = args.mode if args.mode is not None else ((active.get("OPENRAYNEO_AGY_MODE") or DEFAULT_AGY_MODE).strip() or DEFAULT_AGY_MODE)
+        args.agy_model = args.agy_model if args.agy_model is not None else ((active.get("OPENRAYNEO_AGY_MODEL") or "").strip() or None)
+        args.agy_cmd = args.agy_cmd if args.agy_cmd is not None else ((active.get("OPENRAYNEO_AGY_CMD") or "").strip() or "agy")
     if args.mode not in AGY_MODES:
         parser.error(f"invalid --mode {args.mode!r}; expected one of {', '.join(AGY_MODES)}")
     if args.resume is not None and not args.resume.strip():
@@ -214,7 +415,7 @@ def validate_voice_args(parser: argparse.ArgumentParser, args: argparse.Namespac
         if not math.isfinite(val) or val < 0:
             parser.error(f"{name} must be finite and non-negative")
 
-    cwd, agent_argv = resolve_cwd(args.cwd), []
+    cwd, agent_argv = (resolve_cwd(args.cwd, active) if backend == "agy-stream" else os.path.abspath(os.getcwd())), []
     if backend == "agy-stream":
         if args.cwd is not None and not args.cwd.strip():
             parser.error("--cwd must not be empty")
@@ -251,12 +452,12 @@ class AppendStreamSender:
         self._cap_reached = self._stream_aborted = self._delivery_uncertain = self._thinking_sent = False
         self._status_count, self._last_status_line = 0, ""
 
-    def _post_non_final(self, text: str) -> bool:
+    def _post_non_final(self, text: str, *, is_answer: bool = False) -> bool:
         outcome = self._post_fn(text, final=False)
         if outcome == "ok":
             return True
         self._stream_aborted = True
-        if outcome != "rejected":
+        if is_answer and outcome != "rejected":
             self._delivery_uncertain = True
         return False
 
@@ -264,7 +465,7 @@ class AppendStreamSender:
         if not self.show_thinking or self._thinking_sent or self._stream_aborted:
             return
         self._thinking_sent = True
-        self._post_non_final(THINKING_TEXT)
+        self._post_non_final(THINKING_TEXT, is_answer=False)
 
     def on_delta(self, accumulated: str) -> None:
         if not self.stream_replies or self._stream_aborted or self._cap_reached:
@@ -277,7 +478,7 @@ class AppendStreamSender:
         if self._last_stream_at and (now - self._last_stream_at) < self._stream_interval_s:
             return
         delta = capped[len(self._emitted_answer) : len(capped) - 1]
-        if delta and self._post_non_final(delta):
+        if delta and self._post_non_final(delta, is_answer=True):
             self._last_stream_at, self._emitted_answer, self._last_status_line = now, self._emitted_answer + delta, ""
 
     def send_status(self, hud_line: str) -> None:
@@ -291,7 +492,7 @@ class AppendStreamSender:
             capped = self._latest_full[: self._stream_cap]
             pending = capped[len(self._emitted_answer) :] if capped.startswith(self._emitted_answer) else ""
             if pending:
-                if not self._post_non_final(pending):
+                if not self._post_non_final(pending, is_answer=True):
                     return
                 self._emitted_answer += pending
             self._cap_reached = True
@@ -300,17 +501,17 @@ class AppendStreamSender:
         if line == self._last_status_line and not pending:
             return
         if pending:
-            if not self._post_non_final(pending):
+            if not self._post_non_final(pending, is_answer=True):
                 return
             self._emitted_answer += pending
         if self._emitted_answer and not self._emitted_answer.endswith("\n"):
-            if not self._post_non_final("\n" + line):
+            if not self._post_non_final("\n" + line, is_answer=False):
                 return
             if len(self._emitted_answer) < self._stream_cap:
                 self._emitted_answer += "\n"
             else:
                 self._cap_reached = True
-        elif not self._post_non_final(line):
+        elif not self._post_non_final(line, is_answer=False):
             return
         self._status_count += 1
         self._last_status_line = line

@@ -122,7 +122,7 @@ class VoiceRemoteHelpersAndSystemdTests(unittest.TestCase):
                        ("reset chat", "reset"), ("start over", "reset"), ("status", "status"),
                        ("agent status", "status"), ("session status", "status"), ("stop", "cancel"), ("Cancel.", "cancel")):
             self.assertEqual(vrh.classify_meta_command(p), exp, p)
-        for non in ("bye", "done", "check git status", "stop the server"):
+        for non in ("bye", "done", "check git status", "stop the server", "/reset", "/status", "/stop", "/cancel", "  /reset"):
             self.assertIsNone(vrh.classify_meta_command(non), non)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -188,6 +188,11 @@ class ProductionCliMatrixAndIsolationTests(unittest.TestCase):
                     ["--cwd", str(root / "missing_dir"), "--no-preload"],
                     ["--base-url", "http://evil.example:8765", "--no-preload"],
                     ["--agy-cmd", "   ", "--no-preload"],
+                    ["--backend", "oneshot", "--preset", "agy", "--cwd", str(cli_ws), "--mode", "plan", "--no-preload"],
+                    ["--preset", "claude", "--cwd", str(cli_ws), "--no-preload"],
+                    ["--backend", "oneshot", "--preset", "agy", "--resume", "c1", "--no-preload"],
+                    ["--backend", "oneshot", "--preset", "agy", "--continue", "--no-preload"],
+                    ["--backend", "oneshot", "--preset", "agy", "--state-file", str(root / "s.json"), "--no-preload"],
                 ):
                     with self.assertRaises(SystemExit) as ctx:
                         va.run_voice_agent_cli(bad)
@@ -278,17 +283,19 @@ class AppendStreamAndFailedPostTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)
             cases = [
-                ("cat_dog", [_ev_init("c1"), _ev_delta(1, "cat"), _ev_tool(2, "read_file"), _ev_delta(3, "dog"), _ev_res("dog")],
+                ("cat_dog", [_ev_init("c1"), _ev_delta(1, "cat"), _ev_tool(2, "read_file"), _ev_delta(3, "dog"), _ev_res("cat\ndog")],
                  "Thinking...\ncat\n[read_file]\ndog", "cat\ndog"),
-                ("x_xy", [_ev_init("c2"), _ev_delta(1, "x"), _ev_tool(2, "read_file"), _ev_delta(3, "x\ny"), _ev_res("x\ny")],
+                ("cat_dog_concat", [_ev_init("c1b"), _ev_delta(1, "cat"), _ev_tool(2, "read_file"), _ev_delta(3, "dog"), _ev_res("catdog")],
+                 "Thinking...\ncat\n[read_file]\ndog", "cat\ndog"),
+                ("x_xy", [_ev_init("c2"), _ev_delta(1, "x"), _ev_tool(2, "read_file"), _ev_delta(3, "x\ny"), _ev_res("x\nx\ny")],
                  "Thinking...\nx\n[read_file]\nx\ny", "x\nx\ny"),
                 ("xx_xx", [_ev_init("c3"), _ev_delta(1, "x"), _ev_tool(2, "read_file"), _ev_delta(3, "x"), _ev_res("x\nx")],
-                 "Thinking...\nx\n[read_file]\nx\nx", "x\nx\nx"),
+                 "Thinking...\nx\n[read_file]\nx", "x\nx"),
                 ("xx_xxz", [_ev_init("c4"), _ev_delta(1, "x"), _ev_tool(2, "read_file"), _ev_delta(3, "x"), _ev_res("x\nx\nz")],
-                 "Thinking...\nx\n[read_file]\nx\nx\nz", "x\nx\nx\nz"),
-                ("lead_ws", [_ev_init("c5"), _ev_delta(1, "  x"), _ev_tool(2, "read_file"), _ev_delta(3, "y"), _ev_res("y")],
+                 "Thinking...\nx\n[read_file]\nx\nz", "x\nx\nz"),
+                ("lead_ws", [_ev_init("c5"), _ev_delta(1, "  x"), _ev_tool(2, "read_file"), _ev_delta(3, "y"), _ev_res("x\ny")],
                  "Thinking...\nx\n[read_file]\ny", "x\ny"),
-                ("trail_ws", [_ev_init("c6"), _ev_delta(1, "ab  "), _ev_tool(2, "read_file"), _ev_delta(3, "cd"), _ev_res("cd")],
+                ("trail_ws", [_ev_init("c6"), _ev_delta(1, "ab  "), _ev_tool(2, "read_file"), _ev_delta(3, "cd"), _ev_res("ab\ncd")],
                  "Thinking...\nab\n[read_file]\ncd", "ab\ncd"),
             ]
             for name, evs, exp_wire, exp_ans in cases:
@@ -299,7 +306,7 @@ class AppendStreamAndFailedPostTests(unittest.TestCase):
 
             # Cap-safe at-limit: "abcdefgh" -> tool -> "z" at max_reply_chars=10 (stream_cap=7): zero "h" moved past tool!
             chunks, last_reply, hist = self._run_stub_turn(
-                p, [_ev_init("c7"), _ev_delta(1, "abcdefgh"), _ev_tool(2, "tool"), _ev_delta(3, "z"), _ev_res("z")],
+                p, [_ev_init("c7"), _ev_delta(1, "abcdefgh"), _ev_tool(2, "tool"), _ev_delta(3, "z"), _ev_res("abcdefgh\nz")],
                 max_reply_chars=10, name="at_limit",
             )
             self.assertEqual(chunks, [("Thinking...\n", False), ("abcdef", False), ("g", False), ("h\nz", True)])
@@ -307,7 +314,7 @@ class AppendStreamAndFailedPostTests(unittest.TestCase):
 
             # Cap-safe over-limit: "abc def" -> tool -> "ghijkl" at max_reply_chars=10: preserves irrevocable prefix!
             chunks, last_reply, hist = self._run_stub_turn(
-                p, [_ev_init("c8"), _ev_delta(1, "abc def"), _ev_tool(2, "tool"), _ev_delta(3, "ghijkl"), _ev_res("ghijkl")],
+                p, [_ev_init("c8"), _ev_delta(1, "abc def"), _ev_tool(2, "tool"), _ev_delta(3, "ghijkl"), _ev_res("abc def\nghijkl")],
                 max_reply_chars=10, name="over_limit",
             )
             self.assertEqual(chunks, [("Thinking...\n", False), ("abc de", False), ("f", False), ("\n[tool]\n", False), ("...", True)])
@@ -365,6 +372,14 @@ class AppendStreamAndFailedPostTests(unittest.TestCase):
         )
         self.assertEqual((last, hist), ("", []))
 
+        # (v) Failed Thinking... cue (503 / timeout -> "unknown") must NOT suppress final answer or history commit!
+        for err in (rayneo_dictate.BridgeHTTPError(503, {}), OSError("timeout on thinking")):
+            wire, last, hist = _run_case(
+                lambda w, t, f, e=err: (_ for _ in ()).throw(e) if (t == va.THINKING_TEXT and not f) else w.append((t, f)),
+                r_cat,
+            )
+            self.assertEqual((wire, last, hist), ([("cat", True)], "cat", [("q", "cat")]))
+
 
 class AtomicStateRaceCancelAndLifetimesTests(unittest.TestCase):
     def test_live_state_tool_subagent_atomic_lock_race_and_busy_cancel_status(self):
@@ -383,27 +398,41 @@ class AtomicStateRaceCancelAndLifetimesTests(unittest.TestCase):
             ]}]}
             sess, _, log_p = _make_session(root, plan, "tool", cwd=repo, mode="plan", timeout_s=8.0)
             tracker = rs.RemoteStateTracker(path=state_path, cwd=str(repo), mode="plan")
-            tx = iter(["run tests", "status"])
-            agent = va.VoiceAgent(StreamVoiceClient(), lambda _s: _PCM, lambda _p: next(tx), sess, state_tracker=tracker,
+            tx, cap_state = iter(["run tests", "status", "stop"]), [{"active": True, "phase": "active"}]
+            client = StreamVoiceClient()
+            client.get_captions = lambda: cap_state[0]
+            agent = va.VoiceAgent(client, lambda _s: _PCM, lambda _p: next(tx), sess, state_tracker=tracker,
                                   enable_meta_commands=True, cwd=str(repo), mode="plan", show_thinking=True, stream_replies=True)
             try:
                 self.assertTrue(agent.start_turn(event(1, "wake", "w1", rc=1)))
                 self.assertTrue(_wait_for(lambda: entered.exists() and (s := rs.read_remote_state(state_path)) is not None and s.state == "tool" and bool(s.subagents)))
                 self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o600)
-                st = rs.read_remote_state(state_path)
+                st, stub_pid = rs.read_remote_state(state_path), int(entered.read_text(encoding="utf-8").strip())
                 self.assertEqual((st.pid, st.conversation_id, st.state, st.subagents), (os.getpid(), "cid-tool-1", "tool", ("verifier",)))
                 self.assertEqual((st.boot_id, st.start_ticks), rs.process_identity(os.getpid()))
                 self.assertIn("run_command: cargo test", st.active_tool)
 
-                # Busy wake cancels active tool (stub dies, cid preserved) -> spoken "status" makes zero LLM calls.
-                self.assertFalse(agent.start_turn(event(2, "wake", "w2", rc=1)))
-                self.assertTrue(_wait_dead(int(entered.read_text(encoding="utf-8").strip())))
-                agent.wait(4.0)
+                # Captions takeover (0x13 --watch-agents) detaches 0x0d WITHOUT killing agy, even if HUD later closes!
+                agent.sync_snapshot({"active": False, "wakeID": None})
+                cap_state[0] = {"active": False, "phase": "idle"}
+                agent.sync_snapshot({"active": False, "wakeID": None})
+                os.kill(stub_pid, 0)
+                self.assertTrue(agent.busy and rs.read_remote_state(state_path).state == "tool")
+
+                # Overlay wake "status" reports LIVE running tool + subagents WITHOUT killing stub (zero LLM calls).
                 turns_before = len([e for e in _read_jsonl(log_p) if e["kind"] == "turn"])
-                self.assertTrue(agent.start_turn(event(2, "wake", "w2", rc=1))); agent.wait(4.0)
+                self.assertTrue(agent.start_turn(event(2, "wake", "w2", rc=1)))
+                self.assertTrue(_wait_for(lambda: "run_command: cargo test" in agent.last_reply))
+                os.kill(stub_pid, 0)
                 self.assertEqual(len([e for e in _read_jsonl(log_p) if e["kind"] == "turn"]), turns_before)
-                for expected in ("cid-tool-1", "race-repo@feat-x", "plan", "idle"):
+                for expected in ("cid-tool-1", "race-repo@feat-x", "plan", "tool", "run_command: cargo test", "verifier"):
                     self.assertIn(expected, agent.last_reply)
+
+                # Overlay wake "stop" cancels active tool cleanly (stub dies, cid preserved, state -> idle).
+                self.assertTrue(agent.start_turn(event(3, "wake", "w3", rc=1)))
+                self.assertTrue(_wait_dead(stub_pid))
+                agent.wait(4.0)
+                self.assertEqual((agent.last_reply, sess.conversation_id, rs.read_remote_state(state_path).state), ("Cancelled.", "cid-tool-1", "idle"))
             finally:
                 agent.stop(wait=True, timeout=3.0)
 
@@ -509,14 +538,18 @@ class AtomicStateRaceCancelAndLifetimesTests(unittest.TestCase):
             finally:
                 ag_b.stop(wait=True, timeout=3.0)
 
-            # C. --resume / --continue turn 1 sends raw transcript; slash "/plan ..." skips system_prompt on turn 0; reset clears pending continue_last.
+            # C. --resume / --continue raw transcript; slash commands (/plan, /reset, /status, /exit) pass through to agy; reset clears continue_last.
             for label, kw, text_in, exp_flag in (
                 ("res", {"resume_id": "cid-pre"}, "hello resumed", "--resume"),
                 ("cont", {"continue_last": True}, "hello cont", "--continue"),
-                ("slash", {}, "/plan fix auth", None),
+                ("slash_plan", {}, "/plan fix auth", None),
+                ("slash_reset", {}, "/reset", None),
+                ("slash_status", {}, "/status", None),
+                ("slash_exit", {}, "/exit", None),
             ):
                 sess_c, _, log_c = _make_session(root, {"turns": [{"events": [_ev_init(f"cid-{label}"), _ev_res("ok")]}]}, f"c_{label}", **kw)
-                ag_c = va.VoiceAgent(StreamVoiceClient(), lambda _s: _PCM, lambda _p, t=text_in: t, sess_c, system_prompt="SYS_HUD")
+                ag_c = va.VoiceAgent(StreamVoiceClient(), lambda _s: _PCM, lambda _p, t=text_in: t, sess_c,
+                                     system_prompt="SYS_HUD", enable_meta_commands=True, enable_voice_dismiss=True)
                 try:
                     ag_c.start_turn(event(1, "wake", f"wc-{label}", rc=1)); ag_c.wait(4.0)
                     evs_c = _read_jsonl(log_c)
@@ -525,6 +558,13 @@ class AtomicStateRaceCancelAndLifetimesTests(unittest.TestCase):
                         self.assertIn(exp_flag, [e for e in evs_c if e["kind"] == "spawn"][0]["argv"])
                 finally:
                     ag_c.stop(wait=True, timeout=3.0)
+
+            # Local meta-command replies respect --max-reply-chars (including reset and cancel).
+            for cap_n, phrase in ((10, "new chat"), (6, "cancel")):
+                ag_cap = va.VoiceAgent(StreamVoiceClient(), lambda _s: _PCM, lambda _p, s=phrase: s, mock.Mock(),
+                                       max_reply_chars=cap_n, enable_meta_commands=True)
+                ag_cap.start_turn(event(1, "wake", f"wcap-{cap_n}", rc=1)); ag_cap.wait(3.0)
+                self.assertTrue(0 < len(ag_cap.last_reply) <= cap_n, (phrase, ag_cap.last_reply))
 
             sess_r, _, log_r = _make_session(root, {"turns": [{"events": [_ev_init("cid-fresh"), _ev_res("ok")]}]}, "c_rst", continue_last=True)
             tx_r = iter(["reset", "hello"])
