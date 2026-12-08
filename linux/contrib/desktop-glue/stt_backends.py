@@ -11,17 +11,21 @@ refuses HTTP redirects, and never logs or leaks optional API keys.
 from __future__ import annotations
 
 import argparse
+import datetime
 import http.client
 import io
 import json
 import math
 import os
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 import wave
+from pathlib import Path
 from typing import Callable, Mapping
 
 STT_BACKENDS: tuple[str, ...] = ("faster-whisper", "http")
@@ -43,6 +47,7 @@ __all__ = [
     "MIN_PCM_BYTES",
     "STT_BACKENDS",
     "HttpTranscriber",
+    "SavingTranscriber",
     "add_stt_flags",
     "build_stt_opener",
     "build_transcriber",
@@ -308,6 +313,80 @@ def _parse_env_timeout(raw: str) -> tuple[float, str | None]:
     return (val, None) if (math.isfinite(val) and val > 0) else (val, raw)
 
 
+class SavingTranscriber:
+    """Opt-in wrapper saving each transcribed utterance as a ``0600`` WAV + ``manifest.jsonl``."""
+
+    def __init__(
+        self,
+        inner: object,
+        save_dir: str | os.PathLike[str],
+        *,
+        backend: str = "",
+        model: str = "",
+        log_fn: Callable[[str], None] | None = None,
+    ) -> None:
+        self.inner = inner
+        self.save_dir = Path(save_dir).expanduser()
+        self.backend = backend
+        self.model = model
+        self._log = log_fn or _default_log
+        self._lock = threading.Lock()
+        self._seq = 0
+
+    def preload(self):
+        if callable(fn := getattr(self.inner, "preload", None)):
+            return fn()
+        return None
+
+    def close(self) -> None:
+        if callable(fn := getattr(self.inner, "close", None)):
+            fn()
+
+    def transcribe(self, pcm: bytes, rate: int = DEFAULT_SAMPLE_RATE) -> str:
+        t0 = time.monotonic()
+        text = (self.inner(pcm) if callable(self.inner) else self.inner.transcribe(pcm, rate=rate)) or ""
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        even = len(pcm) - (len(pcm) % 2)
+        if even >= MIN_PCM_BYTES:
+            self._record(pcm[:even], rate, text, elapsed_ms)
+        return text
+
+    def _record(self, pcm: bytes, rate: int, transcript: str, elapsed_ms: float) -> None:
+        try:
+            with self._lock:
+                self.save_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(self.save_dir, 0o700)
+                except OSError:
+                    pass
+                self._seq += 1
+                now = datetime.datetime.now(datetime.timezone.utc)
+                stem = f"{now.strftime('%Y%m%d_%H%M%S')}_{now.microsecond // 1000:03d}_{self._seq:03d}"
+                wav_name = f"{stem}.wav"
+                wav_path = self.save_dir / wav_name
+                fd = os.open(wav_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(pcm_to_wav_bytes(pcm, sample_rate=rate))
+                entry = {
+                    "id": stem,
+                    "wav": wav_name,
+                    "created_at": now.isoformat(),
+                    "duration_s": round(len(pcm) / 2 / rate, 3),
+                    "sample_rate": rate,
+                    "stt_backend": self.backend,
+                    "stt_model": self.model,
+                    "elapsed_ms": round(elapsed_ms, 1),
+                    "transcript": transcript,
+                    "reference": "",
+                }
+                manifest = self.save_dir / "manifest.jsonl"
+                mfd = os.open(manifest, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(mfd, "ab") as mfh:
+                    mfh.write((json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8"))
+        except OSError as error:
+            self._log(f"save-audio failed ({error})")
+
+
 def add_stt_flags(
     parser: argparse.ArgumentParser,
     *,
@@ -337,6 +416,11 @@ def add_stt_flags(
     parser.add_argument(
         "--stt-timeout-s", type=float, default=timeout_default, action=_TrackTimeoutAction,
         help=f"HTTP STT request timeout in seconds (default {DEFAULT_STT_TIMEOUT_S:g})",
+    )
+    save_dir_default = (active.get("OPENRAYNEO_SAVE_AUDIO_DIR") or "").strip() or None
+    parser.add_argument(
+        "--save-audio-dir", default=save_dir_default,
+        help="optional dir to save per-turn 16 kHz WAVs + manifest.jsonl for offline ASR eval (env: OPENRAYNEO_SAVE_AUDIO_DIR)",
     )
     parser.set_defaults(_stt_timeout_explicit=False, _stt_timeout_bad_env=bad_env_timeout)
     if "--whisper-language" not in parser._option_string_actions:
@@ -419,7 +503,7 @@ def build_transcriber(
         else:
             language = (raw_lang or "").strip() or None
         try:
-            return HttpTranscriber(
+            transcriber = HttpTranscriber(
                 url=url,
                 model=model,
                 language=language,
@@ -429,5 +513,13 @@ def build_transcriber(
             )
         except ValueError as error:
             _fail_validation(parser, str(error))
-    whisper_lang = (getattr(args, "whisper_language", "en") or "").strip() or None
-    return whisper_cls(args.model, args.device, args.compute_type, whisper_lang)
+            raise AssertionError("unreachable")
+        model_label = model
+    else:
+        whisper_lang = (getattr(args, "whisper_language", "en") or "").strip() or None
+        transcriber = whisper_cls(args.model, args.device, args.compute_type, whisper_lang)
+        model_label = getattr(args, "model", "")
+    save_dir = (getattr(args, "save_audio_dir", None) or "").strip()
+    if save_dir:
+        return SavingTranscriber(transcriber, save_dir, backend=backend, model=model_label, log_fn=log_fn)
+    return transcriber

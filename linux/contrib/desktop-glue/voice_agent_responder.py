@@ -32,7 +32,21 @@ THINKING_TEXT = "Thinking...\n"
 
 DISMISS_PHRASES: frozenset[str] = frozenset({
     "bye",
+    "by",
+    "buy",
+    "bye bye",
+    "byebye",
+    "bye now",
     "goodbye",
+    "good bye",
+    "ok bye",
+    "okay bye",
+    "alright bye",
+    "all right bye",
+    "thanks bye",
+    "thank you bye",
+    "see ya",
+    "see you",
     "close",
     "dismiss",
     "exit",
@@ -42,12 +56,41 @@ DISMISS_PHRASES: frozenset[str] = frozenset({
     "stop",
     "quit",
     "done",
+    "all done",
+    "im done",
+    "thats all",
+    "that is all",
     "拜拜",
+    "拜拜啦",
+    "好的拜拜",
+    "好了拜拜",
     "再见",
     "退出",
     "关闭",
     "结束",
     "好了",
+    "先这样",
+    "没事了",
+})
+
+END_CONVERSATION_PHRASES: frozenset[str] = frozenset({
+    "end conversation",
+    "end the conversation",
+    "end chat",
+    "end the chat",
+    "end session",
+    "finish conversation",
+    "close conversation",
+    "close chat",
+    "exit chat",
+    "stop and exit",
+    "stop and close",
+    "close and reset",
+    "结束对话",
+    "结束会话",
+    "关闭对话",
+    "停止并退出",
+    "退出对话",
 })
 
 FILLER_PHRASES: frozenset[str] = frozenset({
@@ -112,6 +155,13 @@ def is_dismiss_phrase(text: str) -> bool:
     if unicodedata.normalize("NFKC", text or "").lstrip().startswith("/"):
         return False
     return normalize_voice_phrase(text) in DISMISS_PHRASES
+
+
+def is_end_conversation_phrase(text: str) -> bool:
+    """True when ``text`` asks to stop, reset conversation state, and close the glasses UI."""
+    if unicodedata.normalize("NFKC", text or "").lstrip().startswith("/"):
+        return False
+    return normalize_voice_phrase(text) in END_CONVERSATION_PHRASES
 
 
 def is_filler_phrase(text: str) -> bool:
