@@ -3,7 +3,7 @@ r"""Two-way voice coding-agent loop for RayNeo iO glasses (``0x0d`` native AI).
 
 Pipeline: "Hey RayNeo" or Smart Crown wake (``GET /v1/assistant/native``)
 -> ``POST /v1/assistant/native/start`` + PipeWire ``openrayneo.channel1`` PCM
--> local CUDA ``faster-whisper`` -> immediate ``POST /v1/assistant/native/asr``
+-> local CUDA ``faster-whisper`` or loopback HTTP STT (e.g. ``Qwen3-ASR``) -> immediate ``POST /v1/assistant/native/asr``
 -> persistent ``agy-stream`` (or ``oneshot`` CLI) with single ``Thinking...`` cue,
 tool/subagent status lines, and append-only deltas -> ``POST /v1/assistant/native/reply``
 -> automatic ``next_round`` listening or spoken "bye"/"done" to dismiss via
@@ -570,7 +570,7 @@ def run_voice_agent_cli(
             follow_up_recorder=follow_up_recorder, state_tracker=state_tracker,
             enable_meta_commands=(backend == "agy-stream"), cwd=cwd, mode=args.mode,
         )
-        _log(f"voice agent ready (bridge {args.base_url}, backend {backend}, cmd {cmd_label}, "
+        _log(f"voice agent ready (bridge {args.base_url}, backend {backend}, stt {args.stt_backend}, cmd {cmd_label}, "
              f"next-round {args.next_round_mode}, endpoint {args.endpoint_mode}, timeout {timeout_s:g}s)")
         run_loop(agent, client, interval_s=args.poll_interval_s, stop_event=stop, on_ready=on_ready)
     except KeyboardInterrupt:

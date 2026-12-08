@@ -41,6 +41,12 @@ DISMISS_PHRASES: frozenset[str] = frozenset({
     "stop",
     "quit",
     "done",
+    "拜拜",
+    "再见",
+    "退出",
+    "关闭",
+    "结束",
+    "好了",
 })
 
 AGENT_PRESETS: dict[str, tuple[str, ...]] = {
@@ -84,9 +90,10 @@ def _close_pipes(proc) -> None:
 
 
 def is_dismiss_phrase(text: str) -> bool:
-    """True when ``text`` is a standalone voice dismissal command."""
-    normalized = re.sub(r"[^a-z0-9\s]+", "", text.lower()).strip()
+    """True when ``text`` is a standalone English or Chinese voice dismissal command."""
+    normalized = re.sub(r"[^a-z0-9\u3400-\u4dbf\u4e00-\u9fff\s]+", "", (text or "").lower()).strip()
     normalized = re.sub(r"\s+", " ", normalized)
+    normalized = re.sub(r"(?<=[\u3400-\u4dbf\u4e00-\u9fff])\s+(?=[\u3400-\u4dbf\u4e00-\u9fff])", "", normalized)
     return normalized in DISMISS_PHRASES
 
 

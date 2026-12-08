@@ -4,7 +4,7 @@
 # (or set OPENRAYNEO_CROWN_MODE=off) so only this service polls 0x0d Smart Crown events.
 # Install:
 #   mkdir -p ~/.local/share/openrayneo/desktop-glue ~/.config/systemd/user
-#   cp linux/contrib/desktop-glue/{dictate_backends,turn_detector,rayneo_dictate,voice_agent_responder,agy_session,remote_state,crown_cancel,voice_remote_helpers,rayneo_voice_agent}.py \
+#   cp linux/contrib/desktop-glue/{dictate_backends,stt_backends,turn_detector,rayneo_dictate,voice_agent_responder,agy_session,remote_state,crown_cancel,voice_remote_helpers,rayneo_voice_agent}.py \
 #      ~/.local/share/openrayneo/desktop-glue/
 #   cp linux/systemd/openrayneo-voice-agent.service ~/.config/systemd/user/
 #   systemctl --user daemon-reload && systemctl --user enable --now openrayneo-voice-agent
