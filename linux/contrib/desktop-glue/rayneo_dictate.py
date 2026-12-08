@@ -561,9 +561,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(error))
     transcriber = build_transcriber(args, parser, whisper_cls=WhisperTranscriber, log_fn=_log)
     recorder = PipeWireRecorder(
-        silence_s=args.silence_s, turn_detector=turn_detector,
+        silence_rms=args.silence_rms, silence_s=args.silence_s, turn_detector=turn_detector,
         min_silence_s=args.min_silence_s, max_pause_s=args.max_pause_s,
-        recheck_s=args.turn_recheck_s,
+        recheck_s=args.turn_recheck_s, short_silence_s=args.short_silence_s,
     )
     dictator = Dictator(client, recorder, transcriber, language=args.language)
     if args.daemon:

@@ -71,11 +71,12 @@ class CrownCancelRaceRegressionTests(unittest.TestCase):
             self.assertFalse(ag.busy)
             self.assertIsNone(ag._wake_id)
 
-            # Next poll dispatches exit(rc=15, w1) + wake(rc=3, w2): Path A MUST deliver "Cancelled." on w2!
+            # Next poll dispatches exit(rc=15, w1) + wake(rc=3, w2): Path A drives start/stop/asr/reply on w2!
             clk[0] = 11.2
             ag.sync_snapshot(poller.poll_once())
             self.assertEqual([r for r in client.reply_events if r[0] == "w2"], [("w2", "Cancelled.", True)])
-            self.assertNotIn("w2", [c[1] for c in client.calls if c[0] == "start_native_assistant"])
+            self.assertEqual([c[0] for c in client.calls if len(c) > 1 and c[1] == "w2"],
+                             ["start_native_assistant", "stop_native_assistant", "post_native_asr", "post_native_reply"])
             self.assertEqual(ag.history, [("seed", "s1")])
             self.assertEqual(client.exit_calls, [])
         finally:
@@ -145,7 +146,8 @@ class CrownCancelRaceRegressionTests(unittest.TestCase):
             clk[0] = 53.5  # > 2.0s monotonic poll delay, but same bridge millisecond!
             self.assertTrue(ag_real.start_turn({**event(3, "wake", "w2", rc=3), "receivedAt": 1700000010.500}))
             self.assertEqual([r for r in c_real.reply_events if r[0] == "w2"], [("w2", "Cancelled.", True)])
-            self.assertNotIn("w2", [c[1] for c in c_real.calls if c[0] == "start_native_assistant"])
+            self.assertEqual([c[0] for c in c_real.calls if len(c) > 1 and c[1] == "w2"],
+                             ["start_native_assistant", "stop_native_assistant", "post_native_asr", "post_native_reply"])
         finally:
             ag_real.stop(wait=True, timeout=3.0)
 
@@ -214,6 +216,62 @@ class CrownCancelRaceRegressionTests(unittest.TestCase):
             self.assertEqual([r for r in client.reply_events if "Cancelled." in r[1]], [])
         finally:
             ag.stop(wait=True, timeout=3.0)
+
+    def test_path_a_handshake_409_on_start_or_asr_aborts_cleanly_without_leaking_capture(self):
+        """Strix OS Path A handshake: 409 on start or ASR aborts cleanly (and stops capture if started)."""
+        for fail_stage in ("start", "asr"):
+            in_resp, clk = threading.Event(), [10.0]
+
+            class FailHandshakeClient(StreamVoiceClient):
+                def start_native_assistant(self, wake_id, duration=120):
+                    if wake_id == "w2" and fail_stage == "start":
+                        self.calls.append(("start_native_assistant", wake_id, duration))
+                        raise rayneo_dictate.BridgeHTTPError(409, {"error": "superseded"})
+                    return super().start_native_assistant(wake_id, duration=duration)
+
+                def post_native_asr(self, wake_id, text, final=True):
+                    if wake_id == "w2" and fail_stage == "asr":
+                        self.calls.append(("post_native_asr", wake_id, text, final))
+                        raise rayneo_dictate.BridgeHTTPError(409, {"error": "superseded"})
+                    return super().post_native_asr(wake_id, text, final=final)
+
+            client = FailHandshakeClient()
+            tx = iter(["long work", "fresh prompt on w3"])
+            rec_calls = []
+
+            def _rec(_s):
+                rec_calls.append("rec")
+                return _PCM
+
+            def _resp(prompt, cancel):
+                if prompt == "long work":
+                    in_resp.set()
+                    cancel.wait(4.0)
+                    raise va.TurnCancelledError("crown")
+                return f"w3-{fail_stage}-ok"
+
+            ag = va.VoiceAgent(client, _rec, lambda _p: next(tx), _resp, monotonic=lambda: clk[0])
+            try:
+                self.assertTrue(ag.start_turn(event(1, "wake", "w1", rc=1)))
+                self.assertTrue(in_resp.wait(3.0))
+                ag.on_exit(_exit_event(2, "w1", {"rc": 15, "text": "Rewakeup abort"}))
+                self.assertTrue(ag.start_turn(event(3, "wake", "w2", rc=3)))
+                w2_ops = [c[0] for c in client.calls if len(c) > 1 and c[1] == "w2"]
+                expected = (
+                    ["start_native_assistant"] if fail_stage == "start"
+                    else ["start_native_assistant", "stop_native_assistant", "post_native_asr"]
+                )
+                self.assertEqual(w2_ops, expected, fail_stage)
+                self.assertEqual(len(rec_calls), 1, "Path A cancel must never invoke PipeWireRecorder")
+
+                # Subsequent rapid w3 still opens mic and answers normally.
+                ag.on_exit(_exit_event(4, "w2", {"rc": 15, "text": "Rewakeup abort"}))
+                self.assertTrue(ag.start_turn(event(5, "wake", "w3", rc=3)))
+                ag.wait(3.0)
+                self.assertEqual(ag.last_reply, f"w3-{fail_stage}-ok")
+                self.assertEqual(len(rec_calls), 2)
+            finally:
+                ag.stop(wait=True, timeout=3.0)
 
 
 if __name__ == "__main__":

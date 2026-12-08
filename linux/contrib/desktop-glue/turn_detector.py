@@ -6,9 +6,10 @@ Stdlib-only at import time; ``numpy``, ``onnxruntime``, ``huggingface_hub``, and
 
 Designed for speakers who pause mid-thought or stutter: on a short pause
 (default ``0.5s``), Smart Turn v3 evaluates acoustic cadence and linguistic
-completeness on the trailing 8 seconds of 16 kHz PCM in ~20 ms on CPU.
-Complete utterances stop promptly; incomplete pauses extend patience up to
-``--max-pause-s`` (default ``3.5s``) and reset whenever speech resumes.
+completeness once per pause on the trailing 8 seconds of 16 kHz PCM in ~20 ms on CPU.
+Complete utterances stop promptly; incomplete pauses hold patiently up to
+``--max-pause-s`` (default ``4.5s``) without re-scoring growing trailing silence,
+and reset whenever speech resumes.
 
 Live mic check against the RayNeo iO virtual mic (or default system mic)::
 
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import importlib.util
 import math
 import os
 import sys
@@ -35,10 +37,16 @@ SMART_TURN_SAMPLES = SMART_TURN_WINDOW_S * SMART_TURN_SAMPLE_RATE
 SMART_TURN_FRAMES = 800
 
 ENDPOINT_MODES = ("timer", "smart")
-DEFAULT_TURN_THRESHOLD = 0.5
-DEFAULT_MIN_SILENCE_S = 0.5
-DEFAULT_MAX_PAUSE_S = 3.5
+DEFAULT_TURN_THRESHOLD = 0.65
+DEFAULT_MIN_SILENCE_S = 1.2
+DEFAULT_SHORT_SPEECH_S = 1.0
+DEFAULT_SHORT_SILENCE_S = 1.8
+DEFAULT_MAX_PAUSE_S = 4.5
 DEFAULT_RECHECK_S = 0.5
+DEFAULT_SILENCE_RMS = 0.005
+DEFAULT_VAD_THRESHOLD = 0.35
+SILERO_FRAME_SAMPLES = 512
+SILERO_CONTEXT_SAMPLES = 64
 
 
 @dataclasses.dataclass(frozen=True)
@@ -240,6 +248,82 @@ class SmartTurnDetector:
         return bool(pred and pred.complete)
 
 
+def _default_vad_session_factory():
+    from faster_whisper.vad import get_vad_model  # lazy: optional dependency
+
+    return get_vad_model().session
+
+
+class _SileroVadStream:
+    """Per-turn stateful streaming wrapper around bundled Silero VAD ONNX."""
+
+    def __init__(self, session, threshold: float) -> None:
+        import numpy as np  # lazy: optional dependency
+
+        self._np = np
+        self._session = session
+        self._threshold = threshold
+        self._h = np.zeros((1, 1, 128), dtype=np.float32)
+        self._c = np.zeros((1, 1, 128), dtype=np.float32)
+        self._ctx = np.zeros(SILERO_CONTEXT_SAMPLES, dtype=np.float32)
+        self._buf = np.empty(0, dtype=np.float32)
+        self._last_speech = False
+
+    def is_speech(self, pcm: bytes, sample_rate: int = SMART_TURN_SAMPLE_RATE) -> bool:
+        if sample_rate != SMART_TURN_SAMPLE_RATE:
+            raise ValueError(f"Silero VAD requires {SMART_TURN_SAMPLE_RATE} Hz audio, got {sample_rate}")
+        even = len(pcm) - (len(pcm) % 2)
+        if even < 2:
+            return self._last_speech
+        np = self._np
+        chunk = np.frombuffer(pcm[:even], dtype="<i2").astype(np.float32) / 32768.0
+        self._buf = np.concatenate([self._buf, chunk]) if len(self._buf) else chunk
+        k = len(self._buf) // SILERO_FRAME_SAMPLES
+        if k == 0:
+            return self._last_speech
+        frames = self._buf[: k * SILERO_FRAME_SAMPLES].reshape(k, SILERO_FRAME_SAMPLES)
+        self._buf = self._buf[k * SILERO_FRAME_SAMPLES :]
+        ctxs = np.empty((k, SILERO_CONTEXT_SAMPLES), dtype=np.float32)
+        ctxs[0] = self._ctx
+        if k > 1:
+            ctxs[1:] = frames[:-1, -SILERO_CONTEXT_SAMPLES:]
+        self._ctx = frames[-1, -SILERO_CONTEXT_SAMPLES:].copy()
+        inp = np.concatenate([ctxs, frames], axis=1)
+        out, self._h, self._c = self._session.run(None, {"input": inp, "h": self._h, "c": self._c})
+        probs = out.reshape(-1)
+        self._last_speech = bool(len(probs) and float(probs.max()) >= self._threshold)
+        return self._last_speech
+
+
+class SileroSpeechDetector:
+    """Lazy, thread-safe streaming Silero VAD backed by ``faster_whisper``'s bundled ONNX."""
+
+    def __init__(
+        self,
+        threshold: float = DEFAULT_VAD_THRESHOLD,
+        session_factory: Callable[[], object] | None = None,
+    ) -> None:
+        thresh = float(threshold)
+        if not math.isfinite(thresh) or not (0.0 < thresh < 1.0):
+            raise ValueError(f"VAD threshold must be finite and in (0, 1), got {threshold!r}")
+        self.threshold = thresh
+        self._session_factory = session_factory or _default_vad_session_factory
+        self._session = None
+        self._lock = threading.Lock()
+
+    def preload(self):
+        with self._lock:
+            if self._session is None:
+                try:
+                    self._session = self._session_factory()
+                except Exception as err:
+                    raise TurnDetectorError(f"Silero VAD load failed: {err}") from err
+            return self._session
+
+    def new_stream(self) -> _SileroVadStream:
+        return _SileroVadStream(self.preload(), self.threshold)
+
+
 def add_endpoint_flags(
     parser: argparse.ArgumentParser,
     *,
@@ -270,7 +354,19 @@ def add_endpoint_flags(
     )
     parser.add_argument(
         "--turn-recheck-s", type=float, default=DEFAULT_RECHECK_S,
-        help=f"interval between Smart Turn re-checks during a pause (default {DEFAULT_RECHECK_S}s)",
+        help=f"deprecated/compat pause re-check interval; Smart Turn evaluates once per pause (default {DEFAULT_RECHECK_S}s)",
+    )
+    parser.add_argument(
+        "--short-silence-s", type=float, default=DEFAULT_SHORT_SILENCE_S,
+        help=f"pause grace before stopping on brief <{DEFAULT_SHORT_SPEECH_S:g}s starter speech (default {DEFAULT_SHORT_SILENCE_S}s)",
+    )
+    parser.add_argument(
+        "--silence-rms", type=float, default=DEFAULT_SILENCE_RMS,
+        help=f"fallback RMS speech gate when Silero VAD is disabled/unavailable (default {DEFAULT_SILENCE_RMS})",
+    )
+    parser.add_argument(
+        "--no-silero-vad", action="store_true",
+        help="disable bundled Silero VAD and use --silence-rms threshold only",
     )
     parser.add_argument(
         "--turn-model-path", default=env.get("OPENRAYNEO_SMART_TURN_MODEL"),
@@ -290,6 +386,12 @@ def build_turn_detector(
     mode = getattr(args, "endpoint_mode", "timer")
     if mode not in ENDPOINT_MODES:
         _fail(f"invalid --endpoint-mode {mode!r}; expected timer or smart")
+    silence_rms = float(getattr(args, "silence_rms", DEFAULT_SILENCE_RMS))
+    short_s = float(getattr(args, "short_silence_s", DEFAULT_SHORT_SILENCE_S))
+    if not math.isfinite(silence_rms) or silence_rms <= 0:
+        _fail("--silence-rms must be finite and positive")
+    if not math.isfinite(short_s) or short_s < 0:
+        _fail("--short-silence-s must be finite and non-negative")
     if mode != "smart":
         return None
     thresh = float(getattr(args, "turn_threshold", DEFAULT_TURN_THRESHOLD))
@@ -307,6 +409,69 @@ def build_turn_detector(
         threshold=thresh,
         model_path=getattr(args, "turn_model_path", None),
     )
+
+
+def build_speech_vad(args: argparse.Namespace) -> SileroSpeechDetector | None:
+    """Return a bundled ``SileroSpeechDetector`` when enabled and optional deps are installed."""
+    if getattr(args, "no_silero_vad", False):
+        return None
+    if importlib.util.find_spec("faster_whisper") is None or importlib.util.find_spec("onnxruntime") is None:
+        return None
+    return SileroSpeechDetector()
+
+
+def build_recorder_endpoint_kwargs(
+    args: argparse.Namespace,
+    turn_detector: object | None,
+    *,
+    preload: bool = True,
+    log_fn: Callable[[str], None] = lambda _m: None,
+) -> dict:
+    """Preload Smart Turn & optional Silero VAD and return shared ``PipeWireRecorder`` kwargs."""
+    det, vad = turn_detector, build_speech_vad(args)
+    if preload and det is not None:
+        try:
+            det.preload()
+        except TurnDetectorError as error:
+            log_fn(f"Smart Turn preload failed ({error}); falling back to timer endpointing")
+            det = None
+    if preload and vad is not None:
+        try:
+            vad.preload()
+        except TurnDetectorError as error:
+            log_fn(f"Silero VAD preload failed ({error}); falling back to RMS gate")
+            vad = None
+    return dict(
+        silence_rms=getattr(args, "silence_rms", DEFAULT_SILENCE_RMS),
+        turn_detector=det,
+        min_silence_s=getattr(args, "min_silence_s", DEFAULT_MIN_SILENCE_S),
+        max_pause_s=getattr(args, "max_pause_s", DEFAULT_MAX_PAUSE_S),
+        recheck_s=getattr(args, "turn_recheck_s", DEFAULT_RECHECK_S),
+        short_silence_s=getattr(args, "short_silence_s", DEFAULT_SHORT_SILENCE_S),
+        vad=vad,
+        on_turn_eval=make_turn_eval_logger(det, getattr(args, "max_pause_s", DEFAULT_MAX_PAUSE_S), log_fn),
+    )
+
+
+def make_turn_eval_logger(
+    detector: object | None, max_pause_s: float, log_fn: Callable[[str], None],
+) -> Callable[[TurnPrediction, float], None] | None:
+    """Return an ``on_turn_eval`` callback logging concise Smart Turn pause decisions."""
+    if detector is None:
+        return None
+    thresh = getattr(detector, "threshold", DEFAULT_TURN_THRESHOLD)
+    patience = float(max_pause_s)
+
+    def _on_eval(pred: TurnPrediction, silent_for: float) -> None:
+        if pred.complete:
+            log_fn(f"smart-turn: pause {silent_for:.1f}s prob={pred.probability:.2f} (>={thresh:g}) complete")
+        else:
+            log_fn(
+                f"smart-turn: pause {silent_for:.1f}s prob={pred.probability:.2f} (<{thresh:g}) "
+                f"incomplete -> waiting up to {patience:g}s"
+            )
+
+    return _on_eval
 
 
 def _run_live_test(args: argparse.Namespace, detector: SmartTurnDetector | None) -> int:
@@ -338,15 +503,26 @@ def _run_live_test(args: argparse.Namespace, detector: SmartTurnDetector | None)
         tag = "COMPLETE -> stop" if pred.complete else "INCOMPLETE -> keep waiting"
         print(f"  [pause {silent_for:.1f}s] prob={pred.probability:.3f} ({pred.elapsed_ms:.1f}ms) {tag}", flush=True)
 
+    vad = build_speech_vad(args)
+    if vad is not None:
+        try:
+            vad.preload()
+        except TurnDetectorError as err:
+            print(f"Silero VAD unavailable ({err}); using RMS threshold {args.silence_rms:g}", flush=True)
+            vad = None
+
     target = CHANNEL1_NODE if args.open_glasses_mic else args.target
     recorder = PipeWireRecorder(
         target=target,
+        silence_rms=args.silence_rms,
         silence_s=args.silence_s,
         max_s=115.0 if args.open_glasses_mic else 120.0,
         turn_detector=detector,
         min_silence_s=args.min_silence_s,
         max_pause_s=args.max_pause_s,
         recheck_s=args.turn_recheck_s,
+        short_silence_s=args.short_silence_s,
+        vad=vad,
         on_turn_eval=_on_eval,
     )
     print(f"Speak into {target} (try pausing/stuttering mid-sentence, then finish). Ctrl+C to quit.\n", flush=True)

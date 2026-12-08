@@ -341,7 +341,7 @@ class VoiceAgent:
     ) -> tuple[str | None, str | None, bool]:
         """Record, transcribe, handle empty/voice-dismiss, and echo ASR; returns ``(transcript, meta_cmd, capture_stopped)``."""
         recorder = self.follow_up_recorder if kind == "next_round" else self.recorder
-        relisten_s = float(self.native_duration) if (kind == "next_round" and isinstance(recorder, PipeWireRecorder)) else 0.0
+        relisten_s = float(self.native_duration) if isinstance(recorder, PipeWireRecorder) else 0.0
         transcript, capture_stopped = capture_and_transcribe(
             self.client, recorder, self.transcriber, wake_id, stop_event, cancel_event, self._post_error, _log,
             relisten_budget_s=relisten_s, monotonic=self._monotonic,

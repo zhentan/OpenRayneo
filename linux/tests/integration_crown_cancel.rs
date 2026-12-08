@@ -10,7 +10,10 @@ use openrayneo_linux::{
     protocol::{
         codec::StreamParser,
         messages::{LAUNCHER_TYPE_ANALYTICS, NATIVE_TYPE_EXIT, NATIVE_TYPE_NEXT_ROUND, NATIVE_TYPE_WAKE},
-        native::{NATIVE_TYPE_HOST_EXIT, NATIVE_TYPE_REPLY, NATIVE_TYPE_REPLY_DONE},
+        native::{
+            NATIVE_TYPE_ASR, NATIVE_TYPE_HOST_EXIT, NATIVE_TYPE_REPLY, NATIVE_TYPE_REPLY_DONE,
+            NATIVE_TYPE_VAD,
+        },
         PROTO_LAUNCHER, PROTO_NATIVE_ASSISTANT,
     },
     session::SessionCoordinator,
@@ -278,8 +281,31 @@ async fn crown_cancel_path_a_rewakeup_abort_and_button_wake_end_to_end() {
     assert_eq!(reply_chunks(&h.sent_frames(), &cancel_sid), vec![("Cancelled.".into(), true)]);
     assert!(!h.sent_frames().iter().any(|m| m.protocol_id == PROTO_NATIVE_ASSISTANT && m.message_type == Some(NATIVE_TYPE_HOST_EXIT)));
     let http_reqs = read_jsonl(&drv.http_log);
-    assert!(!http_reqs.iter().any(|r| r["p"] == "/v1/assistant/native/start" && r["b"]["wakeID"] == btn_wake_id),
-        "button wake rc=3 must NOT open mic");
+    let btn_posts: Vec<&str> = http_reqs
+        .iter()
+        .filter(|r| r["m"] == "POST" && r["b"]["wakeID"] == btn_wake_id)
+        .filter_map(|r| r["p"].as_str())
+        .collect();
+    assert_eq!(
+        btn_posts,
+        vec![
+            "/v1/assistant/native/start",
+            "/v1/assistant/native/stop",
+            "/v1/assistant/native/asr",
+            "/v1/assistant/native/reply",
+        ],
+        "Path A must drive full Strix OS start->stop->asr->reply handshake",
+    );
+    let frames = h.sent_frames();
+    assert!(frames.iter().any(|m| m.protocol_id == PROTO_NATIVE_ASSISTANT
+        && m.message_type == Some(NATIVE_TYPE_VAD)
+        && m.json.as_ref().is_some_and(|j| j["rc"] == json!(1))));
+    assert!(frames.iter().any(|m| m.protocol_id == PROTO_NATIVE_ASSISTANT
+        && m.message_type == Some(NATIVE_TYPE_ASR)
+        && m.json.as_ref().is_some_and(|j| j["text"] == json!("Stop") && j["final"] == json!(true))));
+    assert!(frames.iter().any(|m| m.protocol_id == PROTO_NATIVE_ASSISTANT
+        && m.message_type == Some(NATIVE_TYPE_REPLY)
+        && m.json.as_ref().is_some_and(|j| j["sid"] == json!(cancel_sid) && j["query"] == json!("Stop"))));
 
     wait_until(Duration::from_secs(4), || (read_json(&state_p)["state"] == json!("idle")).then_some(())).await.expect("idle");
     let st = read_json(&state_p);
