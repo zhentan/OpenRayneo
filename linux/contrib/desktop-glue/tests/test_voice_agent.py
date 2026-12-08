@@ -460,7 +460,8 @@ class VoiceAgentLifecycleTests(unittest.TestCase):
             fake_rec = Path(tmp) / "pw-record"
             fake_rec.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
             fake_rec.chmod(0o755)
-            env = {**os.environ, "PATH": f"{tmp}:{os.environ.get('PATH', '')}", "OPENRAYNEO_TOKEN": "tok"}
+            env = {k: v for k, v in os.environ.items() if k not in ("OPENRAYNEO_REMOTE_STATE", "OPENRAYNEO_HOOKS_STATE", "OPENRAYNEO_AGY_CWD")}
+            env.update({"PATH": f"{tmp}:{os.environ.get('PATH', '')}", "OPENRAYNEO_TOKEN": "tok", "HOME": tmp, "XDG_RUNTIME_DIR": tmp, "XDG_CONFIG_HOME": tmp})
             proc = subprocess.Popen(
                 [sys.executable, str(GLUE_DIR / "rayneo_voice_agent.py"),
                  "--base-url", bridge.url, "--no-preload", "--poll-interval-s", "0.02"],

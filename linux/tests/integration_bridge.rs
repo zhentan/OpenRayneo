@@ -19,7 +19,8 @@ use openrayneo_linux::transport::FakeTransport;
 use openrayneo_linux::types::{now_unix_ms, AudioEngine, AudioMode, RemoteMessage};
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -148,6 +149,31 @@ fn inbound_msg(
         json,
         audio_data: audio,
     }
+}
+
+fn resolve_uv() -> PathBuf {
+    let is_exec = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0));
+    if let Some(paths) = std::env::var_os("PATH") {
+        if let Some(found) = std::env::split_paths(&paths).map(|d| d.join("uv")).find(|p| is_exec(p)) {
+            return found;
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    [
+        Some(PathBuf::from("/home/linuxbrew/.linuxbrew/bin/uv")),
+        home.as_ref().map(|h| h.join(".local/bin/uv")),
+        home.as_ref().map(|h| h.join(".cargo/bin/uv")),
+        Some(PathBuf::from("/usr/local/bin/uv")),
+        Some(PathBuf::from("/usr/bin/uv")),
+    ]
+    .into_iter().flatten().find(|p| is_exec(p))
+    .expect("uv binary not found in PATH or standard Linux locations")
+}
+
+fn uv_python() -> Command {
+    let mut cmd = Command::new(resolve_uv());
+    cmd.args(["run", "--no-project", "python"]);
+    cmd
 }
 
 #[tokio::test]
@@ -337,16 +363,22 @@ async fn composed_rust_to_python_desktop_glue_loopback() {
         }
     });
 
-    // Inject a Crown wake slightly after Python establishes its CrownPoller baseline.
-    let wake_transport = primary.transport.clone();
+    // Inject a Crown wake deterministically once Python signals CrownPoller's baseline poll_once().
+    let ready_file = std::env::temp_dir().join(format!(
+        "openrayneo-bridge-ready-{}-{}", std::process::id(), now_unix_ms()
+    ));
+    let _ = std::fs::remove_file(&ready_file);
+    let (wake_transport, ready_wake) = (primary.transport.clone(), ready_file.clone());
     let wake_injector = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        wake_transport.emit_inbound(inbound_msg(
-            PROTO_NATIVE_ASSISTANT,
-            1,
-            Some(json!({"rc": 3, "mode": 1, "linkType": 1})),
-            None,
-        ));
+        for _ in 0..1500 {
+            if ready_wake.exists() {
+                wake_transport.emit_inbound(inbound_msg(
+                    PROTO_NATIVE_ASSISTANT, 1, Some(json!({"rc": 3, "mode": 1, "linkType": 1})), None,
+                ));
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     });
 
     let glue_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("contrib/desktop-glue");
@@ -360,7 +392,7 @@ sys.path.insert(0, sys.argv[1])
 import rayneo_notify as rn
 import rayneo_dictate as rd
 
-p_url, p_tok, f_url, f_tok = sys.argv[2:6]
+p_url, p_tok, f_url, f_tok, ready_path = sys.argv[2:7]
 route = rn.route_notification(
     "Rust-Py", "Local route OK",
     mode="toast",
@@ -378,7 +410,8 @@ assert stopped["running"] is False, stopped
 wakes = []
 poller = rd.CrownPoller(client, on_wake=lambda snap: wakes.append(snap))
 poller.poll_once()  # baseline
-deadline = time.monotonic() + 2.0
+open(ready_path, "w", encoding="utf-8").close()
+deadline = time.monotonic() + 3.0
 while not wakes and time.monotonic() < deadline:
     time.sleep(0.05)
     poller.poll_once()
@@ -391,28 +424,21 @@ assert end["capturing"] is False, end
 print("ONLINE_OK")
 "#;
 
-    let glue_dir_1 = glue_dir.clone();
-    let p_url_1 = primary_url.clone();
-    let f_url_1 = fallback_url.clone();
+    let (glue_dir_1, p_url_1, f_url_1, ready_py) =
+        (glue_dir.clone(), primary_url.clone(), fallback_url.clone(), ready_file.clone());
     let out1 = tokio::task::spawn_blocking(move || {
-        Command::new("python3")
-            .arg("-c")
-            .arg(script_online)
-            .arg(&glue_dir_1)
-            .arg(&p_url_1)
-            .arg("primary-secret")
-            .arg(&f_url_1)
-            .arg("fallback-secret")
-            .output()
-            .expect("spawn python3")
+        uv_python()
+            .args(["-c", script_online]).arg(&glue_dir_1)
+            .args([&p_url_1, "primary-secret", &f_url_1, "fallback-secret"]).arg(&ready_py)
+            .output().expect("spawn uv python online")
     })
-    .await
-    .unwrap();
+    .await.unwrap();
+    wake_injector.abort();
+    let _ = std::fs::remove_file(&ready_file);
     assert!(
         out1.status.success(),
         "Python online glue test failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&out1.stdout),
-        String::from_utf8_lossy(&out1.stderr)
+        String::from_utf8_lossy(&out1.stdout), String::from_utf8_lossy(&out1.stderr)
     );
     assert!(String::from_utf8_lossy(&out1.stdout).contains("ONLINE_OK"));
 
@@ -435,24 +461,16 @@ print("FALLBACK_OK")
 "#;
 
     let out2 = tokio::task::spawn_blocking(move || {
-        Command::new("python3")
-            .arg("-c")
-            .arg(script_fallback)
-            .arg(&glue_dir)
-            .arg(&primary_url)
-            .arg("primary-secret")
-            .arg(&fallback_url)
-            .arg("fallback-secret")
-            .output()
-            .expect("spawn python3 fallback")
+        uv_python()
+            .args(["-c", script_fallback]).arg(&glue_dir)
+            .args([&primary_url, "primary-secret", &fallback_url, "fallback-secret"])
+            .output().expect("spawn uv python fallback")
     })
-    .await
-    .unwrap();
+    .await.unwrap();
     assert!(
         out2.status.success(),
         "Python fallback glue test failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&out2.stdout),
-        String::from_utf8_lossy(&out2.stderr)
+        String::from_utf8_lossy(&out2.stdout), String::from_utf8_lossy(&out2.stderr)
     );
     assert!(String::from_utf8_lossy(&out2.stdout).contains("FALLBACK_OK"));
 
@@ -502,16 +520,9 @@ async fn composed_prompt_alert_crown_dismiss_and_loopback_notify() {
         .join("contrib/desktop-glue/rayneo_notify.py");
     let url = h.base_url();
     let out = tokio::task::spawn_blocking(move || {
-        Command::new("python3")
+        uv_python()
             .arg(&script)
-            .args([
-                "--primary-url",
-                &url,
-                "--primary-token",
-                "prompt-secret",
-                "PromptTitle",
-                "PromptBody",
-            ])
+            .args(["--primary-url", &url, "--primary-token", "prompt-secret", "PromptTitle", "PromptBody"])
             .env_remove("OPENRAYNEO_FALLBACK_URL")
             .env_remove("OPENRAYNEO_NOTIFY_MODE")
             .env_remove("OPENRAYNEO_NOTIFY_DURATION_MS")

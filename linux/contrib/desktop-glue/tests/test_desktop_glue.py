@@ -249,27 +249,29 @@ class NotifyRoutingTests(unittest.TestCase):
         stdout = io.StringIO()
         config = {"primary_url": "http://127.0.0.1:1", "primary_token": "t",
                   "fallback_url": "http://127.0.0.1:8766", "fallback_token": "fb"}
-        code = rayneo_notify.run_hook("antigravity", config, stdin=io.StringIO("{garbage"),
-                                      stdout=stdout, popen=popen)
-        self.assertEqual((code, stdout.getvalue()), (0, "{}"))
-        argv, kwargs = popen.call_args
-        self.assertTrue(kwargs["start_new_session"])
-        for stream in ("stdin", "stdout", "stderr"):
-            self.assertIs(kwargs[stream], subprocess.DEVNULL)
-        for secret_flag in ("--primary-token", "--fallback-token"):  # tokens stay off argv
-            self.assertNotIn(secret_flag, argv[0])
-        self.assertNotIn("fb", argv[0])
-        self.assertEqual(kwargs["env"]["OPENRAYNEO_TOKEN"], "t")
-        self.assertEqual(kwargs["env"]["OPENRAYNEO_FALLBACK_TOKEN"], "fb")
-        self.assertIn("--fallback-url", argv[0])
-        # User-cancelled turns are skipped but still answer {} immediately.
-        popen.reset_mock()
-        stdout = io.StringIO()
-        rayneo_notify.run_hook("antigravity", config,
-                               stdin=io.StringIO('{"terminationReason":"USER_CANCELED"}'),
-                               stdout=stdout, popen=popen)
-        self.assertEqual(stdout.getvalue(), "{}")
-        popen.assert_not_called()
+        with tempfile.TemporaryDirectory() as home:
+            env = hook_env(home)
+            code = rayneo_notify.run_hook("antigravity", config, stdin=io.StringIO("{garbage"),
+                                          stdout=stdout, popen=popen, env=env)
+            self.assertEqual((code, stdout.getvalue()), (0, "{}"))
+            argv, kwargs = popen.call_args
+            self.assertTrue(kwargs["start_new_session"])
+            for stream in ("stdin", "stdout", "stderr"):
+                self.assertIs(kwargs[stream], subprocess.DEVNULL)
+            for secret_flag in ("--primary-token", "--fallback-token"):  # tokens stay off argv
+                self.assertNotIn(secret_flag, argv[0])
+            self.assertNotIn("fb", argv[0])
+            self.assertEqual(kwargs["env"]["OPENRAYNEO_TOKEN"], "t")
+            self.assertEqual(kwargs["env"]["OPENRAYNEO_FALLBACK_TOKEN"], "fb")
+            self.assertIn("--fallback-url", argv[0])
+            # User-cancelled turns are skipped but still answer {} immediately.
+            popen.reset_mock()
+            stdout = io.StringIO()
+            rayneo_notify.run_hook("antigravity", config,
+                                   stdin=io.StringIO('{"terminationReason":"USER_CANCELED"}'),
+                                   stdout=stdout, popen=popen, env=env)
+            self.assertEqual(stdout.getvalue(), "{}")
+            popen.assert_not_called()
 
     def test_claude_and_codex_hook_stdin_payload_parsing(self):
         parse = rayneo_notify.parse_hook_payload

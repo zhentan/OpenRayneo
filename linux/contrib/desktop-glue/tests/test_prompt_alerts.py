@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,7 +17,7 @@ for path in (str(GLUE_DIR), str(TESTS_DIR)):
         sys.path.insert(0, path)
 
 import rayneo_notify  # noqa: E402
-from test_desktop_glue import MockBridge, health, notify_routes  # noqa: E402
+from test_desktop_glue import MockBridge, health, hook_env, notify_routes  # noqa: E402
 
 
 class PromptAlertNotifyTests(unittest.TestCase):
@@ -110,13 +111,15 @@ class PromptAlertNotifyTests(unittest.TestCase):
             "mode": "toast",
             "duration_ms": 9000,
         }
-        code = rayneo_notify.run_hook(
-            "antigravity",
-            config,
-            stdin=io.StringIO('{"lastUserInput":"Ship it"}'),
-            stdout=stdout,
-            popen=popen,
-        )
+        with tempfile.TemporaryDirectory() as home:
+            code = rayneo_notify.run_hook(
+                "antigravity",
+                config,
+                stdin=io.StringIO('{"lastUserInput":"Ship it"}'),
+                stdout=stdout,
+                popen=popen,
+                env=hook_env(home),
+            )
         self.assertEqual((code, stdout.getvalue()), (0, "{}"))
         argv = popen.call_args[0][0]
         self.assertEqual(argv[argv.index("--mode") + 1], "toast")

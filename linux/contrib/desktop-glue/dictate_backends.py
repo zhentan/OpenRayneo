@@ -275,7 +275,10 @@ def _preload_cuda_libs() -> None:
     import importlib.util
 
     for pkg in ("nvidia.cublas", "nvidia.cudnn"):
-        spec = importlib.util.find_spec(pkg)
+        try:
+            spec = importlib.util.find_spec(pkg)
+        except ModuleNotFoundError:
+            continue
         for loc in (spec.submodule_search_locations or ()) if spec else ():
             for path in sorted(glob.glob(os.path.join(loc, "lib", "lib*.so*"))):
                 try:

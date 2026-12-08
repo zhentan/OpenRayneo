@@ -68,6 +68,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+_GLUE_DIR = os.path.dirname(os.path.abspath(__file__))
+if _GLUE_DIR not in sys.path:
+    sys.path.insert(0, _GLUE_DIR)
+
+from remote_state import canonical_agent_name, record_desktop_hook  # noqa: E402
+
 DEFAULT_PRIMARY_URL = "http://127.0.0.1:8765"
 DEFAULT_NOTIFY_MODE = "prompt"
 DEFAULT_DURATION_MS = 15_000
@@ -333,6 +339,24 @@ def _titled(agent: str, payload: dict) -> str:
     return _clip(f"{agent} \u00b7 {project}" if project else agent, MAX_TITLE_CHARS)
 
 
+def _hook_status(kind: str, payload: dict) -> str:
+    if kind == "antigravity":
+        if payload.get("error") or str(payload.get("terminationReason") or "") == "ERROR":
+            return "error"
+        return "done"
+    if kind == "claude" and str(payload.get("hook_event_name") or "Stop") == "Notification":
+        return "attention"
+    return "done"
+
+
+def _record_hook_safe(kind: str, project: str, status: str, summary: str,
+                      *, env: dict | None = None) -> None:
+    try:
+        record_desktop_hook(canonical_agent_name(kind), project, status, summary, env=env)
+    except (OSError, ValueError):
+        pass
+
+
 def parse_hook_payload(kind: str, payload: dict) -> dict | None:
     """Map an agent hook stdin payload to notification kwargs, or None to skip.
 
@@ -392,7 +416,11 @@ def read_hook_stdin(stream=None) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def spawn_detached_delivery(notice: dict, config: dict, popen=subprocess.Popen):
+def spawn_detached_delivery(
+    notice: dict, config: dict, popen=subprocess.Popen, *, env: dict | None = None,
+    record_hook_kind: str | None = None, record_hook_project: str = "",
+    record_hook_status: str = "done",
+):
     """Start a detached child that runs direct-mode delivery for ``notice``.
 
     URLs travel on argv; tokens travel through the child environment so they do
@@ -409,13 +437,17 @@ def spawn_detached_delivery(notice: dict, config: dict, popen=subprocess.Popen):
         argv += ["--app-id", notice["app_id"]]
     if config.get("fallback_url"):
         argv += ["--fallback-url", config["fallback_url"]]
+    if record_hook_kind:
+        argv += [f"--record-hook-kind={record_hook_kind}",
+                 f"--record-hook-project={record_hook_project}",
+                 f"--record-hook-status={record_hook_status}"]
     argv += ["--", notice["title"], notice["body"]]
-    env = dict(os.environ)
-    env["OPENRAYNEO_TOKEN"] = config.get("primary_token") or ""
+    child_env = dict(os.environ if env is None else env)
+    child_env["OPENRAYNEO_TOKEN"] = config.get("primary_token") or ""
     if config.get("fallback_token"):
-        env["OPENRAYNEO_FALLBACK_TOKEN"] = config["fallback_token"]
+        child_env["OPENRAYNEO_FALLBACK_TOKEN"] = config["fallback_token"]
     else:
-        env.pop("OPENRAYNEO_FALLBACK_TOKEN", None)
+        child_env.pop("OPENRAYNEO_FALLBACK_TOKEN", None)
     return popen(
         argv,
         stdin=subprocess.DEVNULL,
@@ -423,7 +455,7 @@ def spawn_detached_delivery(notice: dict, config: dict, popen=subprocess.Popen):
         stderr=subprocess.DEVNULL,
         start_new_session=True,
         close_fds=True,
-        env=env,
+        env=child_env,
     )
 
 
@@ -449,6 +481,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--duration-ms", type=int,
                         help="live prompt duration in ms (1000-60000, default 15000)")
     parser.add_argument("--quiet", action="store_true", help="do not print the route result")
+    parser.add_argument("--record-hook-kind", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--record-hook-project", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--record-hook-status", default="done", help=argparse.SUPPRESS)
     return parser
 
 
@@ -471,13 +506,21 @@ def run_hook(
     if kind == "antigravity":
         if notice is not None:
             try:
-                spawn_detached_delivery(notice, config, popen=popen)
+                spawn_detached_delivery(
+                    notice, config, popen=popen, env=active_env,
+                    record_hook_kind=kind, record_hook_project=_project_name(payload),
+                    record_hook_status=_hook_status(kind, payload),
+                )
             except OSError:
                 pass
         stdout.write("{}")
         stdout.flush()
         return 0
     if notice is not None:
+        _record_hook_safe(
+            kind, _project_name(payload), _hook_status(kind, payload),
+            notice["body"], env=active_env,
+        )
         route_notification(
             notice["title"], notice["body"], app_name=notice["app_name"],
             app_id=notice["app_id"],
@@ -498,6 +541,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.title:
         build_parser().print_usage(sys.stderr)
         return 0
+    if args.record_hook_kind and os.environ.get("OPENRAYNEO_VOICE_AGENT") != "1":
+        _record_hook_safe(
+            args.record_hook_kind, args.record_hook_project,
+            args.record_hook_status, args.body or "",
+        )
     started = time.monotonic()
     result = route_notification(
         args.title, args.body or "", app_name=args.app_name, app_id=args.app_id,
