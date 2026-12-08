@@ -298,6 +298,10 @@ class VoiceAgentUxTests(unittest.TestCase):
                     rayneo_voice_agent.main(bad)
                 self.assertEqual(ctx.exception.code, 2, bad)
 
+    def test_preload_cuda_libs_ignores_missing_nvidia_namespace_package(self):
+        with mock.patch("importlib.util.find_spec", side_effect=ModuleNotFoundError("No module named 'nvidia'")):
+            dictate_backends._preload_cuda_libs()
+
 
 if __name__ == "__main__":
     unittest.main()
