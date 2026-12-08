@@ -4,7 +4,7 @@
 # (or set OPENRAYNEO_CROWN_MODE=off) so only this service polls 0x0d Smart Crown events.
 # Install:
 #   mkdir -p ~/.local/share/openrayneo/desktop-glue ~/.config/systemd/user
-#   cp linux/contrib/desktop-glue/{dictate_backends,rayneo_dictate,voice_agent_responder,rayneo_voice_agent}.py \
+#   cp linux/contrib/desktop-glue/{dictate_backends,rayneo_dictate,voice_agent_responder,agy_session,remote_state,voice_remote_helpers,rayneo_voice_agent}.py \
 #      ~/.local/share/openrayneo/desktop-glue/
 #   cp linux/systemd/openrayneo-voice-agent.service ~/.config/systemd/user/
 #   systemctl --user daemon-reload && systemctl --user enable --now openrayneo-voice-agent
@@ -15,8 +15,10 @@ Wants=openrayneo-linux.service pipewire.service
 
 [Service]
 Type=simple
+WorkingDirectory=%h
+Environment=OPENRAYNEO_AGY_CWD=%h
 Environment=PATH=%h/.local/bin:%h/.cargo/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/bin/env uv run --no-project --with faster-whisper --with nvidia-cublas-cu12 --with nvidia-cudnn-cu12 python %h/.local/share/openrayneo/desktop-glue/rayneo_voice_agent.py --preset agy
+ExecStart=/usr/bin/env uv run --no-project --with faster-whisper --with nvidia-cublas-cu12 --with nvidia-cudnn-cu12 python %h/.local/share/openrayneo/desktop-glue/rayneo_voice_agent.py --preset agy --backend agy-stream --mode accept-edits
 Restart=on-failure
 RestartSec=3
 KillSignal=SIGTERM
