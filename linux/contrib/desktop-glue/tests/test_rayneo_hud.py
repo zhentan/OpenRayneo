@@ -377,6 +377,21 @@ class PipeModeTests(unittest.TestCase):
 class WatchAgentsTests(unittest.TestCase):
     def setUp(self):
         self.servers: list[MockBridge] = []
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        iso = {
+            "HOME": str(root / "home"),
+            "XDG_RUNTIME_DIR": str(root / "runtime"),
+            "XDG_CONFIG_HOME": str(root / "config"),
+        }
+        for directory in iso.values():
+            Path(directory).mkdir(parents=True, exist_ok=True)
+        patcher = mock.patch.dict(os.environ, iso, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for key in ("OPENRAYNEO_REMOTE_STATE", "OPENRAYNEO_HOOKS_STATE"):
+            os.environ.pop(key, None)
 
     def tearDown(self):
         for s in self.servers:

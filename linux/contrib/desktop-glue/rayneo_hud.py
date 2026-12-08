@@ -13,46 +13,39 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from dataclasses import dataclass
 from datetime import datetime
 import http.client
 import json
 import math
 import os
 from pathlib import Path
-import re
 import shlex
 import signal
 import subprocess
 import sys
 import threading
 import time
-from typing import Callable, Iterable, TextIO
-import unicodedata
+from typing import Callable, Sequence, TextIO
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
-DEFAULT_BASE_URL = "http://127.0.0.1:8765"
-GRID_WIDTH = 20
-GRID_ROWS = 5
-MAX_FPS = 3.0
-MIN_FPS = 0.2
-DEFAULT_FPS = 2.5
-DEFAULT_INTERVAL_S = 2.0
-MIN_INTERVAL_S = 1.0 / MAX_FPS
-DEFAULT_BATTERY_TTL_S = 30.0
-DEFAULT_STATUS_POLL_S = 0.5
-START_TIMEOUT_S = 20.0
-REQUEST_TIMEOUT_S = 5.0
-STATUS_TIMEOUT_S = 6.0
+_GLUE_DIR = os.path.dirname(os.path.abspath(__file__))
+if _GLUE_DIR not in sys.path:
+    sys.path.insert(0, _GLUE_DIR)
 
-_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
-_AGENT_LINE_RE = re.compile(
-    r"^(?P<agent>\S+)\s+pid=(?P<pid>\d+)\s+(?P<state>idle|working)\s+"
-    r"generation=(?P<generation>\d+)\s+cwd=(?P<cwd>.+)$"
+from hud_board import (  # noqa: E402
+    GRID_ROWS, GRID_WIDTH, AgentSession, char_width, display_width,
+    extract_battery, format_grid, format_row, parse_supervisor_status, render_agent_board,
 )
+from remote_state import DesktopHookEntry, RemoteState, read_desktop_hooks, read_remote_state  # noqa: E402
+
+DEFAULT_BASE_URL = "http://127.0.0.1:8765"
+MAX_FPS, MIN_FPS, DEFAULT_FPS = 3.0, 0.2, 2.5
+DEFAULT_INTERVAL_S, MIN_INTERVAL_S = 2.0, 1.0 / MAX_FPS
+DEFAULT_BATTERY_TTL_S, DEFAULT_STATUS_POLL_S = 30.0, 0.5
+START_TIMEOUT_S, REQUEST_TIMEOUT_S, STATUS_TIMEOUT_S = 20.0, 5.0, 6.0
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -169,148 +162,6 @@ class HudClient:
 
     def glasses_status(self) -> dict:
         return self._request("GET", "/v1/glasses/status", timeout_s=STATUS_TIMEOUT_S)
-
-
-# ---------------------------------------------------------------------------
-# 20x5 Unicode-width-aware grid formatter
-# ---------------------------------------------------------------------------
-
-
-def _is_combining(ch: str) -> bool:
-    """True for zero-width Unicode combining marks and variation selectors (FE00..FE0F)."""
-    return (0xFE00 <= ord(ch) <= 0xFE0F) or unicodedata.category(ch) in ("Mn", "Mc", "Me")
-
-
-def char_width(ch: str) -> int:
-    """Display cell width (2 for East Asian Wide/Fullwidth, 0 for control/combining, else 1)."""
-    if _is_combining(ch) or unicodedata.category(ch) in ("Cc", "Cf", "Cs"):
-        return 0
-    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-
-
-def display_width(text: str) -> int:
-    """Total fixed-grid column width of `text`."""
-    return sum(char_width(ch) for ch in text)
-
-
-def format_row(line: str, width: int = GRID_WIDTH) -> str:
-    """Sanitize, truncate, and right-pad one row to exact `width` display cells."""
-    cleaned = _ANSI_RE.sub("", str(line)).replace("\t", " ")
-    out: list[str] = []
-    cols = 0
-    for ch in cleaned:
-        if ch in ("\r", "\n"):
-            continue
-        if _is_combining(ch):
-            if out:
-                out.append(ch)
-            continue
-        w = char_width(ch)
-        if w == 0:
-            continue
-        if cols + w > width:
-            break
-        out.append(ch)
-        cols += w
-    if cols < width:
-        out.append(" " * (width - cols))
-    return "".join(out)
-
-
-def format_grid(lines: Iterable[str], width: int = GRID_WIDTH, rows: int = GRID_ROWS) -> str:
-    """Format `lines` into an exact `width x rows` newline-joined display grid."""
-    items = list(lines)[:rows]
-    items.extend("" for _ in range(rows - len(items)))
-    return "\n".join(format_row(line, width=width) for line in items)
-
-
-# ---------------------------------------------------------------------------
-# Agent supervisor parser & board renderer
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class AgentSession:
-    agent: str
-    pid: int
-    state: str
-    generation: int
-    cwd: str
-
-    @property
-    def project(self) -> str:
-        stripped = self.cwd.strip()
-        return Path(stripped).name or stripped
-
-
-def parse_supervisor_status(output: str) -> list[AgentSession]:
-    """Parse ``tui-agent-supervisor status`` stdout into AgentSession rows."""
-    sessions: list[AgentSession] = []
-    for raw in output.splitlines():
-        line = raw.strip()
-        if not line or line == "No supervised agent sessions.":
-            continue
-        match = _AGENT_LINE_RE.match(line)
-        if match:
-            sessions.append(AgentSession(
-                agent=match.group("agent"), pid=int(match.group("pid")),
-                state=match.group("state"), generation=int(match.group("generation")),
-                cwd=match.group("cwd").strip(),
-            ))
-    return sessions
-
-
-def extract_battery(payload: dict) -> int | None:
-    """Extract battery percentage (0..100) from `/v1/glasses/status` JSON."""
-    if not isinstance(payload, dict):
-        return None
-    reply = payload.get("reply")
-    candidates = [payload.get("generalStatus"),
-                  reply.get("generalStatus") if isinstance(reply, dict) else None, payload]
-    for source in candidates:
-        if isinstance(source, dict):
-            val = source.get("battery")
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
-                level = int(round(val))
-                if 0 <= level <= 100:
-                    return level
-    return None
-
-
-def _format_agent_row(session: AgentSession, width: int = GRID_WIDTH) -> str:
-    marker = "*" if session.state == "working" else "\u00b7"
-    proj, agent = session.project, session.agent
-    avail = width - 2
-    proj_w, agent_w = display_width(proj), display_width(agent)
-    if proj_w + 1 + agent_w <= avail:
-        return f"{marker} {proj}{' ' * (avail - proj_w - agent_w)}{agent}"
-    return f"{marker} {proj}"
-
-
-def render_agent_board(
-    sessions: list[AgentSession] | None,
-    battery: int | None,
-    *,
-    now: datetime | None = None,
-    width: int = GRID_WIDTH,
-    rows: int = GRID_ROWS,
-) -> str:
-    """Render the compact `20x5` coding-agent watch board (`sessions=None` -> supervisor n/a)."""
-    bat = f"BAT {battery}%" if battery is not None else "BAT --%"
-    header = f"AGENTS{' ' * max(1, width - len('AGENTS') - len(bat))}{bat}"
-    max_agent_rows = max(0, rows - 2)
-    if sessions is None:
-        body_rows = ["supervisor n/a"]
-    elif not sessions:
-        body_rows = ["(no active agents)"]
-    else:
-        ordered = sorted(sessions, key=lambda s: 0 if s.state == "working" else 1)
-        body_rows = [_format_agent_row(s, width=width) for s in ordered[:max_agent_rows]]
-    body_rows.extend("" for _ in range(max_agent_rows - len(body_rows)))
-    clock = (now or datetime.now()).strftime("%H:%M")
-    footer_right = "[Crown=off]"
-    footer = f"{clock}{' ' * max(1, width - len(clock) - len(footer_right))}{footer_right}"
-    return format_grid([header, *body_rows, footer], width=width, rows=rows)
 
 
 # ---------------------------------------------------------------------------
@@ -459,31 +310,28 @@ def _default_supervisor_runner(cmd: list[str]) -> str | None:
 
 
 def run_watch_agents(
-    client: HudClient,
-    *,
-    interval_s: float = DEFAULT_INTERVAL_S,
-    battery_ttl_s: float = DEFAULT_BATTERY_TTL_S,
-    crown_dismiss: bool = True,
+    client: HudClient, *, interval_s: float = DEFAULT_INTERVAL_S,
+    battery_ttl_s: float = DEFAULT_BATTERY_TTL_S, crown_dismiss: bool = True,
     supervisor_cmd: list[str] | None = None,
     supervisor_runner: Callable[[list[str]], str | None] = _default_supervisor_runner,
-    stop_event: threading.Event | None = None,
-    monotonic: Callable[[], float] = time.monotonic,
-    now_fn: Callable[[], datetime] = datetime.now,
+    remote_state_path: str | os.PathLike[str] | None = None,
+    hooks_state_path: str | os.PathLike[str] | None = None,
+    remote_state_reader: Callable[[], RemoteState | None] | None = None,
+    hooks_reader: Callable[[], Sequence[DesktopHookEntry]] | None = None,
+    stop_event: threading.Event | None = None, monotonic: Callable[[], float] = time.monotonic,
+    now_fn: Callable[[], datetime] = datetime.now, time_fn: Callable[[], float] = time.time,
     max_ticks: int | None = None,
 ) -> int:
-    """Poll `tui-agent-supervisor status` + cached battery and render 20x5 HUD."""
+    """Poll supervisor, live voice-remote state, desktop hooks, and battery into 20x5 HUD."""
     stop = stop_event or threading.Event()
     poll_s = max(float(interval_s), MIN_INTERVAL_S)
     cmd = supervisor_cmd or ["tui-agent-supervisor", "status"]
-    sid = uuid.uuid4().hex
-    battery: int | None = None
-    last_battery_at = -battery_ttl_s
-    last_sent: str | None = None
-    ticks = 0
+    read_remote = remote_state_reader or (lambda: read_remote_state(remote_state_path))
+    read_hooks = hooks_reader or (lambda: read_desktop_hooks(hooks_state_path, now=time_fn()))
+    sid, battery, last_battery_at, last_sent, ticks = uuid.uuid4().hex, None, -battery_ttl_s, None, 0
 
     try:
-        resp_sid = str(client.start_captions(sid=sid, crown_dismiss=crown_dismiss).get("sid") or "")
-        if resp_sid:
+        if resp_sid := str(client.start_captions(sid=sid, crown_dismiss=crown_dismiss).get("sid") or ""):
             sid = resp_sid
         while not stop.is_set():
             now_mono = monotonic()
@@ -500,7 +348,9 @@ def run_watch_agents(
 
             output = supervisor_runner(cmd)
             sessions = None if output is None else parse_supervisor_status(output)
-            frame = render_agent_board(sessions, battery, now=now_fn())
+            frame = render_agent_board(
+                sessions, battery, remote_state=read_remote(), desktop_hooks=read_hooks(), now=now_fn(),
+            )
             if frame != last_sent:
                 try:
                     client.send_text(sid, frame, replace=True, is_final=True)
@@ -519,34 +369,24 @@ def run_watch_agents(
         _safe_stop(client, sid)
 
 
-# ---------------------------------------------------------------------------
-# CLI entrypoint
-# ---------------------------------------------------------------------------
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rayneo_hud.py",
         description="RayNeo iO 20x5 live captions HUD (stdin pipe tailer or --watch-agents board).",
     )
     default_url = os.environ.get("OPENRAYNEO_PRIMARY_URL") or os.environ.get("OPENRAYNEO_URL") or DEFAULT_BASE_URL
-    parser.add_argument("--base-url", "--url", dest="base_url", default=default_url,
-                        help="local OpenRayneo bridge URL (loopback only)")
+    parser.add_argument("--base-url", "--url", dest="base_url", default=default_url, help="loopback bridge URL")
     parser.add_argument("--token", default=None, help="bearer token (overrides env/XDG token file)")
     parser.add_argument("--title", default=None, help="optional pinned header row in pipe mode")
-    parser.add_argument("--fps", type=float, default=DEFAULT_FPS,
-                        help="max refresh rate in Hz for pipe mode (clamped <= 3.0 Hz)")
-    parser.add_argument("--watch-agents", action="store_true",
-                        help="poll tui-agent-supervisor status + glasses battery into a 20x5 board")
-    parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_S,
-                        help="polling interval in seconds for --watch-agents (default 2.0)")
-    parser.add_argument("--battery-ttl", type=float, default=DEFAULT_BATTERY_TTL_S,
-                        help="battery status cache TTL in seconds (default 30.0)")
-    parser.add_argument("--supervisor-cmd",
-                        default=os.environ.get("OPENRAYNEO_SUPERVISOR_CMD", "tui-agent-supervisor status"),
+    parser.add_argument("--fps", type=float, default=DEFAULT_FPS, help="pipe refresh rate Hz (<= 3.0)")
+    parser.add_argument("--watch-agents", action="store_true", help="poll agents + battery into 20x5 board")
+    parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_S, help="watch polling interval s")
+    parser.add_argument("--battery-ttl", type=float, default=DEFAULT_BATTERY_TTL_S, help="battery cache TTL s")
+    parser.add_argument("--supervisor-cmd", default=os.environ.get("OPENRAYNEO_SUPERVISOR_CMD", "tui-agent-supervisor status"),
                         help="command used to query agent status in --watch-agents mode")
-    parser.add_argument("--no-crown-dismiss", action="store_true",
-                        help="disable Smart Crown click/scroll dismissal for this HUD session")
+    parser.add_argument("--state-file", default=None, help="live voice-remote state JSON path")
+    parser.add_argument("--hooks-file", default=None, help="recent desktop hooks JSON path")
+    parser.add_argument("--no-crown-dismiss", action="store_true", help="disable Smart Crown dismissal")
     return parser
 
 
@@ -558,34 +398,22 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
         print(f"rayneo_hud: {err}", file=sys.stderr)
         return 2
 
-    stop_event = threading.Event()
-    prev_handlers: dict[int, object] = {}
-
-    def _on_signal(_signum: int, _frame: object) -> None:
-        stop_event.set()
-
+    stop_event, prev_handlers = threading.Event(), {}
     if threading.current_thread() is threading.main_thread():
         for sig in (signal.SIGINT, signal.SIGTERM):
             prev_handlers[sig] = signal.getsignal(sig)
-            signal.signal(sig, _on_signal)
+            signal.signal(sig, lambda _s, _f: stop_event.set())
 
     try:
         if args.watch_agents:
             return run_watch_agents(
-                client,
-                interval_s=args.interval,
-                battery_ttl_s=args.battery_ttl,
-                crown_dismiss=not args.no_crown_dismiss,
-                supervisor_cmd=shlex.split(args.supervisor_cmd),
-                stop_event=stop_event,
+                client, interval_s=args.interval, battery_ttl_s=args.battery_ttl,
+                crown_dismiss=not args.no_crown_dismiss, supervisor_cmd=shlex.split(args.supervisor_cmd),
+                remote_state_path=args.state_file, hooks_state_path=args.hooks_file, stop_event=stop_event,
             )
         return run_pipe_mode(
-            client,
-            stdin if stdin is not None else sys.stdin,
-            title=args.title,
-            fps=args.fps,
-            crown_dismiss=not args.no_crown_dismiss,
-            stop_event=stop_event,
+            client, stdin if stdin is not None else sys.stdin, title=args.title, fps=args.fps,
+            crown_dismiss=not args.no_crown_dismiss, stop_event=stop_event,
         )
     except BRIDGE_ERRORS as err:
         print(f"rayneo_hud: {err}", file=sys.stderr)

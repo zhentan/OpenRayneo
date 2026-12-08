@@ -511,6 +511,10 @@ async fn v2_loopback_hud_pipe_and_watch_agents_with_crown_dismiss() {
     let mock_sup = format!(
         "{uv_quoted} run --no-project python -c \"print('claude    pid=1234    working generation=2 cwd=/tmp/OpenRayneo')\""
     );
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let watch_rt = TempDirGuard(std::env::temp_dir().join(format!("openrayneo-v2-hud-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&watch_rt.0).expect("create isolated XDG_RUNTIME_DIR");
     let mut watch_cmd = uv_python();
     watch_cmd
         .arg(&script)
@@ -518,6 +522,9 @@ async fn v2_loopback_hud_pipe_and_watch_agents_with_crown_dismiss() {
             "--base-url", &h.base_url(), "--token", &h.token,
             "--watch-agents", "--interval", "0.15", "--supervisor-cmd", &mock_sup,
         ])
+        .env("XDG_RUNTIME_DIR", &watch_rt.0)
+        .env_remove("OPENRAYNEO_REMOTE_STATE")
+        .env_remove("OPENRAYNEO_HOOKS_STATE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
