@@ -74,13 +74,10 @@ _OPENER = build_stt_opener()
 def validate_stt_url(url: str) -> str:
     """Validate ``url`` is ``http://`` on loopback with no credentials, query, or fragment."""
     if not isinstance(url, str) or not url:
-        raise ValueError(f"STT URL must be a non-empty http:// loopback URL, got {url!r}")
+        raise ValueError("STT URL must be a non-empty http:// loopback URL")
     if "\\" in url or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
-        raise ValueError(f"STT URL contains invalid characters: {url!r}")
+        raise ValueError("STT URL contains invalid characters")
     parsed = urllib.parse.urlsplit(url)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme != "http" or host not in LOOPBACK_HOSTS:
-        raise ValueError(f"STT URL must use http:// on a loopback host, got {url!r}")
     if (
         parsed.username is not None
         or parsed.password is not None
@@ -90,11 +87,30 @@ def validate_stt_url(url: str) -> str:
         or "?" in url
         or "#" in url
     ):
-        raise ValueError(f"STT URL must not contain credentials, query, or fragment: {url!r}")
-    port = parsed.port  # raises ValueError on malformed or out-of-range port
+        raise ValueError("STT URL must not contain credentials, query, or fragment")
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "http" or host not in LOOPBACK_HOSTS:
+        raise ValueError(
+            f"STT URL must use http:// on a loopback host (got scheme={parsed.scheme!r}, host={host!r})"
+        )
+    try:
+        port = parsed.port  # raises ValueError on malformed or out-of-range port
+    except ValueError:
+        raise ValueError("STT URL port must be in 1..65535") from None
     if port == 0:
-        raise ValueError(f"STT URL port must be in 1..65535: {url!r}")
+        raise ValueError("STT URL port must be in 1..65535")
     return url
+
+
+def _derive_health_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    stripped_path = (parsed.path or "").rstrip("/")
+    suffix = "/v1/audio/transcriptions"
+    if stripped_path.endswith(suffix):
+        models_path = f"{stripped_path[: -len(suffix)]}/v1/models"
+    else:
+        models_path = "/v1/models"
+    return f"{parsed.scheme}://{parsed.netloc}{models_path}"
 
 
 def pcm_to_wav_bytes(pcm: bytes, sample_rate: int = DEFAULT_SAMPLE_RATE) -> bytes:
@@ -177,13 +193,12 @@ class HttpTranscriber:
             raise ValueError(f"STT timeout_s must be finite and positive, got {timeout_s!r}")
         self.timeout_s = timeout
         raw_key = (api_key or "").strip()
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_key):
-            raise ValueError("STT API key contains invalid control characters")
+        if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in raw_key):
+            raise ValueError("STT API key must contain only visible ASCII characters")
         self._api_key = raw_key
         self._log = log_fn if log_fn is not None else _default_log
         self._opener = opener if opener is not None else _OPENER
-        parsed = urllib.parse.urlsplit(self.url)
-        self.health_url = f"{parsed.scheme}://{parsed.netloc}/v1/models"
+        self.health_url = _derive_health_url(self.url)
 
     def __repr__(self) -> str:
         return (
@@ -205,8 +220,11 @@ class HttpTranscriber:
             with self._opener.open(request, timeout=probe_timeout) as response:
                 response.read(65536)
         except urllib.error.HTTPError as err:
-            with err:
-                err.read(2048)
+            try:
+                with err:
+                    pass
+            except (OSError, http.client.HTTPException):
+                pass
             self._log(
                 f"STT health probe {self.health_url} returned HTTP {err.code}; "
                 "continuing startup (server may still be warming up)"
@@ -236,8 +254,11 @@ class HttpTranscriber:
             with self._opener.open(request, timeout=self.timeout_s) as response:
                 raw = response.read()
         except urllib.error.HTTPError as err:
-            with err:
-                raw_err = err.read(8192)
+            try:
+                with err:
+                    raw_err = err.read(8192)
+            except (OSError, http.client.HTTPException):
+                raw_err = b""
             snippet = _redact(raw_err.decode("utf-8", "replace").strip(), self._api_key)[:200]
             if 300 <= err.code < 400:
                 msg = f"STT server HTTP {err.code} (redirects refused)"
@@ -268,6 +289,25 @@ class _TrackWhisperLanguageAction(argparse.Action):
         setattr(namespace, "_whisper_language_explicit", True)
 
 
+class _TrackTimeoutAction(argparse.Action):
+    """Store ``--stt-timeout-s`` and record explicit CLI use (clearing any stale env error)."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_stt_timeout_explicit", True)
+        setattr(namespace, "_stt_timeout_bad_env", None)
+
+
+def _parse_env_timeout(raw: str) -> tuple[float, str | None]:
+    if not raw:
+        return DEFAULT_STT_TIMEOUT_S, None
+    try:
+        val = float(raw)
+    except ValueError:
+        return DEFAULT_STT_TIMEOUT_S, raw
+    return (val, None) if (math.isfinite(val) and val > 0) else (val, raw)
+
+
 def add_stt_flags(
     parser: argparse.ArgumentParser,
     *,
@@ -280,7 +320,7 @@ def add_stt_flags(
     url_default = (active.get("OPENRAYNEO_STT_URL") or "").strip() or DEFAULT_STT_URL
     model_default = (active.get("OPENRAYNEO_STT_MODEL") or "").strip() or DEFAULT_STT_MODEL
     raw_timeout = (active.get("OPENRAYNEO_STT_TIMEOUT_S") or "").strip()
-    timeout_default: str | float = raw_timeout if raw_timeout else DEFAULT_STT_TIMEOUT_S
+    timeout_default, bad_env_timeout = _parse_env_timeout(raw_timeout)
 
     parser.add_argument(
         "--stt-backend", choices=STT_BACKENDS, default=backend_default,
@@ -295,9 +335,10 @@ def add_stt_flags(
         help=f"model name for --stt-backend http (env: OPENRAYNEO_STT_MODEL, default {DEFAULT_STT_MODEL})",
     )
     parser.add_argument(
-        "--stt-timeout-s", type=float, default=timeout_default,
+        "--stt-timeout-s", type=float, default=timeout_default, action=_TrackTimeoutAction,
         help=f"HTTP STT request timeout in seconds (default {DEFAULT_STT_TIMEOUT_S:g})",
     )
+    parser.set_defaults(_stt_timeout_explicit=False, _stt_timeout_bad_env=bad_env_timeout)
     if "--whisper-language" not in parser._option_string_actions:
         parser.add_argument(
             "--whisper-language",
@@ -325,14 +366,21 @@ def validate_stt_args(
             parser,
             f"invalid --stt-backend {backend!r}; expected one of {', '.join(STT_BACKENDS)}",
         )
-    raw_timeout = getattr(args, "stt_timeout_s", DEFAULT_STT_TIMEOUT_S)
-    try:
-        timeout_s = float(raw_timeout)
-    except (TypeError, ValueError):
-        _fail_validation(parser, "--stt-timeout-s must be finite and positive")
-        timeout_s = DEFAULT_STT_TIMEOUT_S  # unreachable when parser is set
-    if not math.isfinite(timeout_s) or timeout_s <= 0:
-        _fail_validation(parser, "--stt-timeout-s must be finite and positive")
+    explicit_timeout = getattr(args, "_stt_timeout_explicit", True)
+    bad_env_timeout = getattr(args, "_stt_timeout_bad_env", None)
+    if backend == "http" or explicit_timeout:
+        if bad_env_timeout is not None and not explicit_timeout:
+            _fail_validation(parser, "--stt-timeout-s must be finite and positive")
+        raw_timeout = getattr(args, "stt_timeout_s", DEFAULT_STT_TIMEOUT_S)
+        try:
+            timeout_s = float(raw_timeout)
+        except (TypeError, ValueError):
+            _fail_validation(parser, "--stt-timeout-s must be finite and positive")
+            timeout_s = DEFAULT_STT_TIMEOUT_S  # unreachable when parser is set
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            _fail_validation(parser, "--stt-timeout-s must be finite and positive")
+    else:
+        timeout_s = DEFAULT_STT_TIMEOUT_S
 
     url = getattr(args, "stt_url", DEFAULT_STT_URL)
     model = (getattr(args, "stt_model", DEFAULT_STT_MODEL) or "").strip()

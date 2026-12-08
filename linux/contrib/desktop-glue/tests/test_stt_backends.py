@@ -208,8 +208,17 @@ class HttpTranscriberTests(unittest.TestCase):
         self.assertNotIn(secret, logs[0])
         self.assertEqual(srv.requests[-1]["headers"].get("Authorization"), f"Bearer {secret}")
 
-        with self.assertRaises(ValueError):
-            sb.HttpTranscriber(srv.url, api_key="bad\r\nkey")
+        for bad_key in ("bad\r\nkey", "sk-\u2014secret", "sk bad key"):
+            with self.assertRaises(ValueError, msg=repr(bad_key)) as kctx:
+                sb.HttpTranscriber(srv.url, api_key=bad_key)
+            self.assertNotIn("secret", str(kctx.exception))
+            self.assertNotIn("bad", str(kctx.exception))
+
+        # Child agent env strips OPENRAYNEO_STT_API_KEY so tools/subagents never inherit it.
+        with mock.patch.dict(os.environ, {"OPENRAYNEO_STT_API_KEY": secret}):
+            cenv = var._child_env()
+            self.assertEqual(cenv.get("OPENRAYNEO_VOICE_AGENT"), "1")
+            self.assertNotIn("OPENRAYNEO_STT_API_KEY", cenv)
 
     def test_proxy_ignored_redirects_refused_and_loopback_validation(self):
         proxy = self._start_server()
@@ -254,17 +263,19 @@ class HttpTranscriberTests(unittest.TestCase):
             "http://example.com/v1/audio/transcriptions",
             "http://10.0.0.1:8000/v1/audio/transcriptions",
             "http://127.0.0.1@evil.example/v1/audio/transcriptions",
-            "http://user:pass@127.0.0.1:8000/v1/audio/transcriptions",
+            "http://user:topsecret@127.0.0.1:8000/v1/audio/transcriptions",
+            "https://user:topsecret@evil.example/v1/audio/transcriptions",
             "http://@127.0.0.1:8000/v1/audio/transcriptions",
-            "http://127.0.0.1:8000/v1/audio/transcriptions?x=1",
+            "http://127.0.0.1:8000/v1/audio/transcriptions?api_key=topsecret",
             "http://127.0.0.1:8000/v1/audio/transcriptions#frag",
             "http://127.0.0.1:0/v1/audio/transcriptions",
             "http://127.0.0.1:99999/v1/audio/transcriptions",
             "http://127.0.0.1:8000/v1\nX-Inject: 1",
             "file:///etc/passwd",
         ):
-            with self.assertRaises(ValueError, msg=bad):
+            with self.assertRaises(ValueError, msg=bad) as uctx:
                 sb.HttpTranscriber(bad)
+            self.assertNotIn("topsecret", str(uctx.exception))
 
     def test_preload_warns_without_crashing_and_malformed_responses_raise(self):
         logs: list[str] = []
@@ -276,12 +287,33 @@ class HttpTranscriberTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             tx_dead.transcribe(_make_pcm())
 
-        # Custom endpoint path still probes scheme://netloc/v1/models.
+        # Prefixed /v1/audio/transcriptions preserves path prefix; other custom paths probe /v1/models.
         custom_srv = self._start_server()
+        tx_prefixed = sb.HttpTranscriber(f"{custom_srv.base_url}/asr/v1/audio/transcriptions", log_fn=logs.append)
+        self.assertEqual(tx_prefixed.health_url, f"{custom_srv.base_url}/asr/v1/models")
+        tx_prefixed.preload()
+        self.assertEqual(custom_srv.requests[-1]["path"], "/asr/v1/models")
         tx_custom = sb.HttpTranscriber(f"{custom_srv.base_url}/custom/transcribe", log_fn=logs.append)
         self.assertEqual(tx_custom.health_url, f"{custom_srv.base_url}/v1/models")
         tx_custom.preload()
         self.assertEqual(custom_srv.requests[-1]["path"], "/v1/models")
+
+        # Broken HTTPError body read does not crash preload() and wraps as RuntimeError in transcribe().
+        class BrokenErrFp:
+            closed = False
+            def read(self, _n=-1): raise OSError("reset during 503 body")
+            def close(self): self.closed = True
+
+        broken_opener = mock.Mock()
+        broken_opener.open.side_effect = lambda req, timeout=None: (_ for _ in ()).throw(
+            sb.urllib.error.HTTPError(req.full_url, 503, "Unavailable", {}, BrokenErrFp())
+        )
+        broken_logs: list[str] = []
+        tx_broken = sb.HttpTranscriber(custom_srv.url, opener=broken_opener, log_fn=broken_logs.append)
+        tx_broken.preload()
+        self.assertEqual(len(broken_logs), 1)
+        with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+            tx_broken.transcribe(_make_pcm())
 
         # Malformed HTTP / JSON payloads raise descriptive RuntimeError.
         bad_cases = [
@@ -358,6 +390,16 @@ class CliFlagsAndWiringTests(unittest.TestCase):
             self.assertEqual(tx.timeout_s, 15.5)
             self.assertIsNone(tx.language)
             self.assertEqual(tx._api_key, "env-key-1")
+            # Stale OPENRAYNEO_STT_TIMEOUT_S must not break faster-whisper, but rejects http unless overridden.
+            for bad_to in ("bogus", "-5"):
+                p_stale = build_fn(env={"OPENRAYNEO_STT_TIMEOUT_S": bad_to})
+                a_fw = p_stale.parse_args(base_argv)
+                self.assertEqual(sb.validate_stt_args(a_fw, p_stale)[0], "faster-whisper")
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as to_ctx:
+                    sb.validate_stt_args(p_stale.parse_args([*base_argv, "--stt-backend", "http"]), p_stale)
+                self.assertEqual(to_ctx.exception.code, 2)
+                a_ovr = p_stale.parse_args([*base_argv, "--stt-backend", "http", "--stt-timeout-s", "20"])
+                self.assertEqual(sb.validate_stt_args(a_ovr, p_stale)[3], 20.0)
 
     def test_invalid_stt_flags_exit_2_before_http_on_dictate_and_voice_agent(self):
         bad_cases = (
@@ -429,6 +471,11 @@ class ChineseDismissMetaAndSystemdTests(unittest.TestCase):
         for non in (
             "不要退出这个循环",
             "请帮我关闭这个窗口",
+            "关闭ＡＰＩ",
+            "／exit",
+            "／退出",
+            "退出しないで",
+            "bye привет",
             "好了，帮我看一下测试",
             "会议什么时候结束",
             "下次再说拜拜",
@@ -458,7 +505,10 @@ class ChineseDismissMetaAndSystemdTests(unittest.TestCase):
         ):
             self.assertEqual(vrh.classify_meta_command(phrase), expected, phrase)
         for non in (
-            "/reset", "/status", "/状态", "/停止", "  /取消",
+            "/reset", "/status", "/状态", "/停止", "  /取消", "／status", "／reset",
+            "停止しないで",
+            "状态ＡＰＩ",
+            "取消하세요",
             "请帮我查看一下当前状态",
             "不要停止这个服务",
             "帮我取消刚才的修改",
@@ -511,15 +561,17 @@ class ChineseDismissMetaAndSystemdTests(unittest.TestCase):
         for tok in (
             "CUDA_DEVICE_ORDER=PCI_BUS_ID",
             "CUDA_VISIBLE_DEVICES=0",
-            "vllm serve Qwen/Qwen3-ASR-0.6B",
-            "--host 127.0.0.1 --port 8000",
-            "--gpu-memory-utilization 0.25",
+            "vllm serve Qwen/Qwen3-ASR-0.6B --host 127.0.0.1 --port 8000 --gpu-memory-utilization 0.25 --max-model-len 4096",
+            "vllm serve Qwen/Qwen3-ASR-1.7B --host 127.0.0.1 --port 8000 --gpu-memory-utilization 0.35 --max-model-len 4096",
             "WorkingDirectory=%h",
             "%h/.local/share/openrayneo/asr-venv/bin",
-            "Qwen/Qwen3-ASR-1.7B",
             "OPENRAYNEO_STT_BACKEND=http",
+            "VLLM_API_KEY",
+            "OPENRAYNEO_STT_API_KEY",
+            "EnvironmentFile=%h/.config/openrayneo/stt.env",
         ):
             self.assertIn(tok, unit)
+        self.assertNotIn("--api-key", unit)
         self.assertNotIn("0.0.0.0", unit)
         self.assertLessEqual(set(re.findall(r"/home/[^:\s/]+", unit)), {"/home/linuxbrew"})
 

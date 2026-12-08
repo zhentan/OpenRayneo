@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-import argparse, inspect, math, os, re, shlex, subprocess, threading, time
+import argparse, inspect, math, os, shlex, subprocess, threading, time, unicodedata
 from pathlib import Path
 from typing import Callable, Literal, Mapping
 
@@ -14,7 +14,7 @@ from stt_backends import add_stt_flags, build_transcriber, validate_stt_args
 from turn_detector import TurnDetectorError, add_endpoint_flags, build_turn_detector
 from voice_agent_responder import (
     AGENT_PRESETS, DEFAULT_AGENT_TIMEOUT_S, DEFAULT_HUD_SYSTEM_PROMPT,
-    MAX_REPLY_CHARS, THINKING_TEXT, clip_reply, resolve_agent_argv,
+    MAX_REPLY_CHARS, THINKING_TEXT, clip_reply, normalize_voice_phrase, resolve_agent_argv,
 )
 
 BACKENDS: tuple[str, ...] = ("auto", "agy-stream", "oneshot")
@@ -234,13 +234,11 @@ def run_voice_loop(
         stop.wait(interval)
 
 
-def _normalize_phrase(text: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9\u3400-\u4dbf\u4e00-\u9fff\s]+", "", (text or "").lower()).strip()
-    return re.sub(r"(?<=[\u3400-\u4dbf\u4e00-\u9fff])\s+(?=[\u3400-\u4dbf\u4e00-\u9fff])", "", re.sub(r"\s+", " ", cleaned))
+_normalize_phrase = normalize_voice_phrase
 
 def classify_meta_command(text: str) -> str | None:
     """Classify a standalone spoken voice-remote meta-command, or ``None`` (slash commands pass through)."""
-    if (text or "").lstrip().startswith("/"):
+    if unicodedata.normalize("NFKC", text or "").lstrip().startswith("/"):
         return None
     norm = _normalize_phrase(text)
     if norm in META_RESET_PHRASES:
