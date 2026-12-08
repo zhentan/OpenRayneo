@@ -403,7 +403,7 @@ class AtomicStateRaceCancelAndLifetimesTests(unittest.TestCase):
             ]}]}
             sess, _, log_p = _make_session(root, plan, "tool", cwd=repo, mode="plan", timeout_s=8.0)
             tracker = rs.RemoteStateTracker(path=state_path, cwd=str(repo), mode="plan")
-            tx, cap_state = iter(["run tests", "status", "stop"]), [{"active": True, "phase": "active"}]
+            tx, cap_state = iter(["run tests", "status", "stop"]), [{"active": False, "phase": "settling"}]
             client = StreamVoiceClient()
             client.get_captions = lambda: cap_state[0]
             agent = va.VoiceAgent(client, lambda _s: _PCM, lambda _p: next(tx), sess, state_tracker=tracker,

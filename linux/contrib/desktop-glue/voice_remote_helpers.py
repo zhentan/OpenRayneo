@@ -74,7 +74,9 @@ def captions_active(client: object) -> bool:
         cap = fn()
     except BRIDGE_ERRORS:
         return False
-    return isinstance(cap, dict) and (bool(cap.get("active")) or cap.get("phase") in ("starting", "active"))
+    return isinstance(cap, dict) and (
+        bool(cap.get("active")) or cap.get("phase") in ("starting", "layout", "settling", "active")
+    )
 
 
 def stop_native_safe(client: object, wake_id: str, log_fn: Callable[[str], None]) -> None:
