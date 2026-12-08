@@ -141,11 +141,20 @@ def stop_process(proc, timeout_s: float = 2.0):
         proc.wait(timeout=timeout_s)
 
 
+def _eval_turn_detector(detector, pcm: bytes, rate: int):
+    if hasattr(detector, "predict_pcm"):
+        return detector.predict_pcm(pcm, sample_rate=rate)
+    if hasattr(detector, "is_complete"):
+        return bool(detector.is_complete(pcm, sample_rate=rate))
+    return bool(detector(pcm))
+
+
 class PipeWireRecorder:
     """Capture s16le mono PCM from ``openrayneo.channel1`` via pw-record/parecord.
 
     ``record(stop_event)`` returns when ``stop_event`` is set (key release /
-    Crown exit), after ``silence_s`` of silence following speech, or at ``max_s``.
+    Crown exit), after ``silence_s`` of silence following speech (or semantic
+    end-of-turn when ``turn_detector`` is supplied), or at ``max_s``.
     A recorder that stays alive without emitting PCM is still interrupted within
     ``PIPE_POLL_S`` because reads never block longer than that.
     """
@@ -153,10 +162,17 @@ class PipeWireRecorder:
     def __init__(self, target: str = CHANNEL1_NODE, rate: int = SAMPLE_RATE,
                  silence_rms: float = 0.01, silence_s: float = 1.2, max_s: float = 120.0,
                  no_speech_s: float | None = None, backend: str | None = None,
-                 popen=subprocess.Popen):
+                 popen=subprocess.Popen, turn_detector=None,
+                 min_silence_s: float = 0.5, max_pause_s: float = 3.5,
+                 recheck_s: float = 0.5, on_turn_eval: Callable[..., object] | None = None):
         self.target, self.rate = target, rate
         self.silence_rms, self.silence_s, self.max_s = silence_rms, silence_s, max_s
         self.no_speech_s = no_speech_s
+        self.turn_detector = turn_detector
+        self.min_silence_s = max(0.1, float(min_silence_s))
+        self.max_pause_s = max(self.min_silence_s, float(max_pause_s))
+        self.recheck_s = max(0.1, float(recheck_s))
+        self.on_turn_eval = on_turn_eval
         self.backend = backend or ("pw-record" if shutil.which("pw-record") else "parecord")
         self.popen = popen
 
@@ -172,6 +188,7 @@ class PipeWireRecorder:
         chunk_bytes = int(self.rate * 0.1) * 2  # 100 ms
         captured = bytearray()
         heard_speech, silent_for, pre_speech_s = False, 0.0, 0.0
+        next_turn_check = self.min_silence_s
         started = time.monotonic()
         while not stop_event.is_set() and time.monotonic() - started < self.max_s:
             if not heard_speech and self.no_speech_s is not None:
@@ -186,10 +203,29 @@ class PipeWireRecorder:
             seconds = len(chunk) / 2 / self.rate
             if pcm_rms(chunk) >= self.silence_rms:
                 heard_speech, silent_for = True, 0.0
+                next_turn_check = self.min_silence_s
             elif heard_speech:
                 silent_for += seconds
-                if silent_for >= self.silence_s:
-                    break
+                if self.turn_detector is None:
+                    if silent_for >= self.silence_s:
+                        break
+                else:
+                    if silent_for >= self.max_pause_s - 1e-9:
+                        break
+                    if silent_for >= next_turn_check - 1e-9:
+                        try:
+                            pred = _eval_turn_detector(self.turn_detector, bytes(captured), self.rate)
+                        except (RuntimeError, OSError, ImportError, ValueError):
+                            if silent_for >= self.silence_s - 1e-9:
+                                break
+                            next_turn_check = silent_for + self.recheck_s
+                        else:
+                            if self.on_turn_eval is not None:
+                                self.on_turn_eval(pred, silent_for)
+                            complete = bool(pred.complete) if hasattr(pred, "complete") else bool(pred)
+                            if complete:
+                                break
+                            next_turn_check = silent_for + self.recheck_s
             elif self.no_speech_s is not None:
                 pre_speech_s += seconds
                 if pre_speech_s >= self.no_speech_s or time.monotonic() - started >= self.no_speech_s:

@@ -1,0 +1,265 @@
+"""Hermetic tests for Smart Turn v3 adaptive endpointing (turn_detector + PipeWireRecorder)."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import struct
+import subprocess
+import sys
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+TESTS_DIR = Path(__file__).resolve().parent
+GLUE_DIR = TESTS_DIR.parent
+for p in (str(TESTS_DIR), str(GLUE_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import dictate_backends  # noqa: E402
+import rayneo_dictate  # noqa: E402
+import turn_detector  # noqa: E402
+
+
+class FakeOnnxSession:
+    def __init__(self, probs):
+        self.probs = list(probs)
+        self.calls = []
+
+    def run(self, output_names, feed_dict):
+        self.calls.append((output_names, feed_dict))
+        val = self.probs.pop(0) if len(self.probs) > 1 else self.probs[0]
+        return [[[val]]]
+
+
+class FakeScalar:
+    def __init__(self, value: float):
+        self._value = value
+
+    def item(self) -> float:
+        return self._value
+
+
+class SmartTurnUnitTests(unittest.TestCase):
+    def test_stdlib_only_import_and_cli_help(self):
+        probe = (
+            "import sys; sys.path.insert(0, %r); import turn_detector, rayneo_dictate; "
+            "bad = {'faster_whisper', 'numpy', 'onnxruntime', 'huggingface_hub'} & set(sys.modules); "
+            "sys.exit(1 if bad else 0)" % str(GLUE_DIR)
+        )
+        proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        help_proc = subprocess.run(
+            [sys.executable, str(GLUE_DIR / "turn_detector.py"), "--help"],
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+        self.assertIn("--endpoint-mode", help_proc.stdout)
+        self.assertIn("--max-pause-s", help_proc.stdout)
+
+    def test_detector_validation_lazy_preload_and_probability_scoring(self):
+        for bad in (0.0, 1.0, -0.1, 1.5, float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                turn_detector.SmartTurnDetector(threshold=bad)
+
+        resolved_calls = []
+        session = FakeOnnxSession([FakeScalar(0.18), FakeScalar(0.87), FakeScalar(1.4)])
+
+        def resolver(repo_id, filename):
+            resolved_calls.append((repo_id, filename))
+            return "/fake/smart-turn-v3.2-cpu.onnx"
+
+        session_args = []
+
+        def factory(path, threads):
+            session_args.append((path, threads))
+            return session
+
+        seen_inputs = []
+
+        def fake_extract(normed):
+            seen_inputs.append(normed)
+            return "fake-mel-tensor"
+
+        detector = turn_detector.SmartTurnDetector(
+            threshold=0.5,
+            intra_op_threads=3,
+            session_factory=factory,
+            feature_extractor=fake_extract,
+            model_resolver=resolver,
+        )
+
+        # Empty / 1-byte PCM short-circuits without loading ONNX.
+        empty_pred = detector.predict_pcm(b"")
+        self.assertEqual((empty_pred.complete, empty_pred.probability), (False, 0.0))
+        self.assertEqual(resolved_calls, [])
+
+        # Sample rate mismatch fails loudly.
+        with self.assertRaises(ValueError):
+            detector.predict_pcm(b"\x01\x00" * 160, sample_rate=48000)
+
+        # Predict with mocked prepare_smart_turn_audio so test stays 100% numpy-free / stdlib hermetic.
+        with mock.patch.object(turn_detector, "prepare_smart_turn_audio", return_value="normed-8s") as prep:
+            p1 = detector.predict_pcm(b"\x10\x00" * 1600)
+            p2 = detector.predict_pcm(b"\x10\x00" * 1600)
+            p3 = detector.predict_pcm(b"\x10\x00" * 1600)
+            self.assertTrue(detector.is_complete(b"\x10\x00" * 1600))
+
+        self.assertEqual(resolved_calls, [(turn_detector.SMART_TURN_REPO_ID, turn_detector.SMART_TURN_FILENAME)])
+        self.assertEqual(session_args, [("/fake/smart-turn-v3.2-cpu.onnx", 3)])
+        self.assertEqual(detector.resolved_path, "/fake/smart-turn-v3.2-cpu.onnx")
+        self.assertEqual((p1.complete, round(p1.probability, 2)), (False, 0.18))
+        self.assertEqual((p2.complete, round(p2.probability, 2)), (True, 0.87))
+        self.assertEqual((p3.complete, p3.probability), (True, 1.0))  # clamped <= 1.0
+        self.assertEqual(prep.call_count, 4)
+        self.assertEqual(len(seen_inputs), 4)
+        self.assertEqual(session.calls[0][1], {"input_features": "fake-mel-tensor"})
+
+    def test_prepare_smart_turn_audio_left_pads_truncates_and_normalizes(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed in this Python environment")
+
+        # Short clip (1 s) is left-padded with 7 s of zeros before normalization.
+        ones = struct.pack("<" + "h" * 16000, *([16384] * 16000))
+        normed = turn_detector.prepare_smart_turn_audio(ones + b"\xff")  # odd byte safely trimmed
+        self.assertEqual(normed.shape, (turn_detector.SMART_TURN_SAMPLES,))
+        self.assertEqual(normed.dtype, np.float32)
+        self.assertAlmostEqual(float(normed.mean()), 0.0, places=4)
+        self.assertAlmostEqual(float(normed.std()), 1.0, places=3)
+        # First 7 s are uniform padded baseline; final 1 s is strictly greater (left-padded!).
+        self.assertLess(float(normed[:112000].mean()), float(normed[112000:].mean()))
+
+        # Pure silence normalizes cleanly to zeros with no NaN.
+        silent = turn_detector.prepare_smart_turn_audio(b"\x00\x00" * 16000)
+        self.assertFalse(bool(np.isnan(silent).any()))
+        self.assertEqual(float(np.abs(silent).max()), 0.0)
+
+        # Long clip (10 s) keeps only the trailing 8 s.
+        first_2s = struct.pack("<" + "h" * 32000, *([20000] * 32000))
+        last_8s = struct.pack("<" + "h" * 128000, *([0] * 128000))
+        truncated = turn_detector.prepare_smart_turn_audio(first_2s + last_8s)
+        self.assertEqual(float(np.abs(truncated).max()), 0.0)
+
+
+class AdaptiveRecorderTests(unittest.TestCase):
+    def setUp(self):
+        self.loud = b"\x00\x40" * 1600   # 100 ms loud speech
+        self.quiet = b"\x00\x00" * 1600  # 100 ms silence
+
+    def _stream(self, chunks):
+        pending = list(chunks)
+        return lambda _n: pending.pop(0) if pending else b""
+
+    def test_smart_turn_stops_promptly_on_complete_utterance(self):
+        evals = []
+        detector = mock.Mock()
+        detector.predict_pcm.return_value = turn_detector.TurnPrediction(True, 0.93, 15.0)
+        recorder = dictate_backends.PipeWireRecorder(
+            silence_s=1.2, turn_detector=detector, min_silence_s=0.5, max_pause_s=3.5,
+            recheck_s=0.5, on_turn_eval=lambda p, s: evals.append((p.complete, round(s, 1))),
+            backend="pw-record",
+        )
+        chunks = [self.loud] * 3 + [self.quiet] * 15
+        pcm = recorder.record_stream(self._stream(chunks), threading.Event())
+        # 3 speech + 5 quiet (0.5 s) -> stopped at min_silence_s, not silence_s or max_pause_s.
+        self.assertEqual(len(pcm), 8 * len(self.loud))
+        self.assertEqual(evals, [(True, 0.5)])
+
+    def test_smart_turn_waits_through_stutter_pause_resets_and_stops_on_finish(self):
+        evals = []
+        # Pause #1 (1.3 s stutter/thinking pause): incomplete at 0.5s & 1.0s, then speaker resumes!
+        # Pause #2 (after finishing thought): complete at 0.5s!
+        preds = iter([
+            turn_detector.TurnPrediction(False, 0.12, 14.0),
+            turn_detector.TurnPrediction(False, 0.19, 13.0),
+            turn_detector.TurnPrediction(True, 0.91, 12.0),
+        ])
+        detector = mock.Mock()
+        detector.predict_pcm.side_effect = lambda _pcm, sample_rate=16000: next(preds)
+        recorder = dictate_backends.PipeWireRecorder(
+            silence_s=0.7, turn_detector=detector, min_silence_s=0.5, max_pause_s=3.5,
+            recheck_s=0.5, on_turn_eval=lambda p, s: evals.append((p.complete, round(s, 1))),
+            backend="pw-record",
+        )
+        chunks = (
+            [self.loud] * 4      # "Can you check the..."
+            + [self.quiet] * 13  # 1.3 s pause (longer than old 0.7 s timer!)
+            + [self.loud] * 4    # "...auth handler?"
+            + [self.quiet] * 10  # trailing silence
+        )
+        pcm = recorder.record_stream(self._stream(chunks), threading.Event())
+        # Must capture 4 + 13 + 4 + 5 = 26 chunks (did NOT cut off at 0.7 s!).
+        self.assertEqual(len(pcm), 26 * len(self.loud))
+        self.assertEqual(evals, [(False, 0.5), (False, 1.0), (True, 0.5)])
+
+    def test_smart_turn_honors_max_pause_ceiling_when_always_incomplete(self):
+        evals = []
+        detector = mock.Mock()
+        detector.predict_pcm.return_value = turn_detector.TurnPrediction(False, 0.25, 10.0)
+        recorder = dictate_backends.PipeWireRecorder(
+            silence_s=0.7, turn_detector=detector, min_silence_s=0.5, max_pause_s=1.5,
+            recheck_s=0.5, on_turn_eval=lambda p, s: evals.append(round(s, 1)),
+            backend="pw-record",
+        )
+        chunks = [self.loud] * 2 + [self.quiet] * 30
+        pcm = recorder.record_stream(self._stream(chunks), threading.Event())
+        # 2 speech + 15 quiet (1.5 s max_pause_s ceiling).
+        self.assertEqual(len(pcm), 17 * len(self.loud))
+        self.assertEqual(evals, [0.5, 1.0])
+
+    def test_smart_turn_runtime_error_falls_back_to_silence_timer(self):
+        detector = mock.Mock()
+        detector.predict_pcm.side_effect = RuntimeError("onnx unavailable")
+        recorder = dictate_backends.PipeWireRecorder(
+            silence_s=0.8, turn_detector=detector, min_silence_s=0.4, max_pause_s=3.5,
+            recheck_s=0.4, backend="pw-record",
+        )
+        chunks = [self.loud] * 2 + [self.quiet] * 20
+        pcm = recorder.record_stream(self._stream(chunks), threading.Event())
+        # Checked at 0.4 s (raised, < 0.8 s), re-checked at 0.8 s (raised, >= 0.8 s -> broke!).
+        self.assertEqual(len(pcm), 10 * len(self.loud))
+        self.assertEqual(detector.predict_pcm.call_count, 2)
+
+
+class EndpointFlagTests(unittest.TestCase):
+    def test_dictate_and_shared_endpoint_flags_and_validation(self):
+        parser = rayneo_dictate.build_parser(env={})
+        args = parser.parse_args(["--daemon"])
+        self.assertEqual(args.endpoint_mode, "timer")
+        self.assertIsNone(turn_detector.build_turn_detector(args))
+
+        env_parser = rayneo_dictate.build_parser(env={"OPENRAYNEO_ENDPOINT_MODE": "smart"})
+        smart_args = env_parser.parse_args(["--daemon", "--turn-threshold", "0.6", "--max-pause-s", "4.0"])
+        self.assertEqual(smart_args.endpoint_mode, "smart")
+        det = turn_detector.build_turn_detector(smart_args)
+        self.assertIsInstance(det, turn_detector.SmartTurnDetector)
+        self.assertEqual(det.threshold, 0.6)
+
+        for bad_flags in (
+            ["--daemon", "--endpoint-mode", "smart", "--turn-threshold", "1.0"],
+            ["--daemon", "--endpoint-mode", "smart", "--turn-threshold", "nan"],
+            ["--daemon", "--endpoint-mode", "smart", "--min-silence-s", "0"],
+            ["--daemon", "--endpoint-mode", "smart", "--min-silence-s", "2.0", "--max-pause-s", "1.0"],
+            ["--daemon", "--endpoint-mode", "smart", "--turn-recheck-s", "-0.5"],
+        ):
+            p = rayneo_dictate.build_parser(env={})
+            parsed = p.parse_args(bad_flags)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                turn_detector.build_turn_detector(parsed, p)
+            self.assertEqual(ctx.exception.code, 2, bad_flags)
+
+        # Standalone argparse helper also works on arbitrary parsers.
+        custom = argparse.ArgumentParser()
+        turn_detector.add_endpoint_flags(custom, env={}, default_mode="smart")
+        parsed_custom = custom.parse_args([])
+        self.assertEqual(parsed_custom.endpoint_mode, "smart")
+
+
+if __name__ == "__main__":
+    unittest.main()

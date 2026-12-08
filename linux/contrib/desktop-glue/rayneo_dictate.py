@@ -70,6 +70,7 @@ from dictate_backends import (  # noqa: E402,F401  (re-exported public API)
     focused_window_is_terminal, is_terminal_wm_class, parse_window_calls_output,
     paste_keystroke, paste_text, pcm_rms, pipe_reader, stop_process,
 )
+from turn_detector import add_endpoint_flags, build_turn_detector  # noqa: E402
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8765"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -535,6 +536,7 @@ def build_parser(env: dict | None = None) -> argparse.ArgumentParser:
         parser.add_argument(flag, default=default)
     parser.add_argument("--whisper-language", default="en", help="'' for auto-detect")
     parser.add_argument("--silence-s", type=float, default=1.2)
+    add_endpoint_flags(parser, env=env)
     parser.add_argument("--no-preload", action="store_true", help="load Whisper on first use")
     return parser
 
@@ -544,6 +546,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.crown_mode not in CROWN_MODES:
         parser.error(f"invalid OPENRAYNEO_CROWN_MODE {args.crown_mode!r}; expected dictate or off")
+    turn_detector = build_turn_detector(args, parser)
     if args.toggle_ptt and os.path.exists(args.socket):
         try:
             print(send_control("toggle", args.socket))
@@ -556,12 +559,18 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(error))
     transcriber = WhisperTranscriber(args.model, args.device, args.compute_type,
                                      args.whisper_language or None)
-    dictator = Dictator(client, PipeWireRecorder(silence_s=args.silence_s), transcriber,
-                        language=args.language)
+    recorder = PipeWireRecorder(
+        silence_s=args.silence_s, turn_detector=turn_detector,
+        min_silence_s=args.min_silence_s, max_pause_s=args.max_pause_s,
+        recheck_s=args.turn_recheck_s,
+    )
+    dictator = Dictator(client, recorder, transcriber, language=args.language)
     if args.daemon:
         if not args.no_preload:
             transcriber.preload()
-        _log(f"daemon ready (socket {args.socket}, bridge {args.base_url}, crown {args.crown_mode})")
+            if turn_detector is not None:
+                turn_detector.preload()
+        _log(f"daemon ready (socket {args.socket}, bridge {args.base_url}, crown {args.crown_mode}, endpoint {args.endpoint_mode})")
         try:
             run_daemon(dictator, client, args.socket, crown_mode=args.crown_mode)
         except KeyboardInterrupt:
