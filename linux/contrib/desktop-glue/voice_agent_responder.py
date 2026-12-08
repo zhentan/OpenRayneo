@@ -233,6 +233,7 @@ def _parse_stream_json_line(line: str) -> tuple[str | None, str | None]:
 def _child_env() -> dict[str, str]:
     env = dict(os.environ)
     env.pop("OPENRAYNEO_STT_API_KEY", None)
+    env.pop("VLLM_API_KEY", None)
     env["OPENRAYNEO_VOICE_AGENT"] = "1"
     return env
 

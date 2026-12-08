@@ -214,11 +214,12 @@ class HttpTranscriberTests(unittest.TestCase):
             self.assertNotIn("secret", str(kctx.exception))
             self.assertNotIn("bad", str(kctx.exception))
 
-        # Child agent env strips OPENRAYNEO_STT_API_KEY so tools/subagents never inherit it.
-        with mock.patch.dict(os.environ, {"OPENRAYNEO_STT_API_KEY": secret}):
+        # Child agent env strips STT secrets so tools/subagents never inherit them.
+        with mock.patch.dict(os.environ, {"OPENRAYNEO_STT_API_KEY": secret, "VLLM_API_KEY": secret}):
             cenv = var._child_env()
             self.assertEqual(cenv.get("OPENRAYNEO_VOICE_AGENT"), "1")
             self.assertNotIn("OPENRAYNEO_STT_API_KEY", cenv)
+            self.assertNotIn("VLLM_API_KEY", cenv)
 
     def test_proxy_ignored_redirects_refused_and_loopback_validation(self):
         proxy = self._start_server()
@@ -271,6 +272,8 @@ class HttpTranscriberTests(unittest.TestCase):
             "http://127.0.0.1:0/v1/audio/transcriptions",
             "http://127.0.0.1:99999/v1/audio/transcriptions",
             "http://127.0.0.1:8000/v1\nX-Inject: 1",
+            "http://127.0.0.1:8000/v1/audio/\u2014transcriptions",
+            "http://user:topsecret＠127.0.0.1:8000/v1/audio/transcriptions",
             "file:///etc/passwd",
         ):
             with self.assertRaises(ValueError, msg=bad) as uctx:

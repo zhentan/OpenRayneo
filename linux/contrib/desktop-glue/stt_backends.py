@@ -75,7 +75,7 @@ def validate_stt_url(url: str) -> str:
     """Validate ``url`` is ``http://`` on loopback with no credentials, query, or fragment."""
     if not isinstance(url, str) or not url:
         raise ValueError("STT URL must be a non-empty http:// loopback URL")
-    if "\\" in url or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+    if "\\" in url or any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in url):
         raise ValueError("STT URL contains invalid characters")
     parsed = urllib.parse.urlsplit(url)
     if (
