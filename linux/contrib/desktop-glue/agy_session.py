@@ -245,7 +245,7 @@ class AgySession:
         self._log_fn = log_fn if log_fn is not None else (lambda m: print(f"[agy_session] {m}", file=sys.stderr, flush=True))
         self._turn_lock, self._proc_lock = threading.Lock(), threading.Lock()
         self._proc, self._stdout_buf, self._stderr_buf, self._stderr_thread, self._watchdog = None, bytearray(), deque(maxlen=64), None, None
-        self._turn_active, self._turn_cancel = False, None
+        self._turn_active, self._turn_cancel, self._eof_pending = False, None, False
         self._state, self._conversation_id, self._num_turns, self._last_error = "idle", clean_resume, 0, ""
         self._active_tools: dict[int, str] = {}
         self._active_subagents: dict[int, tuple[str, ...]] = {}
@@ -262,7 +262,8 @@ class AgySession:
 
     def _clear_proc_locked(self) -> tuple[Any, threading.Thread | None, tuple[Any, int] | None]:
         proc, err_t, wd = self._proc, self._stderr_thread, self._watchdog
-        self._proc, self._stderr_thread, self._watchdog, self._stdout_buf, self._stderr_buf = None, None, None, bytearray(), deque(maxlen=64)
+        self._proc, self._stderr_thread, self._watchdog, self._eof_pending = None, None, None, False
+        self._stdout_buf, self._stderr_buf = bytearray(), deque(maxlen=64)
         return proc, err_t, wd
     def _finish_locked(self, *, last_error: str = "", bump_turns: bool = False) -> AgySessionInfo:
         self._num_turns += int(bump_turns)
@@ -301,22 +302,24 @@ class AgySession:
         if banner:
             self._log_fn(banner)
         return snap
-    def _on_stderr_eof(self, proc: Any) -> None:
-        """Reap a warm child immediately if it dies between turns while idle."""
+    def _on_stderr_eof(self, proc: Any, on_state: Callable[[AgySessionInfo], None] | None = None) -> None:
+        """Reap an idle dead warm child and terminate any surviving workers in its process group."""
         with self._proc_lock:
-            if self._proc is not proc or self._turn_active:
+            if self._proc is not proc:
+                return
+            if self._turn_active:
+                self._eof_pending = True
                 return
         try: proc.wait(timeout=1.5)
         except (OSError, subprocess.TimeoutExpired): pass
-        snap, wd = None, None
+        snap, err_t, wd = None, None, None
         with self._proc_lock:
             if self._proc is proc and not self._turn_active and proc.poll() is not None:
-                _, _, wd = self._clear_proc_locked()
-                _close_pipes(proc)
+                _, err_t, wd = self._clear_proc_locked()
                 snap = self._snapshot_locked()
-        _disarm_watchdog(wd)
         if snap is not None:
-            _emit(self._on_state, None, snap)
+            _reap(proc, None if err_t is threading.current_thread() else err_t, wd)
+            _emit(self._on_state, on_state, snap)
 
     def _spawn_process(self, argv: list[str]) -> Any:
         preexec = _linux_pdeathsig_preexec(os.getpid())
@@ -454,10 +457,15 @@ class AgySession:
                     raise (TurnCancelledError("turn cancelled during agent inference") if is_cancelled() else AgentCommandError(msg)) from None
                 return self._read_turn(proc, buf, err_buf, err_t, is_cancelled, on_delta, on_activity, on_state)
             finally:
+                dead_proc = None
                 with self._proc_lock:
                     self._turn_active = False
                     if self._turn_cancel is turn_cancel:
                         self._turn_cancel = None
+                    if self._proc is not None and (self._eof_pending or self._proc.poll() is not None):
+                        dead_proc, self._eof_pending = self._proc, False
+                if dead_proc is not None:
+                    self._on_stderr_eof(dead_proc, on_state)
 
     def _read_turn(
         self, proc: Any, buf: bytearray, err_buf: deque[str], err_t: threading.Thread | None,

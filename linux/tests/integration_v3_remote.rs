@@ -47,8 +47,9 @@ while True:
     rec({"k": "turn", "pid": os.getpid(), "turn": idx, "content": json.loads(raw).get("message", {}).get("content", "")})
     for ev in plan["turns"][min(idx, len(plan["turns"]) - 1)].get("events", []):
         if ev.get("_spawn_worker"):
-            subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            wp = subprocess.Popen([sys.executable, "-c", "import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); os.write(1, b'1\\n'); os.close(1); time.sleep(60)"],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            wp.stdout.readline(); wp.stdout.close()
         elif gate := ev.get("_wait"):
             if sig := ev.get("_sig"): t = Path(sig + ".tmp"); t.write_text(str(os.getpid()), "utf-8"); os.replace(t, sig)
             while not Path(gate).exists(): time.sleep(0.01)
@@ -465,22 +466,28 @@ async fn v3_hybrid_hud_liveness_hook_delivery_and_cache_fallback() {
     let (h, env) = (V3Harness::start("v3-tok-3").await, TempEnv::new("VoiceProj"));
     let responder = spawn_hud_prompt_responder(h.transport.clone());
     let (notify_py, hud_py, gate, sig) = (glue_dir().join("rayneo_notify.py"), glue_dir().join("rayneo_hud.py"), env.root.join("hud.gate"), env.root.join("hud.sig"));
+    let tool_turn = json!({"events": [ev_init("cid-hud-1"), ev_tool(1, "run_command", "running", Some("cargo test")), {"_wait": gate.to_string_lossy(), "_sig": sig.to_string_lossy()}, ev_tool(1, "run_command", "done", None), ev_res("ok")]});
     let run = launch_voice_driver(&env, &h, DriverSpec {
-        with_xdg_rt: true, extra_argv: &[], transcripts: vec!["run tests", "status"],
-        plan: json!({"turns": [{"events": [ev_init("cid-hud-1"), ev_tool(1, "run_command", "running", Some("cargo test")), {"_wait": gate.to_string_lossy(), "_sig": sig.to_string_lossy()}, ev_tool(1, "run_command", "done", None), ev_res("ok")]}]}),
-        extra_cfg: json!({}), extra_env: &[], reg_file: None,
+        with_xdg_rt: true, extra_argv: &[], transcripts: vec!["run tests", "status", "run tests 2"],
+        plan: json!({"turns": [tool_turn.clone(), tool_turn]}), extra_cfg: json!({}), extra_env: &[], reg_file: None,
     }).await;
     let state_path = env.rt.join("openrayneo-remote.json");
+    let wait_tool_pid = || async {
+        wait_until(Duration::from_secs(8), || {
+            let p = std::fs::read_to_string(&sig).ok()?.trim().parse::<u32>().ok()?;
+            (serde_json::from_str::<Value>(&std::fs::read_to_string(&state_path).ok()?).ok()?["state"] == json!("tool")).then_some(p)
+        }).await.expect("tool state active")
+    };
     h.emit_wake();
-    let stub_pid = wait_until(Duration::from_secs(8), || {
-        let p = std::fs::read_to_string(&sig).ok()?.trim().parse::<u32>().ok()?;
-        (serde_json::from_str::<Value>(&std::fs::read_to_string(&state_path).ok()?).ok()?["state"] == json!("tool")).then_some(p)
-    }).await.expect("tool state active");
-    // Live "status" overlay wake while tool is running reports active tool WITHOUT killing agy!
+    let stub_pid = wait_tool_pid().await;
+    // Live "status" overlay wake while tool is running reports active tool WITHOUT killing agy (#2)!
     h.emit_wake();
     let sid_st = wait_reply_done(&h, 1).await;
     let st_txt: String = reply_chunks(&h.decode_sent_frames(), &sid_st).into_iter().map(|(t, _)| t).collect();
     assert!(st_txt.contains("Status: tool") && st_txt.contains("cargo test") && proc_live_identity(stub_pid).is_some(), "live status: {st_txt}");
+    std::fs::write(&gate, "go").expect("release turn 1");
+    wait_until(Duration::from_secs(8), || (read_json(&state_path)["state"] == json!("idle")).then_some(())).await.expect("turn 1 idle");
+    let _ = std::fs::remove_file(&gate); let _ = std::fs::remove_file(&sig);
 
     let run_hook = |suppress: bool, payload: &'static str| {
         let mut cmd = env.uv_python(&h.base_url(), &h.token, true);
@@ -510,7 +517,9 @@ async fn v3_hybrid_hud_liveness_hook_delivery_and_cache_fallback() {
         h.decode_sent_frames().into_iter().filter(|m| m.protocol_id == PROTO_CAPTIONS && m.message_type == Some(CAPTIONS_TYPE_TEXT))
             .filter_map(|m| { let j = m.json?; Some((j["sid"].as_str()?.into(), j["content"]["source_transcript"].as_str()?.into())) }).collect()
     };
-    // Open --watch-agents WHILE agy is actively running cargo test (takes over 0x13 WITHOUT cancelling agy!).
+    // Fresh attached wake into tool state (NO prior overlay/detach!) -> direct --watch-agents 0x13 takeover must NOT cancel agy (#1)!
+    h.emit_wake();
+    assert_eq!(wait_tool_pid().await, stub_pid);
     let mut hud = spawn_hud(&env, true);
     let (hud_sid, idx_a) = wait_until(Duration::from_secs(8), || {
         let fs = cap_frames(); let (sid, txt) = fs.last()?;

@@ -137,6 +137,11 @@ class VoiceRemoteHelpersAndSystemdTests(unittest.TestCase):
             self.assertEqual(vrh.detect_git_repo_branch(str(repo)), "demo-repo@main")
             st = vrh.format_status_reply(va.AgentResponder(["echo"]), str(repo), "accept-edits")
             self.assertIn("demo-repo@main", st); self.assertIn("idle", st)
+            p_env = va.build_parser({"OPENRAYNEO_AGY_MODE": "plan", "OPENRAYNEO_AGY_MODEL": "m-env", "OPENRAYNEO_AGY_CMD": "agy-env", "OPENRAYNEO_AGY_CWD": str(b)})
+            a_env = p_env.parse_args([])
+            with mock.patch.dict(os.environ, {}, clear=True):
+                _, _, cwd_env, _ = vrh.validate_voice_args(p_env, a_env)
+            self.assertEqual((a_env.mode, a_env.agy_model, a_env.agy_cmd, cwd_env), ("plan", "m-env", "agy-env", str(b)))
 
     def test_systemd_unit_lists_all_7_modules_and_preserves_portability(self):
         unit = (LINUX_DIR / "systemd" / "openrayneo-voice-agent.service").read_text(encoding="utf-8")

@@ -320,19 +320,34 @@ class AgySessionUnitAndProtocolTests(unittest.TestCase):
             self.assertEqual((states[-1].state, states[-1].active_tool, states[-1].subagents), ("idle", "", ()))
 
     def test_zero_replay_crash_safety_and_post_init_prompt_lifetime(self):
-        # (a) Warm child killed while idle -> reaped automatically (ZERO zombie without test calling wait!) -> respawns with --resume.
+        # (a) Warm child killed while idle -> reaped automatically AND surviving stderr=DEVNULL PGID worker is killed -> respawns with --resume.
         with tempfile.TemporaryDirectory() as tmp:
-            plan = {"turns": [{"events": [_ev_init("cid-respawn"), _ev_res("ok")]}]}
+            gfile = Path(tmp) / "idle_worker.pid"
+            plan = {"turns": [{"events": [_ev_init("cid-respawn"), _ev_res("ok")], "spawn_grandchild_file": str(gfile)}]}
             cmd, _, log_path, _, popen, procs = self._make_harness(tmp, plan)
             with agy.AgySession(agy_cmd=cmd, cwd=tmp, timeout_s=5.0, popen=popen, log_fn=lambda _: None) as sess:
                 self.assertEqual(sess.respond("t1"), "ok")
-                pid1 = sess.pid
+                pid1, gpid = sess.pid, int(gfile.read_text(encoding="utf-8").strip())
                 procs[0].kill()
                 self.assertTrue(_wait_dead(pid1, timeout_s=2.5), f"idle dead warm child {pid1} lingered as zombie")
+                self.assertTrue(_wait_dead(gpid, timeout_s=2.5), f"PGID worker {gpid} outlived idle warm child {pid1}")
                 self.assertIsNotNone(procs[0].poll())
                 self.assertFalse(sess.snapshot().alive)
                 self.assertEqual(sess.respond("t2"), "ok")
                 self.assertNotEqual(sess.pid, pid1)
+
+        # (a2) Child exiting right after result (during on_state callback while _turn_active is still True) is reaped in finally.
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = {"turns": [{"events": [_ev_init("cid-race"), _ev_res("ok")], "exit_code": 0}]}
+            cmd, _, _, _, popen, procs = self._make_harness(tmp, plan)
+            def _slow_state(info):
+                if info.state == "idle" and procs:
+                    time.sleep(0.15)  # let child exit and stderr EOF fire while _turn_active is still True
+            with agy.AgySession(agy_cmd=cmd, cwd=tmp, timeout_s=5.0, popen=popen, log_fn=lambda _: None) as sess:
+                self.assertEqual(sess.respond("t1", on_state=_slow_state), "ok")
+                self.assertTrue(_wait_dead(procs[0].pid, timeout_s=2.0), "post-result exiting child remained zombie")
+                self.assertIsNotNone(procs[0].poll())
+                self.assertFalse(sess.snapshot().alive)
             spawns = [e for e in _read_jsonl(log_path) if e["kind"] == "spawn"]
             self.assertEqual(len(spawns), 2)
             self.assertEqual(spawns[1]["argv"][spawns[1]["argv"].index("--resume") + 1], "cid-respawn")

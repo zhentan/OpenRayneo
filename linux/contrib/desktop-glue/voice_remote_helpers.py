@@ -332,6 +332,18 @@ def call_factory(factory, *args):
     has_var = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
     return factory(*args[: (len(args) if has_var else min(len(pos), len(args)))])
 
+class _TrackFlagAction(argparse.Action):
+    """Store option value and record canonical flag name so env defaults are distinguished from CLI flags."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        flags = getattr(namespace, "_explicit_agy_flags", None)
+        if flags is None:
+            flags = set()
+            setattr(namespace, "_explicit_agy_flags", flags)
+        flags.add(self.option_strings[0])
+
+
 def build_voice_parser(
     env: Mapping[str, str] | None, *, default_base_url: str, default_max_history: int,
     default_history_ttl_s: float, default_no_speech_s: float, default_silence_s: float,
@@ -339,21 +351,26 @@ def build_voice_parser(
 ) -> argparse.ArgumentParser:
     """Construct the CLI argument parser for ``rayneo_voice_agent.py``."""
     active = os.environ if env is None else env
+    default_mode = (active.get("OPENRAYNEO_AGY_MODE") or DEFAULT_AGY_MODE).strip() or DEFAULT_AGY_MODE
     parser = argparse.ArgumentParser(
         prog="rayneo_voice_agent.py",
         description="RayNeo iO two-way 0x0d voice agent loop (Whisper ASR -> streaming coding agent -> reply).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser._voice_env = None if env is None else dict(env)  # type: ignore[attr-defined]
     parser.add_argument("--base-url", default=active.get("OPENRAYNEO_PRIMARY_URL", default_base_url))
     parser.add_argument("--preset", choices=tuple(AGENT_PRESETS), default="agy")
     parser.add_argument("--backend", choices=BACKENDS, default="auto")
-    parser.add_argument("--mode", choices=AGY_MODES, default=None)
-    parser.add_argument("--agy-model", "--agent-model", dest="agy_model", default=None)
+    parser.add_argument("--mode", choices=AGY_MODES, default=default_mode, action=_TrackFlagAction)
+    parser.add_argument("--agy-model", "--agent-model", dest="agy_model", action=_TrackFlagAction,
+                        default=(active.get("OPENRAYNEO_AGY_MODEL") or "").strip() or None)
+    parser.add_argument("--agy-cmd", action=_TrackFlagAction,
+                        default=(active.get("OPENRAYNEO_AGY_CMD") or "").strip() or "agy")
     parser.add_argument("--continue", dest="continue_last", action="store_true")
     parser.add_argument("--next-round-mode", choices=("follow-up", "hold", "dismiss"), default="follow-up")
     for flag, default in (
         ("--agent-cmd", None), ("--cwd", None), ("--project", None), ("--resume", None),
-        ("--agy-cmd", None), ("--state-file", None), ("--system-prompt", DEFAULT_HUD_SYSTEM_PROMPT),
+        ("--state-file", None), ("--system-prompt", DEFAULT_HUD_SYSTEM_PROMPT),
         ("--model", "large-v3-turbo"), ("--device", "cuda"),
         ("--compute-type", "float16"), ("--whisper-language", "en"),
     ):
@@ -373,26 +390,30 @@ def validate_voice_args(
     parser: argparse.ArgumentParser, args: argparse.Namespace, env: Mapping[str, str] | None = None,
 ) -> tuple[str, float, str, list[str]]:
     """Validate CLI flags before any HTTP call or subprocess spawn; returns ``(backend, timeout_s, cwd, agent_argv)``."""
-    active = os.environ if env is None else env
+    parser_env = getattr(parser, "_voice_env", None)
+    active = env if env is not None else (parser_env if parser_env is not None else os.environ)
+    explicit_tracked = set(getattr(args, "_explicit_agy_flags", ()))
     try:
         backend = resolve_backend(args.backend, args.preset, args.agent_cmd)
     except ValueError as error:
         parser.error(str(error))
     if backend == "oneshot":
         bad_flags = [flag for flag, explicit in (
-            ("--cwd", args.cwd is not None), ("--mode", args.mode is not None),
-            ("--project", args.project is not None), ("--agy-model", args.agy_model is not None),
-            ("--agy-cmd", args.agy_cmd is not None), ("--resume", args.resume is not None),
+            ("--cwd", args.cwd is not None), ("--mode", "--mode" in explicit_tracked),
+            ("--project", args.project is not None), ("--agy-model", "--agy-model" in explicit_tracked),
+            ("--agy-cmd", "--agy-cmd" in explicit_tracked), ("--resume", args.resume is not None),
             ("--continue", bool(args.continue_last)), ("--state-file", args.state_file is not None),
         ) if explicit]
         if bad_flags:
             parser.error(f"{', '.join(bad_flags)} require --backend agy-stream (not supported with oneshot backend)")
-        args.mode = DEFAULT_AGY_MODE
-        args.agy_cmd = "agy"
-    else:
-        args.mode = args.mode if args.mode is not None else ((active.get("OPENRAYNEO_AGY_MODE") or DEFAULT_AGY_MODE).strip() or DEFAULT_AGY_MODE)
-        args.agy_model = args.agy_model if args.agy_model is not None else ((active.get("OPENRAYNEO_AGY_MODEL") or "").strip() or None)
-        args.agy_cmd = args.agy_cmd if args.agy_cmd is not None else ((active.get("OPENRAYNEO_AGY_CMD") or "").strip() or "agy")
+        args.mode, args.agy_cmd = DEFAULT_AGY_MODE, "agy"
+    elif env is not None:
+        if "--mode" not in explicit_tracked:
+            args.mode = (active.get("OPENRAYNEO_AGY_MODE") or DEFAULT_AGY_MODE).strip() or DEFAULT_AGY_MODE
+        if "--agy-model" not in explicit_tracked:
+            args.agy_model = (active.get("OPENRAYNEO_AGY_MODEL") or "").strip() or None
+        if "--agy-cmd" not in explicit_tracked:
+            args.agy_cmd = (active.get("OPENRAYNEO_AGY_CMD") or "").strip() or "agy"
     if args.mode not in AGY_MODES:
         parser.error(f"invalid --mode {args.mode!r}; expected one of {', '.join(AGY_MODES)}")
     if args.resume is not None and not args.resume.strip():
