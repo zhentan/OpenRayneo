@@ -20,6 +20,10 @@ if _GLUE_DIR not in sys.path:
     sys.path.insert(0, _GLUE_DIR)
 
 from agy_session import AGY_MODES, AgySession, DEFAULT_AGY_MODE, DEFAULT_AGY_TIMEOUT_S  # noqa: E402
+from crown_cancel import (  # noqa: E402
+    CrownCancelTracker, complete_crown_button_cancel, handle_voice_exit, post_crown_cancelled,
+    sync_voice_snapshot, try_consume_crown_button_wake,
+)
 from dictate_backends import PipeWireRecorder, WhisperTranscriber  # noqa: E402
 from rayneo_dictate import (  # noqa: E402
     BRIDGE_ERRORS, BridgeClient, DEFAULT_BASE_URL, POLL_INTERVAL_S, _read_token,
@@ -69,6 +73,7 @@ class VoiceAgent:
         show_thinking: bool = False, stream_replies: bool = False,
         dismiss_on_empty: bool = False, dismiss_empty_follow_up: bool = False,
         enable_voice_dismiss: bool = False,
+        enable_crown_cancel: bool = True,
         follow_up_recorder=None, monotonic: Callable[[], float] = time.monotonic,
         state_tracker: RemoteStateTracker | None = None,
         enable_meta_commands: bool = False, cwd: str = "", mode: str = "",
@@ -80,12 +85,14 @@ class VoiceAgent:
         self.history_ttl_s, self._monotonic = max(0.0, float(history_ttl_s)), monotonic
         self.show_thinking, self.stream_replies = bool(show_thinking), bool(stream_replies)
         self.dismiss_on_empty, self.dismiss_empty_follow_up = bool(dismiss_on_empty), bool(dismiss_empty_follow_up)
-        self.enable_voice_dismiss = bool(enable_voice_dismiss)
+        self.enable_voice_dismiss, self.enable_crown_cancel = bool(enable_voice_dismiss), bool(enable_crown_cancel)
         self.state_tracker, self.enable_meta_commands = state_tracker, bool(enable_meta_commands)
         self.cwd, self.mode = cwd or os.getcwd(), mode
         self._lock, self._state_lock, self._state_owner = threading.Lock(), threading.Lock(), None
         self._thread: threading.Thread | None = None
         self._stop_event = self._cancel_event = self._reply_suppressed = None
+        self._crown_cancel, self._crown_cancel_event = CrownCancelTracker(enable_crown_cancel), None
+        self._shutdown_event = threading.Event()
         self._wake_id, self._capturing, self._in_responder, self._last_turn_at = None, False, False, None
         self._overlay_thread: threading.Thread | None = None
         self._overlay_wake_id = self._overlay_stop = self._overlay_cancel = None
@@ -152,6 +159,13 @@ class VoiceAgent:
             self._state_owner = None
             return ok
 
+    def _ensure_idle_state(self) -> None:
+        if self.state_tracker is None:
+            return
+        with self._state_lock:
+            if self._state_owner is None and self.state_tracker.current_state.state != "idle":
+                self.state_tracker.update("idle", conversation_id=self._responder_cid(), active_tool="", subagents=())
+
     def _responder_cid(self) -> str | None:
         return (getattr(snap_fn(), "conversation_id", None) or "") if callable(snap_fn := getattr(self.responder, "snapshot", None)) else None
 
@@ -185,9 +199,11 @@ class VoiceAgent:
                 self._cancel_responder_safe()
             self._exit_native(dismiss_id)
             return True
-        is_busy, busy_cancel = False, False
+        is_busy, busy_cancel, crown_btn = False, False, False
         with self._lock:
-            if self.busy:
+            if try_consume_crown_button_wake(self, event):
+                crown_btn = True
+            elif self.busy:
                 if self._wake_id != wake_id and self.enable_meta_commands and not self._capturing and not self._overlay_busy:
                     self._start_native_capture(wake_id)
                     if self._reply_suppressed is not None:
@@ -223,6 +239,8 @@ class VoiceAgent:
                     name="rayneo-voice-turn", daemon=True,
                 )
                 self._thread.start()
+        if crown_btn:
+            return complete_crown_button_cancel(self, wake_id, _log)
         if is_busy:
             if busy_cancel:
                 self._cancel_responder_safe()
@@ -230,56 +248,18 @@ class VoiceAgent:
         return True
 
     def on_exit(self, event: dict) -> None:
-        event_wake, need_cancel = event.get("wakeID"), False
-        with self._lock:
-            if self._overlay_busy and event_wake in (None, self._overlay_wake_id):
-                self._cancel_overlay_locked()
-            detached = self._reply_suppressed is not None and self._reply_suppressed.is_set()
-            if not detached and (not self.busy or event_wake in (None, self._wake_id)):
-                if self.history_ttl_s <= 0.0:
-                    self._history.clear()
-                need_cancel = self._cancel_locked()
-        if need_cancel:
-            self._cancel_responder_safe()
+        handle_voice_exit(self, event)
 
     def sync_snapshot(self, snapshot: dict) -> None:
-        """Cancel obsolete turns on disconnect/takeover, keeping ``agy`` alive when ``0x13`` HUD or overlay owns display."""
-        if not isinstance(snapshot, dict):
-            return
-        active, snap_wake, need_cancel, check_captions = bool(snapshot.get("active")), snapshot.get("wakeID"), False, False
-        with self._lock:
-            detached = self._reply_suppressed is not None and self._reply_suppressed.is_set()
-            if not active:
-                self._cancel_overlay_locked()
-                if not detached:
-                    if self.busy and self.enable_meta_commands and not self._capturing:
-                        check_captions = True
-                    else:
-                        if self.history_ttl_s <= 0.0:
-                            self._history.clear()
-                        need_cancel = self._cancel_locked()
-            else:
-                if self._overlay_busy and self._overlay_wake_id is not None and snap_wake != self._overlay_wake_id:
-                    self._cancel_overlay_locked()
-                if self._wake_id is not None and snap_wake != self._wake_id:
-                    if not (detached or (self._overlay_busy and snap_wake == self._overlay_wake_id)):
-                        need_cancel = self._cancel_locked()
-        if check_captions:
-            if self._captions_active():
-                with self._lock:
-                    if self._reply_suppressed is not None:
-                        self._reply_suppressed.set()
-                return
-            with self._lock:
-                if self._reply_suppressed is None or not self._reply_suppressed.is_set():
-                    if self.history_ttl_s <= 0.0:
-                        self._history.clear()
-                    need_cancel = self._cancel_locked()
-        if need_cancel:
-            self._cancel_responder_safe()
+        """Cancel obsolete turns on disconnect/takeover and handle standalone Smart Crown cancel."""
+        sync_voice_snapshot(self, snapshot)
 
     def stop(self, wait: bool = True, timeout: float | None = None) -> None:
+        self._shutdown_event.set()
         with self._lock:
+            self._crown_cancel.reset_for_stop()
+            if self._crown_cancel_event is not None:
+                self._crown_cancel_event.clear()
             self._cancel_overlay_locked()
             need_cancel, thread, ov_thread = self._cancel_locked(), self._thread, self._overlay_thread
         if need_cancel:
@@ -408,10 +388,13 @@ class VoiceAgent:
                 active_tool=getattr(info, "active_tool", "") or "", subagents=getattr(info, "subagents", ()) or (),
             )
         prompt = self._build_prompt(transcript, history_snapshot)
+        crown_cancel_ev = threading.Event()
         with self._lock:
             if cancel_event.is_set():
                 return
-            self._in_responder = True
+            self._in_responder, self._crown_cancel_event = True, crown_cancel_ev
+            self._crown_cancel.on_responder_enter(wake_id, self._monotonic())
+        raw_answer, resp_err, should_post_cancel = None, None, False
         try:
             raw_answer = invoke_responder(
                 self.responder, prompt, cancel_event,
@@ -420,15 +403,29 @@ class VoiceAgent:
                 on_state=_on_state if self.state_tracker is not None else None,
             )
         except TurnCancelledError:
-            return
+            pass
         except Exception as error:
-            _log(f"agent failed for {wake_id}: {error}")
-            self._post_error(wake_id, str(error) or type(error).__name__, transcript, cancel_event, suppressed=suppressed)
-            return
+            resp_err = error
         finally:
             with self._lock:
                 self._in_responder = False
+                if self._crown_cancel_event is crown_cancel_ev:
+                    self._crown_cancel_event = None
+                self._crown_cancel.on_responder_exit(wake_id)
+                should_post_cancel = (
+                    crown_cancel_ev.is_set() and not suppressed.is_set() and not self._shutdown_event.is_set()
+                )
+        if should_post_cancel:
+            post_crown_cancelled(
+                self, wake_id, transcript, has_emitted=sender.has_emitted,
+                suppressed=suppressed, log_fn=_log, reason="crown click",
+            )
+            return
         if cancel_event.is_set():
+            return
+        if resp_err is not None:
+            _log(f"agent failed for {wake_id}: {resp_err}")
+            self._post_error(wake_id, str(resp_err) or type(resp_err).__name__, transcript, cancel_event, suppressed=suppressed)
             return
         if not (raw_answer or "").strip():
             self._post_error(wake_id, "agent returned an empty reply", transcript, cancel_event, suppressed=suppressed)
@@ -566,6 +563,7 @@ def run_voice_agent_cli(
             next_round_mode=args.next_round_mode, history_ttl_s=args.history_ttl_s,
             show_thinking=not args.no_thinking, stream_replies=not args.no_stream,
             dismiss_on_empty=True, dismiss_empty_follow_up=True, enable_voice_dismiss=True,
+            enable_crown_cancel=not args.no_crown_cancel,
             follow_up_recorder=follow_up_recorder, state_tracker=state_tracker,
             enable_meta_commands=(backend == "agy-stream"), cwd=cwd, mode=args.mode,
         )

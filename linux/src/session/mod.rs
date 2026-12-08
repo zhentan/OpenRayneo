@@ -83,6 +83,7 @@ struct NativeData {
     error: Option<String>,
     events: VecDeque<Value>,
     sequence: u64,
+    pub(super) crown_click_sequence: u64,
     pub(super) last_reply_sid: Option<String>,
     last_advanced_sid: Option<String>,
     retired_reply_sids: VecDeque<String>,
@@ -517,6 +518,7 @@ impl Inner {
             "error": n.error,
             "events": n.events,
             "sequence": n.sequence,
+            "crownClickSequence": n.crown_click_sequence,
             "lastReplySID": n.last_reply_sid,
             "officialCloudEnabled": false,
         })

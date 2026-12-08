@@ -14,7 +14,7 @@
 use super::{Inner, CROWN_DISMISS_GRACE};
 use crate::protocol::messages::{
     build_native_assistant_control_frame, build_notification_frame, build_prompt_exit_frame,
-    parse_crown_telemetry, PROMPT_TYPE_AUDIO, PROMPT_TYPE_EXIT, PROMPT_TYPE_RESULT,
+    parse_crown_telemetry, CrownTelemetry, PROMPT_TYPE_AUDIO, PROMPT_TYPE_EXIT, PROMPT_TYPE_RESULT,
 };
 use crate::protocol::{PROTO_CAPTIONS, PROTO_LAUNCHER, PROTO_NATIVE_ASSISTANT, PROTO_PROMPT};
 use crate::types::{
@@ -347,10 +347,13 @@ impl SessionCoordinator {
 
     fn handle_launcher(&self, msg: &RemoteMessage) {
         self.handle_launcher_inbound(msg);
-        if parse_crown_telemetry(msg).is_none() {
+        let Some(telemetry) = parse_crown_telemetry(msg) else {
             return;
-        }
+        };
         let mut inner = self.lock();
+        if telemetry == CrownTelemetry::Click {
+            inner.native.crown_click_sequence += 1;
+        }
         if matches!(inner.state, SessionState::PromptAlert(_)) && inner.alert.accepted {
             if let Some(opened_at) = inner.alert.opened_at {
                 if opened_at.elapsed() >= self.crown_grace {

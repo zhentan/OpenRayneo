@@ -402,7 +402,7 @@ def build_voice_parser(
         ("--native-duration", int, 60), ("--poll-interval-s", float, poll_interval_s),
     ):
         parser.add_argument(flag, type=typ, default=default)
-    for flag in ("--no-thinking", "--no-stream", "--no-preload"):
+    for flag in ("--no-thinking", "--no-stream", "--no-preload", "--no-crown-cancel"):
         parser.add_argument(flag, action="store_true")
     add_endpoint_flags(parser, env=active, default_mode="smart")
     return parser
@@ -497,11 +497,13 @@ class AppendStreamSender:
         self._monotonic, self._stream_cap = monotonic, max(1, max_reply_chars - 3)
         self._emitted_answer, self._latest_full, self._last_stream_at = "", "", 0.0
         self._cap_reached = self._stream_aborted = self._delivery_uncertain = self._thinking_sent = False
+        self.has_emitted = False
         self._status_count, self._last_status_line = 0, ""
 
     def _post_non_final(self, text: str, *, is_answer: bool = False) -> bool:
         outcome = self._post_fn(text, final=False)
         if outcome == "ok":
+            self.has_emitted = True
             return True
         self._stream_aborted = True
         if is_answer and outcome != "rejected":

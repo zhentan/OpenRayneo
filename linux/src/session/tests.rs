@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::http::test_support::{inbound, TestAudio, TestTransport};
-use crate::protocol::{PROTO_NATIVE_ASSISTANT as NA, PROTO_NOTIFICATION, PROTO_PROMPT as PR};
+use crate::protocol::{
+    PROTO_LAUNCHER as LN, PROTO_NATIVE_ASSISTANT as NA, PROTO_NOTIFICATION, PROTO_PROMPT as PR,
+};
 use crate::types::InboundEvent;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
@@ -394,4 +396,65 @@ async fn native_start_send_failure_cleans_up_and_inbound_exit_ends_capture() {
     c.start_native(Some(&id2), None).await.unwrap();
     c.handle_inbound(inbound(NA, 8, None, None));
     assert_eq!((c.state(), a.stops()), (SessionState::Idle, 3));
+}
+
+#[tokio::test]
+async fn crown_click_sequence_tracks_live_key_press_without_dismissing_native() {
+    let (c, t, a) = harness(100);
+    let analytics = |cmd: &str, data: Value| {
+        inbound(LN, 76, Some(json!({ "cmd": cmd, "payload": { "data": data } })), None)
+    };
+    let click_str = || {
+        analytics(
+            "analytics_log",
+            Value::String(json!({ "extras": { "event_name": "KEY_PRESS" } }).to_string()),
+        )
+    };
+    let scroll_str = || {
+        analytics(
+            "analytics_log",
+            Value::String(json!({ "extras": { "action_type": "scroll" } }).to_string()),
+        )
+    };
+    let bulk_click = || {
+        analytics(
+            "analytics_log_bulk",
+            Value::String(json!([{ "extras": { "event_name": "KEY_PRESS" } }]).to_string()),
+        )
+    };
+
+    assert_eq!(c.native_snapshot()["crownClickSequence"], json!(0));
+
+    // Live KEY_PRESS increments; scroll and analytics_log_bulk are ignored.
+    c.handle_inbound(click_str());
+    assert_eq!(c.native_snapshot()["crownClickSequence"], json!(1));
+    c.handle_inbound(scroll_str());
+    c.handle_inbound(bulk_click());
+    assert_eq!(c.native_snapshot()["crownClickSequence"], json!(1));
+
+    // Live KEY_PRESS during NativeWakeReady increments without dismissing 0x0d.
+    let id = wake(&c, 1);
+    c.handle_inbound(click_str());
+    let snap = c.native_snapshot();
+    assert_eq!(
+        (c.state(), snap["active"].clone(), snap["crownClickSequence"].clone()),
+        (SessionState::NativeWakeReady(id.clone()), json!(true), json!(2))
+    );
+
+    // Live KEY_PRESS during NativeCapturing increments without stopping capture or audio.
+    c.start_native(Some(&id), None).await.unwrap();
+    let frames_before = t.frames().len();
+    c.handle_inbound(analytics("analytics_log", json!({ "extras": { "event_name": "KEY_PRESS" } })));
+    c.handle_inbound(scroll_str());
+    let snap = c.native_snapshot();
+    assert_eq!(
+        (c.state(), snap["active"].clone(), snap["capturing"].clone(), snap["crownClickSequence"].clone()),
+        (SessionState::NativeCapturing(id), json!(true), json!(true), json!(3))
+    );
+    assert_eq!((t.frames().len(), a.stops()), (frames_before, 0));
+
+    // Monotonic across exit and ConnectionLost.
+    c.handle_inbound(inbound(NA, 8, None, None));
+    c.handle_inbound(InboundEvent::ConnectionLost { reason: "link".into() });
+    assert_eq!(c.native_snapshot()["crownClickSequence"], json!(3));
 }
