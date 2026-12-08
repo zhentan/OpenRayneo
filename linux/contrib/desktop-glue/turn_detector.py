@@ -50,6 +50,10 @@ class TurnPrediction:
     elapsed_ms: float
 
 
+class TurnDetectorError(RuntimeError):
+    """Raised when Smart Turn model loading or ONNX inference fails."""
+
+
 def prepare_smart_turn_audio(pcm: bytes, sample_rate: int = SMART_TURN_SAMPLE_RATE):
     """Decode s16le mono PCM, keep/left-pad to 8 s, and apply zero-mean/unit-var norm.
 
@@ -141,14 +145,19 @@ class SmartTurnDetector:
         self._extract = None
         self._resolved_path: str | None = None
         self._lock = threading.Lock()
+        self._loading = False
+        self._load_error: Exception | None = None
 
     @property
     def resolved_path(self) -> str | None:
         return self._resolved_path
 
-    def preload(self):
-        """Download (if needed) and initialize the ONNX session and feature extractor."""
-        with self._lock:
+    @property
+    def ready(self) -> bool:
+        return self._session is not None and self._extract is not None
+
+    def _load_locked(self) -> None:
+        try:
             if self._session is None:
                 path = self.model_path or self._model_resolver(self.repo_id, self.filename)
                 self._resolved_path = path
@@ -159,30 +168,65 @@ class SmartTurnDetector:
                     if self._feature_extractor_factory is not None
                     else _default_feature_extractor()
                 )
+        except Exception as err:
+            self._load_error = err
+            raise TurnDetectorError(f"Smart Turn load failed: {err}") from err
+        self._load_error = None
+
+    def preload(self):
+        """Download (if needed) and initialize the ONNX session and feature extractor."""
+        with self._lock:
+            self._load_locked()
             return self._session
 
-    def predict_pcm(self, pcm: bytes, sample_rate: int = SMART_TURN_SAMPLE_RATE) -> TurnPrediction:
-        """Score whether the speaker finished their turn on raw s16le mono PCM."""
+    def start_preload_async(self) -> None:
+        """Kick off background preload once so live capture never stalls on cold load."""
+        with self._lock:
+            if self.ready or self._loading:
+                return
+            self._loading = True
+
+        def _worker() -> None:
+            try:
+                self.preload()
+            except TurnDetectorError:
+                pass
+            finally:
+                with self._lock:
+                    self._loading = False
+
+        threading.Thread(target=_worker, name="smart-turn-preload", daemon=True).start()
+
+    def predict_pcm(
+        self, pcm: bytes, sample_rate: int = SMART_TURN_SAMPLE_RATE, *, block_on_load: bool = True,
+    ) -> TurnPrediction | None:
+        """Score whether the speaker finished their turn on raw s16le mono PCM.
+
+        When ``block_on_load=False`` and the ONNX session is not yet warm, kicks
+        off a background preload and returns ``None`` so active audio capture
+        never stalls waiting on a download or model init.
+        """
         if sample_rate != SMART_TURN_SAMPLE_RATE:
             raise ValueError(f"Smart Turn requires {SMART_TURN_SAMPLE_RATE} Hz audio, got {sample_rate}")
         if len(pcm) < 2:
             return TurnPrediction(complete=False, probability=0.0, elapsed_ms=0.0)
+        if not block_on_load and not self.ready:
+            if self._load_error is not None:
+                raise TurnDetectorError(f"Smart Turn load failed: {self._load_error}") from self._load_error
+            self.start_preload_async()
+            return None
         started = time.monotonic()
         with self._lock:
-            if self._session is None or self._extract is None:
-                path = self.model_path or self._model_resolver(self.repo_id, self.filename)
-                self._resolved_path = path
-                if self._session is None:
-                    self._session = self._session_factory(path, self.intra_op_threads)
-                if self._extract is None:
-                    self._extract = (
-                        self._feature_extractor_factory
-                        if self._feature_extractor_factory is not None
-                        else _default_feature_extractor()
-                    )
-            normed = prepare_smart_turn_audio(pcm, sample_rate=sample_rate)
-            features = self._extract(normed)
-            outputs = self._session.run(None, {"input_features": features})
+            if not self.ready:
+                self._load_locked()
+            try:
+                normed = prepare_smart_turn_audio(pcm, sample_rate=sample_rate)
+                features = self._extract(normed)
+                outputs = self._session.run(None, {"input_features": features})
+            except ValueError:
+                raise
+            except Exception as err:
+                raise TurnDetectorError(f"Smart Turn inference failed: {err}") from err
         raw = outputs[0]
         while isinstance(raw, (list, tuple)):
             raw = raw[0]
@@ -192,7 +236,8 @@ class SmartTurnDetector:
         return TurnPrediction(complete=prob >= self.threshold, probability=prob, elapsed_ms=elapsed_ms)
 
     def is_complete(self, pcm: bytes, sample_rate: int = SMART_TURN_SAMPLE_RATE) -> bool:
-        return self.predict_pcm(pcm, sample_rate=sample_rate).complete
+        pred = self.predict_pcm(pcm, sample_rate=sample_rate)
+        return bool(pred and pred.complete)
 
 
 def add_endpoint_flags(
@@ -263,16 +308,18 @@ def build_turn_detector(
     )
 
 
-def _run_live_test(args: argparse.Namespace) -> int:
+def _run_live_test(args: argparse.Namespace, detector: SmartTurnDetector | None) -> int:
     glue_dir = os.path.dirname(os.path.abspath(__file__))
     if glue_dir not in sys.path:
         sys.path.insert(0, glue_dir)
     from dictate_backends import CHANNEL1_NODE, PipeWireRecorder, WhisperTranscriber
 
-    detector = SmartTurnDetector(threshold=args.turn_threshold, model_path=args.turn_model_path)
-    print("Loading Smart Turn v3 ONNX...", flush=True)
-    detector.preload()
-    print(f"Smart Turn ready ({detector.resolved_path})", flush=True)
+    if detector is not None:
+        print("Loading Smart Turn v3 ONNX...", flush=True)
+        detector.preload()
+        print(f"Smart Turn ready ({detector.resolved_path})", flush=True)
+    else:
+        print(f"Timer endpoint mode (silence_s={args.silence_s}s)", flush=True)
 
     transcriber = None
     if not args.no_whisper:
@@ -285,8 +332,6 @@ def _run_live_test(args: argparse.Namespace) -> int:
         from rayneo_dictate import BridgeClient, DEFAULT_BASE_URL, _read_token
 
         client = BridgeClient(args.base_url or DEFAULT_BASE_URL, _read_token())
-        client.start_virtual_mic(duration=120)
-        print("Opened RayNeo iO virtual mic (0x17) -> openrayneo.channel1", flush=True)
 
     def _on_eval(pred: TurnPrediction, silent_for: float) -> None:
         tag = "COMPLETE -> stop" if pred.complete else "INCOMPLETE -> keep waiting"
@@ -295,7 +340,8 @@ def _run_live_test(args: argparse.Namespace) -> int:
     target = CHANNEL1_NODE if args.open_glasses_mic else args.target
     recorder = PipeWireRecorder(
         target=target,
-        silence_s=args.max_pause_s,
+        silence_s=args.silence_s,
+        max_s=115.0 if args.open_glasses_mic else 120.0,
         turn_detector=detector,
         min_silence_s=args.min_silence_s,
         max_pause_s=args.max_pause_s,
@@ -303,26 +349,31 @@ def _run_live_test(args: argparse.Namespace) -> int:
         on_turn_eval=_on_eval,
     )
     print(f"Speak into {target} (try pausing/stuttering mid-sentence, then finish). Ctrl+C to quit.\n", flush=True)
+    cleanup_failed = False
     try:
         while True:
             print(">>> Listening...", flush=True)
-            pcm = recorder.record(threading.Event())
+            if client is not None:
+                client.start_virtual_mic(duration=120)
+            try:
+                pcm = recorder.record(threading.Event())
+            finally:
+                if client is not None:
+                    try:
+                        client.stop_virtual_mic()
+                    except Exception as err:
+                        cleanup_failed = True
+                        print(f"[turn_detector] failed to stop glasses virtual mic: {err}", file=sys.stderr, flush=True)
             dur = len(pcm) / 2 / SMART_TURN_SAMPLE_RATE
             print(f"<<< Captured {dur:.2f}s of audio", flush=True)
             if transcriber is not None and pcm:
                 text = transcriber.transcribe(pcm)
                 print(f"    Whisper: {text!r}\n", flush=True)
-            if args.once:
+            if cleanup_failed or args.once:
                 break
     except KeyboardInterrupt:
         print("\nStopped.", flush=True)
-    finally:
-        if client is not None:
-            try:
-                client.stop_virtual_mic()
-            except Exception:
-                pass
-    return 0
+    return 1 if cleanup_failed else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -331,9 +382,10 @@ def main(argv: list[str] | None = None) -> int:
         description="Smart Turn v3 local semantic turn detector + live mic tuner.",
     )
     parser.add_argument("--live-test", action="store_true", help="interactive mic loop printing pause probabilities")
-    parser.add_argument("--open-glasses-mic", action="store_true", help="open 0x17 virtual mic on openrayneo-linux")
+    parser.add_argument("--open-glasses-mic", action="store_true", help="open 0x17 virtual mic per turn on openrayneo-linux")
     parser.add_argument("--base-url", default=None, help="openrayneo-linux loopback URL")
     parser.add_argument("--target", default="openrayneo.channel1", help="PipeWire target node (default openrayneo.channel1)")
+    parser.add_argument("--silence-s", type=float, default=1.2, help="silence timer for --endpoint-mode timer or fallback")
     parser.add_argument("--once", action="store_true", help="capture one turn and exit")
     parser.add_argument("--no-whisper", action="store_true", help="skip Whisper transcription in --live-test")
     parser.add_argument("--model", default="large-v3-turbo")
@@ -343,8 +395,10 @@ def main(argv: list[str] | None = None) -> int:
     add_endpoint_flags(parser, default_mode="smart")
     args = parser.parse_args(argv)
     if args.live_test:
-        build_turn_detector(args, parser)
-        return _run_live_test(args)
+        if not math.isfinite(args.silence_s) or args.silence_s <= 0:
+            parser.error("--silence-s must be finite and positive")
+        detector = build_turn_detector(args, parser)
+        return _run_live_test(args, detector)
     parser.print_help()
     return 0
 

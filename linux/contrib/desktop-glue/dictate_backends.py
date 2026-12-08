@@ -14,6 +14,7 @@ import os
 import select
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from typing import Callable
@@ -143,7 +144,10 @@ def stop_process(proc, timeout_s: float = 2.0):
 
 def _eval_turn_detector(detector, pcm: bytes, rate: int):
     if hasattr(detector, "predict_pcm"):
-        return detector.predict_pcm(pcm, sample_rate=rate)
+        try:
+            return detector.predict_pcm(pcm, sample_rate=rate, block_on_load=False)
+        except TypeError:
+            return detector.predict_pcm(pcm, sample_rate=rate)
     if hasattr(detector, "is_complete"):
         return bool(detector.is_complete(pcm, sample_rate=rate))
     return bool(detector(pcm))
@@ -188,7 +192,7 @@ class PipeWireRecorder:
         chunk_bytes = int(self.rate * 0.1) * 2  # 100 ms
         captured = bytearray()
         heard_speech, silent_for, pre_speech_s = False, 0.0, 0.0
-        next_turn_check = self.min_silence_s
+        next_turn_check, detector_disabled = self.min_silence_s, False
         started = time.monotonic()
         while not stop_event.is_set() and time.monotonic() - started < self.max_s:
             if not heard_speech and self.no_speech_s is not None:
@@ -206,8 +210,8 @@ class PipeWireRecorder:
                 next_turn_check = self.min_silence_s
             elif heard_speech:
                 silent_for += seconds
-                if self.turn_detector is None:
-                    if silent_for >= self.silence_s:
+                if self.turn_detector is None or detector_disabled:
+                    if silent_for >= self.silence_s - 1e-9:
                         break
                 else:
                     if silent_for >= self.max_pause_s - 1e-9:
@@ -215,17 +219,28 @@ class PipeWireRecorder:
                     if silent_for >= next_turn_check - 1e-9:
                         try:
                             pred = _eval_turn_detector(self.turn_detector, bytes(captured), self.rate)
-                        except (RuntimeError, OSError, ImportError, ValueError):
+                        except Exception as err:
+                            detector_disabled = True
+                            print(
+                                f"[PipeWireRecorder] turn detector failed ({err}); "
+                                f"falling back to {self.silence_s:g}s silence timer",
+                                file=sys.stderr, flush=True,
+                            )
                             if silent_for >= self.silence_s - 1e-9:
                                 break
-                            next_turn_check = silent_for + self.recheck_s
                         else:
-                            if self.on_turn_eval is not None:
-                                self.on_turn_eval(pred, silent_for)
-                            complete = bool(pred.complete) if hasattr(pred, "complete") else bool(pred)
-                            if complete:
-                                break
-                            next_turn_check = silent_for + self.recheck_s
+                            if pred is None:
+                                # Cold detector is loading asynchronously; use silence timer without stalling capture.
+                                detector_disabled = True
+                                if silent_for >= self.silence_s - 1e-9:
+                                    break
+                            else:
+                                if self.on_turn_eval is not None:
+                                    self.on_turn_eval(pred, silent_for)
+                                complete = bool(pred.complete) if hasattr(pred, "complete") else bool(pred)
+                                if complete:
+                                    break
+                                next_turn_check = silent_for + self.recheck_s
             elif self.no_speech_s is not None:
                 pre_speech_s += seconds
                 if pre_speech_s >= self.no_speech_s or time.monotonic() - started >= self.no_speech_s:

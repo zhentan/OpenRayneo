@@ -214,17 +214,62 @@ class AdaptiveRecorderTests(unittest.TestCase):
         self.assertEqual(evals, [0.5, 1.0])
 
     def test_smart_turn_runtime_error_falls_back_to_silence_timer(self):
+        class FakeOrtError(Exception):
+            pass
+
         detector = mock.Mock()
-        detector.predict_pcm.side_effect = RuntimeError("onnx unavailable")
+        detector.predict_pcm.side_effect = FakeOrtError("NoSuchFile")
         recorder = dictate_backends.PipeWireRecorder(
-            silence_s=0.8, turn_detector=detector, min_silence_s=0.4, max_pause_s=3.5,
-            recheck_s=0.4, backend="pw-record",
+            silence_s=1.2, turn_detector=detector, min_silence_s=0.5, max_pause_s=3.5,
+            recheck_s=0.5, backend="pw-record",
         )
-        chunks = [self.loud] * 2 + [self.quiet] * 20
-        pcm = recorder.record_stream(self._stream(chunks), threading.Event())
-        # Checked at 0.4 s (raised, < 0.8 s), re-checked at 0.8 s (raised, >= 0.8 s -> broke!).
-        self.assertEqual(len(pcm), 10 * len(self.loud))
-        self.assertEqual(detector.predict_pcm.call_count, 2)
+        chunks = [self.loud] * 2 + [self.quiet] * 25
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            pcm = recorder.record_stream(self._stream(chunks), threading.Event())
+        # Checked once at 0.5 s (failed -> disabled), then stopped at exact 1.2 s silence_s (2 + 12 = 14 chunks).
+        self.assertEqual(len(pcm), 14 * len(self.loud))
+        self.assertEqual(detector.predict_pcm.call_count, 1)
+        self.assertIn("falling back to 1.2s silence timer", err_buf.getvalue())
+
+    def test_cold_detector_never_blocks_capture_and_translates_onnx_errors(self):
+        gate = threading.Event()
+        loaded = threading.Event()
+
+        def slow_factory(_path, _threads):
+            gate.wait(2.0)
+            loaded.set()
+            return FakeOnnxSession([FakeScalar(0.92)])
+
+        det = turn_detector.SmartTurnDetector(
+            session_factory=slow_factory,
+            feature_extractor=lambda _x: "mel",
+            model_resolver=lambda _r, _f: "/fake/model.onnx",
+        )
+        with mock.patch.object(turn_detector, "prepare_smart_turn_audio", return_value="norm"):
+            # Non-blocking check while cold returns None immediately without stalling on slow_factory.
+            self.assertIsNone(det.predict_pcm(b"\x10\x00" * 1600, block_on_load=False))
+            gate.set()
+            self.assertTrue(loaded.wait(2.0))
+            # Wait briefly for ready state to publish, then subsequent non-blocking call runs inference.
+            for _ in range(50):
+                if det.ready:
+                    break
+                threading.Event().wait(0.01)
+            pred = det.predict_pcm(b"\x10\x00" * 1600, block_on_load=False)
+            self.assertIsNotNone(pred)
+            self.assertTrue(pred.complete)
+
+        # Custom non-RuntimeError ONNX load failure is wrapped in TurnDetectorError.
+        class FakeOrtNoSuchFile(Exception):
+            pass
+
+        bad_det = turn_detector.SmartTurnDetector(
+            session_factory=lambda _p, _t: (_ for _ in ()).throw(FakeOrtNoSuchFile("missing.onnx")),
+            model_resolver=lambda _r, _f: "/missing.onnx",
+        )
+        with self.assertRaises(turn_detector.TurnDetectorError):
+            bad_det.preload()
 
 
 class EndpointFlagTests(unittest.TestCase):
@@ -259,6 +304,48 @@ class EndpointFlagTests(unittest.TestCase):
         turn_detector.add_endpoint_flags(custom, env={}, default_mode="smart")
         parsed_custom = custom.parse_args([])
         self.assertEqual(parsed_custom.endpoint_mode, "smart")
+
+    def test_live_test_honors_timer_mode_and_surfaces_mic_cleanup_error(self):
+        calls = []
+
+        class FakeBridge:
+            def __init__(self, fail_stop=False):
+                self.fail_stop = fail_stop
+
+            def start_virtual_mic(self, duration=120):
+                calls.append(("start", duration))
+
+            def stop_virtual_mic(self):
+                calls.append(("stop",))
+                if self.fail_stop:
+                    raise OSError("bridge offline")
+
+        # 1. --endpoint-mode timer passes turn_detector=None and never preloads Smart Turn.
+        seen_recorders = []
+
+        class StubRecorder:
+            def __init__(self, **kwargs):
+                seen_recorders.append(kwargs)
+
+            def record(self, _stop):
+                return b"\x10\x00" * 1600
+
+        with mock.patch.object(dictate_backends, "PipeWireRecorder", StubRecorder), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = turn_detector.main(["--live-test", "--endpoint-mode", "timer", "--no-whisper", "--once", "--silence-s", "1.5"])
+        self.assertEqual(rc, 0)
+        self.assertIsNone(seen_recorders[0]["turn_detector"])
+        self.assertEqual(seen_recorders[0]["silence_s"], 1.5)
+
+        # 2. --open-glasses-mic starts/stops per turn and returns exit code 1 if stop fails.
+        err_buf = io.StringIO()
+        with mock.patch.object(dictate_backends, "PipeWireRecorder", StubRecorder), \
+                mock.patch.object(rayneo_dictate, "BridgeClient", lambda *_a, **_k: FakeBridge(fail_stop=True)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf):
+            rc = turn_detector.main(["--live-test", "--endpoint-mode", "timer", "--open-glasses-mic", "--no-whisper", "--once"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(calls, [("start", 120), ("stop",)])
+        self.assertIn("failed to stop glasses virtual mic", err_buf.getvalue())
 
 
 if __name__ == "__main__":

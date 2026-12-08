@@ -576,6 +576,8 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             dictator.stop()
         return 0
+    if turn_detector is not None and not args.no_preload:
+        turn_detector.preload()
     try:
         dictator.start_ptt()
     except BRIDGE_ERRORS as error:
