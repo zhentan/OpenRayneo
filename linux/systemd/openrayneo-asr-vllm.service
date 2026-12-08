@@ -1,0 +1,45 @@
+# OpenRayneo local Qwen3-ASR OpenAI-compatible HTTP STT server (systemd user unit).
+# Runs `vllm serve` on loopback only (127.0.0.1:8000) pinned to GPU 0 (PCI bus order,
+# e.g. RTX 3090) for low-latency multilingual EN/ZH + code-switching transcription.
+# `--max-model-len 4096` caps KV cache so 0.6B/1.7B fit cleanly in the GPU memory budget.
+#
+# Install:
+#   uv venv ~/.local/share/openrayneo/asr-venv
+#   uv pip install --python ~/.local/share/openrayneo/asr-venv/bin/python "vllm[audio]"
+#   mkdir -p ~/.config/systemd/user
+#   cp linux/systemd/openrayneo-asr-vllm.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now openrayneo-asr-vllm
+#
+# Point openrayneo-voice-agent.service (or openrayneo-dictate.service) to this backend via
+# `systemctl --user edit openrayneo-voice-agent`:
+#   [Service]
+#   Environment=OPENRAYNEO_STT_BACKEND=http
+#   Environment=OPENRAYNEO_STT_URL=http://127.0.0.1:8000/v1/audio/transcriptions
+#   Environment=OPENRAYNEO_STT_MODEL=Qwen/Qwen3-ASR-0.6B
+#   # Optional auth (avoid passing secrets in argv): put VLLM_API_KEY=... and
+#   # OPENRAYNEO_STT_API_KEY=... in a mode-0600 env file and add to both drop-ins:
+#   # EnvironmentFile=%h/.config/openrayneo/stt.env
+#
+# Switch to Qwen/Qwen3-ASR-1.7B via `systemctl --user edit openrayneo-asr-vllm`
+# (and set OPENRAYNEO_STT_MODEL=Qwen/Qwen3-ASR-1.7B on the client service):
+#   [Service]
+#   ExecStart=
+#   ExecStart=/usr/bin/env vllm serve Qwen/Qwen3-ASR-1.7B --host 127.0.0.1 --port 8000 --gpu-memory-utilization 0.35 --max-model-len 4096
+[Unit]
+Description=OpenRayneo local Qwen3-ASR vLLM HTTP STT server (loopback only)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+Environment=CUDA_VISIBLE_DEVICES=0
+Environment=PATH=%h/.local/share/openrayneo/asr-venv/bin:%h/.local/bin:%h/.cargo/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env vllm serve Qwen/Qwen3-ASR-0.6B --host 127.0.0.1 --port 8000 --gpu-memory-utilization 0.25 --max-model-len 4096
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

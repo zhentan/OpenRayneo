@@ -14,6 +14,7 @@ import signal
 import subprocess
 import threading
 import time
+import unicodedata
 from typing import Callable, Sequence
 
 from dictate_backends import stop_process
@@ -41,6 +42,12 @@ DISMISS_PHRASES: frozenset[str] = frozenset({
     "stop",
     "quit",
     "done",
+    "拜拜",
+    "再见",
+    "退出",
+    "关闭",
+    "结束",
+    "好了",
 })
 
 AGENT_PRESETS: dict[str, tuple[str, ...]] = {
@@ -83,11 +90,23 @@ def _close_pipes(proc) -> None:
                 pass
 
 
+def normalize_voice_phrase(text: str) -> str:
+    """NFKC-normalize and strip punctuation/symbols while preserving all scripts and digits."""
+    nfkc = unicodedata.normalize("NFKC", text or "").lower()
+    kept = "".join(
+        " " if ch.isspace() else ch
+        for ch in nfkc
+        if ch.isspace() or unicodedata.category(ch)[0] not in ("P", "S", "C")
+    )
+    collapsed = re.sub(r"\s+", " ", kept).strip()
+    return re.sub(r"(?<=[\u3400-\u4dbf\u4e00-\u9fff])\s+(?=[\u3400-\u4dbf\u4e00-\u9fff])", "", collapsed)
+
+
 def is_dismiss_phrase(text: str) -> bool:
-    """True when ``text`` is a standalone voice dismissal command."""
-    normalized = re.sub(r"[^a-z0-9\s]+", "", text.lower()).strip()
-    normalized = re.sub(r"\s+", " ", normalized)
-    return normalized in DISMISS_PHRASES
+    """True when ``text`` is a standalone English or Chinese voice dismissal command."""
+    if unicodedata.normalize("NFKC", text or "").lstrip().startswith("/"):
+        return False
+    return normalize_voice_phrase(text) in DISMISS_PHRASES
 
 
 def resolve_agent_argv(preset: str = "claude", agent_cmd: str | None = None) -> list[str]:
@@ -213,6 +232,8 @@ def _parse_stream_json_line(line: str) -> tuple[str | None, str | None]:
 
 def _child_env() -> dict[str, str]:
     env = dict(os.environ)
+    env.pop("OPENRAYNEO_STT_API_KEY", None)
+    env.pop("VLLM_API_KEY", None)
     env["OPENRAYNEO_VOICE_AGENT"] = "1"
     return env
 

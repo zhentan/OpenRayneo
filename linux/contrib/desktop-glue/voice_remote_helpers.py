@@ -4,23 +4,24 @@
 
 from __future__ import annotations
 
-import argparse, inspect, math, os, re, shlex, subprocess, threading, time
+import argparse, inspect, math, os, shlex, subprocess, threading, time, unicodedata
 from pathlib import Path
 from typing import Callable, Literal, Mapping
 
 from agy_session import AGY_MODES, DEFAULT_AGY_MODE, DEFAULT_AGY_TIMEOUT_S
 from rayneo_dictate import BRIDGE_ERRORS, BridgeClient, BridgeHTTPError, CrownPoller, POLL_INTERVAL_S
+from stt_backends import add_stt_flags, build_transcriber, validate_stt_args
 from turn_detector import TurnDetectorError, add_endpoint_flags, build_turn_detector
 from voice_agent_responder import (
     AGENT_PRESETS, DEFAULT_AGENT_TIMEOUT_S, DEFAULT_HUD_SYSTEM_PROMPT,
-    MAX_REPLY_CHARS, THINKING_TEXT, clip_reply, resolve_agent_argv,
+    MAX_REPLY_CHARS, THINKING_TEXT, clip_reply, normalize_voice_phrase, resolve_agent_argv,
 )
 
 BACKENDS: tuple[str, ...] = ("auto", "agy-stream", "oneshot")
 PostOutcome = Literal["ok", "rejected", "unknown"]
-META_RESET_PHRASES: frozenset[str] = frozenset({"new chat", "new conversation", "reset", "reset chat", "start over"})
-META_STATUS_PHRASES: frozenset[str] = frozenset({"status", "agent status", "session status"})
-META_CANCEL_PHRASES: frozenset[str] = frozenset({"stop", "cancel"})
+META_RESET_PHRASES: frozenset[str] = frozenset({"new chat", "new conversation", "reset", "reset chat", "start over", "新对话", "重新开始", "重置", "重置对话"})
+META_STATUS_PHRASES: frozenset[str] = frozenset({"status", "agent status", "session status", "状态", "查看状态", "当前状态"})
+META_CANCEL_PHRASES: frozenset[str] = frozenset({"stop", "cancel", "停止", "取消"})
 DEFAULT_STREAM_INTERVAL_S, DEFAULT_MAX_STATUS_LINES, _GIT_TIMEOUT_S = 0.30, 8, 0.6
 
 __all__ = [
@@ -158,7 +159,7 @@ def build_cli_io(
         client = client_cls(args.base_url, token) if client_factory is None else call_factory(client_factory, args.base_url, token)
     except ValueError as error:
         parser.error(str(error))
-    transcriber = (transcriber_cls(args.model, args.device, args.compute_type, args.whisper_language or None)
+    transcriber = (build_transcriber(args, parser, whisper_cls=transcriber_cls, log_fn=log_fn)
                    if transcriber_factory is None else call_factory(transcriber_factory, args))
     if not args.no_preload and callable(getattr(transcriber, "preload", None)):
         transcriber.preload()
@@ -233,12 +234,11 @@ def run_voice_loop(
         stop.wait(interval)
 
 
-def _normalize_phrase(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]+", "", (text or "").lower()).strip())
+_normalize_phrase = normalize_voice_phrase
 
 def classify_meta_command(text: str) -> str | None:
     """Classify a standalone spoken voice-remote meta-command, or ``None`` (slash commands pass through)."""
-    if (text or "").lstrip().startswith("/"):
+    if unicodedata.normalize("NFKC", text or "").lstrip().startswith("/"):
         return None
     norm = _normalize_phrase(text)
     if norm in META_RESET_PHRASES:
@@ -391,8 +391,7 @@ def build_voice_parser(
     for flag, default in (
         ("--agent-cmd", None), ("--cwd", None), ("--project", None), ("--resume", None),
         ("--state-file", None), ("--system-prompt", DEFAULT_HUD_SYSTEM_PROMPT),
-        ("--model", "large-v3-turbo"), ("--device", "cuda"),
-        ("--compute-type", "float16"), ("--whisper-language", "en"),
+        ("--model", "large-v3-turbo"), ("--device", "cuda"), ("--compute-type", "float16"),
     ):
         parser.add_argument(flag, default=default)
     for flag, typ, default in (
@@ -404,6 +403,7 @@ def build_voice_parser(
         parser.add_argument(flag, type=typ, default=default)
     for flag in ("--no-thinking", "--no-stream", "--no-preload", "--no-crown-cancel"):
         parser.add_argument(flag, action="store_true")
+    add_stt_flags(parser, env=env)
     add_endpoint_flags(parser, env=active, default_mode="smart")
     return parser
 
@@ -460,6 +460,7 @@ def validate_voice_args(
     for name, val in (("--history-ttl-s", args.history_ttl_s), ("--no-speech-s", args.no_speech_s)):
         if not math.isfinite(val) or val < 0:
             parser.error(f"{name} must be finite and non-negative")
+    validate_stt_args(args, parser)
     build_turn_detector(args, parser)
 
     cwd, agent_argv = (resolve_cwd(args.cwd, active) if backend == "agy-stream" else os.path.abspath(os.getcwd())), []
