@@ -175,6 +175,46 @@ class CrownCancelRaceRegressionTests(unittest.TestCase):
         finally:
             ag_mock.stop(wait=True, timeout=3.0)
 
+    def test_path_a_409_does_not_arm_undelivered_cancel_for_subsequent_button_wake(self):
+        """Round 3 P2: Path A reply 409 on w2 must NOT re-arm Path A and swallow rapid w3."""
+        in_resp, clk = threading.Event(), [10.0]
+
+        class RejectW2Client(StreamVoiceClient):
+            def post_native_reply(self, wid, text, query="", final=True):
+                if wid == "w2":
+                    raise rayneo_dictate.BridgeHTTPError(409, {"error": "w2 superseded by w3"})
+                return super().post_native_reply(wid, text, query, final=final)
+
+        client = RejectW2Client()
+        tx = iter(["long work", "fresh prompt on w3"])
+
+        def _resp(prompt, cancel):
+            if prompt == "long work":
+                in_resp.set()
+                cancel.wait(4.0)
+                raise va.TurnCancelledError("crown")
+            return "w3 ok"
+
+        ag = va.VoiceAgent(client, lambda _s: _PCM, lambda _p: next(tx), _resp, monotonic=lambda: clk[0])
+        try:
+            self.assertTrue(ag.start_turn(event(1, "wake", "w1", rc=1)))
+            self.assertTrue(in_resp.wait(3.0))
+
+            # Path A cancels w1; w2's "Cancelled." gets 409 because a rapid second press (w3) superseded w2.
+            ag.on_exit(_exit_event(2, "w1", {"rc": 15, "text": "Rewakeup abort"}))
+            self.assertTrue(ag.start_turn(event(3, "wake", "w2", rc=3)))
+            self.assertFalse(ag.busy)
+
+            # w2's queued exit(rc=15) must NOT re-arm Path A; rapid w3 must open the mic and answer!
+            ag.on_exit(_exit_event(4, "w2", {"rc": 15, "text": "Rewakeup abort"}))
+            self.assertTrue(ag.start_turn(event(5, "wake", "w3", rc=3)))
+            ag.wait(3.0)
+            self.assertIn("w3", [c[1] for c in client.calls if c[0] == "start_native_assistant"])
+            self.assertEqual(ag.last_reply, "w3 ok")
+            self.assertEqual([r for r in client.reply_events if "Cancelled." in r[1]], [])
+        finally:
+            ag.stop(wait=True, timeout=3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

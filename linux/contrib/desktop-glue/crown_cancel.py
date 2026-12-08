@@ -179,13 +179,14 @@ class CrownCancelTracker:
             self._pending_cancel_wake_id = wake_id
 
     def on_cancel_reply_finished(self, wake_id: str, *, posted: bool) -> None:
-        if self._pending_cancel_wake_id == wake_id:
+        was_pending = self._pending_cancel_wake_id == wake_id
+        if was_pending:
             self._pending_cancel_wake_id = None
         if posted:
             self._reply_posted_wake_id = wake_id
             if self._undelivered_cancel_wake_id == wake_id:
                 self._undelivered_cancel_wake_id = None
-        else:
+        elif was_pending:
             self._undelivered_cancel_wake_id = wake_id
 
     def was_reply_posted(self, wake_id: str | None) -> bool:
