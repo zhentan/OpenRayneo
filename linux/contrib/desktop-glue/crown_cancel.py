@@ -16,6 +16,7 @@ CROWN_INTERRUPT_WINDOW_S = 2.0
 CROWN_CLICK_GRACE_S = 0.35
 CANCELLED_TEXT = "Cancelled."
 _EPOCH_MATCH_S = 86400.0
+_REAL_EPOCH_MIN_S = 1_000_000_000.0
 
 __all__ = [
     "BUTTON_WAKE_RC", "CANCELLED_TEXT", "CROWN_CLICK_GRACE_S", "CROWN_INTERRUPT_WINDOW_S",
@@ -122,9 +123,11 @@ class CrownCancelTracker:
         self._responder_base_click_ts: float | None = None
         self._responder_triggered: bool = False
         self._pending_cancel_wake_id: str | None = None
+        self._undelivered_cancel_wake_id: str | None = None
         self._reply_posted_wake_id: str | None = None
         self._interrupt_until: float = 0.0
         self._interrupt_exit_ts: float | None = None
+        self._interrupt_exit_seq: int | None = None
         self._interrupt_source_wake_id: str | None = None
         self._suppress_click_until: float = 0.0
         self._suppress_wake_ts: float | None = None
@@ -133,6 +136,7 @@ class CrownCancelTracker:
     def _clear_interrupt(self) -> None:
         self._interrupt_until = 0.0
         self._interrupt_exit_ts = None
+        self._interrupt_exit_seq = None
         self._interrupt_source_wake_id = None
 
     def _clear_suppress(self) -> None:
@@ -143,6 +147,7 @@ class CrownCancelTracker:
         self._turn_wake_id = wake_id
         self._turn_wake_ts = wake_ts
         self._turn_started_at = now
+        self._undelivered_cancel_wake_id = None
 
     def on_responder_enter(self, wake_id: str, now: float, *, wall_now: float | None = None) -> None:
         self._responder_wake_id = wake_id
@@ -178,6 +183,10 @@ class CrownCancelTracker:
             self._pending_cancel_wake_id = None
         if posted:
             self._reply_posted_wake_id = wake_id
+            if self._undelivered_cancel_wake_id == wake_id:
+                self._undelivered_cancel_wake_id = None
+        else:
+            self._undelivered_cancel_wake_id = wake_id
 
     def was_reply_posted(self, wake_id: str | None) -> bool:
         return wake_id is not None and self._reply_posted_wake_id == wake_id
@@ -185,6 +194,7 @@ class CrownCancelTracker:
     def reset_for_stop(self) -> None:
         self._clear_interrupt()
         self._clear_suppress()
+        self._undelivered_cancel_wake_id = None
 
     def is_interrupt_pending(self, now: float) -> bool:
         return self.enabled and self._interrupt_until > 0.0 and now <= self._interrupt_until
@@ -193,8 +203,11 @@ class CrownCancelTracker:
         if self._interrupt_until <= 0.0:
             return False
         exit_ts = self._interrupt_exit_ts
-        if exit_ts is not None and wake_ts is not None and wake_ts != exit_ts:
-            if wake_ts > exit_ts:
+        if exit_ts is not None and wake_ts is not None:
+            if exit_ts >= _REAL_EPOCH_MIN_S and wake_ts >= _REAL_EPOCH_MIN_S:
+                if wake_ts >= exit_ts:
+                    return (wake_ts - exit_ts) <= self.interrupt_window_s
+            elif wake_ts > exit_ts:
                 return (wake_ts - exit_ts) <= self.interrupt_window_s
         return now <= self._interrupt_until
 
@@ -202,8 +215,11 @@ class CrownCancelTracker:
         if self._suppress_click_until <= 0.0:
             return False
         sw = self._suppress_wake_ts
-        if click_ts is not None and sw is not None and click_ts != sw:
-            return True if click_ts < sw else (click_ts - sw) <= self.click_grace_s
+        if click_ts is not None and sw is not None:
+            if click_ts >= _REAL_EPOCH_MIN_S and sw >= _REAL_EPOCH_MIN_S:
+                return True if click_ts < sw else (click_ts - sw) <= self.click_grace_s
+            if click_ts != sw:
+                return True if click_ts < sw else (click_ts - sw) <= self.click_grace_s
         return now <= self._suppress_click_until
 
     def _is_click_in_grace(self, click_ts: float | None, now: float) -> bool:
@@ -230,16 +246,21 @@ class CrownCancelTracker:
     def on_exit_event(
         self, event: dict, *, wake_id: str | None, in_responder: bool, detached: bool, now: float,
     ) -> bool:
-        active_target = in_responder or (wake_id is not None and wake_id == self._pending_cancel_wake_id)
+        active_target = in_responder or (
+            wake_id is not None and wake_id in (self._pending_cancel_wake_id, self._undelivered_cancel_wake_id)
+        )
         if not self.enabled or not active_target or detached:
             return False
         if not is_rewakeup_abort_exit(event):
             return False
         if wake_id is not None and self._reply_posted_wake_id == wake_id:
             return False
+        if self._undelivered_cancel_wake_id == wake_id:
+            self._undelivered_cancel_wake_id = None
         self._responder_triggered = True
         self._interrupt_until = now + self.interrupt_window_s
         self._interrupt_exit_ts = event_received_at(event)
+        self._interrupt_exit_seq = _nonneg_int(event.get("sequence"))
         self._interrupt_source_wake_id = wake_id
         return True
 
@@ -250,6 +271,14 @@ class CrownCancelTracker:
         if not self.enabled:
             self._clear_interrupt()
             return False, None
+        wake_seq = _nonneg_int(event.get("sequence"))
+        if (
+            self._interrupt_until > 0.0
+            and wake_seq is not None
+            and self._interrupt_exit_seq is not None
+            and wake_seq <= self._interrupt_exit_seq
+        ):
+            self._clear_interrupt()
         wake_ts = event_received_at(event)
         window_open = self._is_within_interrupt_window(wake_ts, now)
         if not is_button_wake(event):
@@ -291,6 +320,7 @@ class CrownCancelTracker:
         if seq_restarted or click_restarted:
             self._clear_interrupt()
             self._clear_suppress()
+            self._undelivered_cancel_wake_id = None
             if seq is not None:
                 self._last_click_seq = seq
                 self._responder_base_seq = seq
@@ -411,7 +441,7 @@ def handle_voice_exit(agent, event: dict) -> None:
             if agent._crown_cancel_event is not None:
                 agent._crown_cancel_event.clear()
             crown_abort = agent._crown_cancel.on_exit_event(
-                event, wake_id=agent._wake_id, in_responder=agent._in_responder,
+                event, wake_id=(agent._wake_id or event_wake), in_responder=agent._in_responder,
                 detached=detached, now=agent._monotonic(),
             )
             if not crown_abort and agent.history_ttl_s <= 0.0:
@@ -430,9 +460,11 @@ def complete_crown_button_cancel(
         return True
     agent._ensure_idle_state()
     with agent._lock:
-        if agent._crown_cancel.was_reply_posted(source_wake_id):
-            log_fn(f"crown cancel (button wake): {source_wake_id} already posted Cancelled.; skipping duplicate")
-            return True
+        already_posted = agent._crown_cancel.was_reply_posted(source_wake_id)
+    if already_posted:
+        log_fn(f"crown cancel (button wake): {source_wake_id} already posted Cancelled.; dismissing {wake_id}")
+        agent._exit_native(wake_id)
+        return True
     post_crown_cancelled(
         agent, wake_id, "", has_emitted=False, suppressed=None, log_fn=log_fn, reason="button wake",
     )

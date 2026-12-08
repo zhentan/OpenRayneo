@@ -528,6 +528,7 @@ class CrownCancelTests(unittest.TestCase):
                 self.assertNotIn("wr2", [x[1] for x in c2.calls if x[0] == "start_native_assistant"])
                 finals = [r for r in c2.reply_events if r[2]]
                 self.assertEqual(finals, [("wr2", "Cancelled.", True)] if w1_status == 409 else [("wr1", "\nCancelled.", True)])
+                self.assertEqual(c2.exit_calls, [] if w1_status == 409 else ["wr2"])
             finally:
                 go_post.set(); ag2.stop(wait=True, timeout=3.0)
 
