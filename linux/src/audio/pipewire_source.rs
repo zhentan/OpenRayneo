@@ -560,13 +560,15 @@ pub(crate) fn fill_f32le(consumer: &mut AudioRingConsumer, scratch: &mut [f32], 
 
 #[cfg(test)]
 mod tests {
-    use super::super::ring::audio_ring_pair;
+    use super::super::ring::{audio_ring_pair, RING_PRIME_SAMPLES};
     use super::*;
 
     #[test]
     fn pipewire_fill_f32le_renders_in_scratch_pieces_and_bounded_drop_detaches() {
         let (mut tx, mut rx) = audio_ring_pair();
-        let samples: Vec<f32> = (0..3_000).map(|i| i as f32 * 0.25).collect();
+        let samples: Vec<f32> = (0..(RING_PRIME_SAMPLES + 1_000))
+            .map(|i| i as f32 * 0.25)
+            .collect();
         tx.push(&samples);
         let mut scratch = vec![0.0f32; 512];
         let mut bytes = vec![0u8; 2_500 * FRAME_BYTES];
