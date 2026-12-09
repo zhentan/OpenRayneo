@@ -255,7 +255,7 @@ class VoiceAgent:
                     target=self._run_turn, args=(wake_id, kind, stop_ev, cancel_ev, suppressed, history_snapshot, res_tok, br_ev),
                     name="rayneo-voice-turn", daemon=True,
                 )
-                if hub is not None and res_tok is not None: hub.bind_voice_turn(res_tok, cancel_ev, t)
+                if hub is not None and res_tok is not None and not hub.bind_voice_turn(res_tok, cancel_ev, t): br_ev.set()
                 self._thread = t; t.start()
         if crown_btn: return complete_crown_button_cancel(self, wake_id, crown_src, _log)
         if is_busy:

@@ -239,8 +239,7 @@ class RemoteChatHub:
     def unsubscribe(self, q: queue.Queue[dict[str, Any] | None]) -> None:
         with self._lock: self._subscribers.discard(q)
     def active_reservation_ref(self) -> tuple[str | None, int]:
-        with self._lock:
-            return (None, -1) if (self._closing or ((res := self._reservation) is not None and res.kind == "control")) else ((res.token, res.gen) if res is not None else (None, self._res_gen))
+        with self._lock: return (None, -1) if (self._closing or ((res := self._reservation) is not None and res.kind == "control")) else ((res.token, res.gen) if res is not None else (None, self._res_gen))
     def reserve_voice_capture(self) -> tuple[str | None, str | None, str | None, int]:
         with self._lock:
             if self._closing: return None, "closing", None, self._res_gen
@@ -391,13 +390,14 @@ class RemoteChatHub:
         if not allow_closing and self._closing: raise HubClosingError("hub is closing")
         if (res := self._reservation) is None or res.kind == "control" or (target_id and target_id not in (res.turn_id, res.token)): return None
         res.pre_cancel = True
-        if res.cancel_ev is not None: res.cancel_ev.set()
+        if (allow_closing or res.kind == "text" or self._cancel_voice_fn is None) and res.cancel_ev is not None: res.cancel_ev.set()
         return res.kind, res.cancel_ev, res.token, (res.turn_id or res.token), self._cancel_voice_fn
     def cancel(self, target_id: str | None = None) -> tuple[bool, str | None]:
         with self._lock: info = self._cancel_active_locked(target_id, allow_closing=False)
         if info is None: return False, None
         kind, cancel_ev, token, matched_id, cancel_voice_fn = info
-        if kind != "text" and cancel_voice_fn is not None: cancel_voice_fn(token)
+        if kind != "text" and cancel_voice_fn is not None:
+            if not cancel_voice_fn(token) and cancel_ev is not None: cancel_ev.set()
         elif cancel_ev is not None: cancel_responder_targeted(self._responder, cancel_ev)
         return True, matched_id
     def _run_control(self, owned_token: str | None, work_fn: Callable[[StateHooks | None, Callable[[str], None] | None], Any],

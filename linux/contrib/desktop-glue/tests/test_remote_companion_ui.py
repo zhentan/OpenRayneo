@@ -245,7 +245,7 @@ class StartupModesAndPortCollisionTests(unittest.TestCase):
             self.assertEqual((rs.read_remote_state(state_path).owner_token, rs.read_remote_state(state_path).active_tool), (owner_a, "grep"))
             with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
                 va.run_voice_agent_cli(["--base-url", bridge.url, "--no-preload", "--cwd", str(ws), "--state-file", str(state_path), "--ui-port", str(busy_port)], recorder_factory=lambda: (lambda _s: _PCM), transcriber_factory=lambda: (lambda _p: ""))
-                self.assertEqual(ctx.exception.code, 2)
+            self.assertEqual(ctx.exception.code, 2)
             self.assertEqual((rs.read_remote_state(state_path).owner_token, rs.read_remote_state(state_path).active_tool), (owner_a, "grep"))
             self.assertTrue(tr_a.update("idle", active_tool=""))
 
@@ -565,7 +565,7 @@ class FormattingModeResetHydrationAndStagingTests(unittest.TestCase):
             root = Path(tmp); tf = root / "tok.txt"; tf.write_text("file-tok-99\n", encoding="utf-8"); tf.chmod(0o600)
             p = va.build_parser(env={}); a = p.parse_args(["--ui-token-file", str(tf)]); ui.validate_ui_args(p, a, "agy-stream"); self.assertEqual(a.ui_token, "file-tok-99")
             plan = {"turns": [
-                {"events": [_ev_init("cid-u"), {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "grep", "status": "running"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "grep", "status": "running"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "read", "status": "running"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "grep", "status": "error"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "read", "status": "done"}}, _ev_res("ok")]},
+                {"events": [_ev_init("cid-u"), {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_call_id": "g1", "tool_name": "grep", "status": "running"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "grep", "status": "running"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "read", "status": "running"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "grep", "status": "error"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "read", "status": "done"}}, _ev_res("ok")]},
                 {"events": [_ev_delta(1, "part"), _ev_res("part full")]},
             ]}
             with _wired_stack(root, plan, "r1", transcripts=["voice stop race"]) as (_, _, cli, ag, hub, srv, _):

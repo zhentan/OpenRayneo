@@ -520,8 +520,16 @@ class AgySession:
                 elif (act := format_tool_status(upd)) is not None:
                     epoch += 1
                     if act.step_index < 0:
-                        ak = (_first_str(upd, ("tool_call_id", "call_id", "id")), "subagent" if act.is_subagent else act.tool_name, act.is_subagent)
-                        aid = anon_active.get(ak) if act.is_active else anon_active.pop(ak, None)
+                        cid_k = _first_str(upd, ("tool_call_id", "call_id", "id"))
+                        name_k = ("subagent" if act.is_subagent else act.tool_name, act.is_subagent)
+                        ak = (cid_k, *name_k)
+                        if act.is_active:
+                            aid = anon_active.get(ak)
+                            if aid is None and not cid_k: aid = next((v for k, v in anon_active.items() if k[1:] == name_k), None)
+                        else:
+                            aid = anon_active.pop(ak, None)
+                            if aid is None and not cid_k and (mk := next((k for k in anon_active if k[1:] == name_k), None)) is not None:
+                                aid = anon_active.pop(mk)
                         if aid is None:
                             anon_seq -= 1; aid = anon_seq
                             if act.is_active: anon_active[ak] = aid
