@@ -33,7 +33,7 @@ from rayneo_dictate import (  # noqa: E402
 from remote_chat_hub import (  # noqa: E402
     HubBusyError, HubClosingError, RemoteChatHub, cancel_responder_targeted, format_stream_voice_prompt,
 )
-from remote_state import RemoteStateTracker, VALID_STATES, read_remote_state  # noqa: E402
+from remote_state import RemoteStateTracker, VALID_STATES  # noqa: E402
 from remote_ui_server import (  # noqa: E402
     RemoteUIServer, activate_companion_ui, add_ui_flags, prepare_companion_ui,
     shutdown_companion_ui, validate_ui_args,
@@ -100,7 +100,7 @@ class VoiceAgent:
         self.cwd, self.mode, self.chat_hub = cwd or os.getcwd(), mode, chat_hub
         self._lock, self._state_lock, self._state_owner = threading.Lock(), threading.Lock(), None
         self._thread: threading.Thread | None = None
-        self._stop_event = self._cancel_event = self._reply_suppressed = None
+        self._stop_event = self._cancel_event = self._reply_suppressed = self._browser_cancel_ev = None
         self._crown_cancel, self._crown_cancel_event = CrownCancelTracker(enable_crown_cancel), None
         self._shutdown_event = threading.Event()
         self._wake_id, self._hub_res_token = None, None
@@ -133,13 +133,14 @@ class VoiceAgent:
 
     def _clear_primary_locked(self, wake_id: str, hub_token: str | None) -> None:
         if self._wake_id == wake_id:
-            self._wake_id = self._stop_event = self._cancel_event = self._reply_suppressed = None
+            self._wake_id = self._stop_event = self._cancel_event = self._reply_suppressed = self._browser_cancel_ev = None
             self._capturing = False
             if self._hub_res_token == hub_token: self._hub_res_token = None
 
     def cancel_voice_turn(self, expected_token: str | None = None) -> bool:
         with self._lock:
             if (expected_token is not None and self._hub_res_token != expected_token) or not self.busy: return False
+            if self._browser_cancel_ev is not None: self._browser_cancel_ev.set()
             need_cancel, cancel_ev = self._cancel_locked_target()
         if need_cancel: self._cancel_responder_safe(cancel_event=cancel_ev)
         return True
@@ -220,7 +221,7 @@ class VoiceAgent:
             if crown_btn: pass
             elif self.busy:
                 if self._wake_id != wake_id and self.enable_meta_commands and not self._capturing and not self._overlay_busy:
-                    ov_tok, ov_gen = hub.reserve_voice_capture()[2:4] if hub is not None else (None, 0)
+                    ov_tok, ov_gen = hub.active_reservation_ref() if hub is not None else (None, 0)
                     self._spawn_overlay_locked(wake_id, kind, wake_ts, ov_tok, ov_gen); return True
                 if self._overlay_busy:
                     if self._overlay_wake_id != wake_id: self._cancel_overlay_locked()
@@ -246,12 +247,12 @@ class VoiceAgent:
                 except BaseException:
                     if hub is not None and res_tok is not None: hub.release_reservation(res_tok)
                     raise
-                stop_ev, cancel_ev, suppressed = threading.Event(), threading.Event(), threading.Event()
-                self._wake_id, self._hub_res_token = wake_id, res_tok
+                stop_ev, cancel_ev, suppressed, br_ev = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+                self._wake_id, self._hub_res_token, self._browser_cancel_ev = wake_id, res_tok, br_ev
                 self._stop_event, self._cancel_event, self._reply_suppressed, self._capturing = stop_ev, cancel_ev, suppressed, True
                 self._crown_cancel.on_turn_start(wake_id, wake_ts, now)
                 t = threading.Thread(
-                    target=self._run_turn, args=(wake_id, kind, stop_ev, cancel_ev, suppressed, history_snapshot, res_tok),
+                    target=self._run_turn, args=(wake_id, kind, stop_ev, cancel_ev, suppressed, history_snapshot, res_tok, br_ev),
                     name="rayneo-voice-turn", daemon=True,
                 )
                 if hub is not None and res_tok is not None: hub.bind_voice_turn(res_tok, cancel_ev, t)
@@ -362,7 +363,8 @@ class VoiceAgent:
 
     def _execute_inference(
         self, wake_id: str, turn_token: object, transcript: str, cancel_event: threading.Event,
-        suppressed: threading.Event, history_snapshot: list[tuple[str, str]], *, hub_token: str | None = None,
+        suppressed: threading.Event, history_snapshot: list[tuple[str, str]], *,
+        hub_token: str | None = None, browser_cancel_ev: threading.Event | None = None,
     ) -> None:
         if (crown_cancel_ev := begin_crown_inference(self, wake_id, cancel_event)) is None: return
         sender = AppendStreamSender(
@@ -412,6 +414,10 @@ class VoiceAgent:
             post_crown_cancelled(self, wake_id, transcript, has_emitted=sender.has_emitted, suppressed=suppressed, log_fn=_log, reason="crown click"); return
         if cancel_event.is_set():
             if sink is not None: sink.finish(status="cancelled")
+            if browser_cancel_ev is not None and browser_cancel_ev.is_set() and not suppressed.is_set() and not self._shutdown_event.is_set():
+                if sender.has_emitted:
+                    post_crown_cancelled(self, wake_id, transcript, has_emitted=True, suppressed=suppressed, log_fn=_log, reason="browser cancel")
+                else: self._exit_native(wake_id)
             return
         if resp_err is not None:
             msg = str(resp_err) or type(resp_err).__name__
@@ -432,18 +438,21 @@ class VoiceAgent:
     def _run_turn(
         self, wake_id: str, kind: str, stop_event: threading.Event, cancel_event: threading.Event,
         suppressed: threading.Event, history_snapshot: list[tuple[str, str]], hub_token: str | None = None,
+        browser_cancel_ev: threading.Event | None = None,
     ) -> None:
         capture_stopped, turn_token, hub = False, object(), self.chat_hub
         self._claim_state_owner(turn_token, "listening", cwd=self.cwd, mode=self._current_mode(), active_tool="", subagents=())
         if hub is not None and hub_token is not None: hub.set_voice_listening(hub_token, True)
         try:
             transcript, meta_cmd, capture_stopped = self._prepare_turn(wake_id, kind, stop_event, cancel_event, overlay=False)
-            if transcript is None: return
+            if transcript is None:
+                if browser_cancel_ev is not None and browser_cancel_ev.is_set() and not self._shutdown_event.is_set(): self._exit_native(wake_id)
+                return
             if meta_cmd == "end_conversation":
                 self._reset_session(turn_token, hub_token); self._exit_native(wake_id); return
             if meta_cmd is not None:
                 self._handle_meta_command(wake_id, turn_token, meta_cmd, transcript, cancel_event, hub_token=hub_token); return
-            self._execute_inference(wake_id, turn_token, transcript, cancel_event, suppressed, history_snapshot, hub_token=hub_token)
+            self._execute_inference(wake_id, turn_token, transcript, cancel_event, suppressed, history_snapshot, hub_token=hub_token, browser_cancel_ev=browser_cancel_ev)
         except Exception as error: _log(f"voice turn failed: {error}")
         finally:
             if not capture_stopped: self._stop_native(wake_id)
@@ -462,9 +471,10 @@ class VoiceAgent:
             if transcript is None: return
             if meta_cmd == "status":
                 self._handle_meta_command(wake_id, None, "status", transcript, cancel_event, is_overlay=True); return
+            if cancel_event.is_set(): return
             if hub is not None:
                 next_kind = "control" if meta_cmd in ("cancel", "reset", "end_conversation") else "voice"
-                ov_hub_token = hub.claim_overlay_handoff(target_hub_token, target_hub_gen, next_kind=next_kind, timeout=5.0)
+                ov_hub_token = hub.claim_overlay_handoff(target_hub_token, target_hub_gen, next_kind=next_kind, timeout=5.0, cancel_event=cancel_event)
                 if ov_hub_token is None:
                     _log(f"overlay {wake_id} handoff rejected or timed out; aborting"); self._exit_native(wake_id); return
             elif not self._cancel_primary_and_wait():
@@ -478,13 +488,13 @@ class VoiceAgent:
                 self._handle_meta_command(wake_id, turn_token, meta_cmd, transcript, cancel_event, hub_token=ov_hub_token, is_overlay=True); return
             if hub is not None and ov_hub_token is not None and not hub.bind_voice_turn(ov_hub_token, cancel_event, threading.current_thread()): return
             with self._lock:
-                suppressed = threading.Event()
-                self._thread, self._wake_id, self._hub_res_token = threading.current_thread(), wake_id, ov_hub_token
+                suppressed, br_ev = threading.Event(), threading.Event()
+                self._thread, self._wake_id, self._hub_res_token, self._browser_cancel_ev = threading.current_thread(), wake_id, ov_hub_token, br_ev
                 self._stop_event, self._cancel_event, self._reply_suppressed, self._capturing = stop_event, cancel_event, suppressed, False
                 self._overlay_thread = self._overlay_wake_id = self._overlay_stop = self._overlay_cancel = None
                 self._crown_cancel.on_turn_start(wake_id, wake_ts, self._monotonic())
                 history_snapshot, promoted = list(self._history), True
-            self._execute_inference(wake_id, turn_token, transcript, cancel_event, suppressed, history_snapshot, hub_token=ov_hub_token)
+            self._execute_inference(wake_id, turn_token, transcript, cancel_event, suppressed, history_snapshot, hub_token=ov_hub_token, browser_cancel_ev=br_ev)
         except Exception as error: _log(f"voice overlay turn failed: {error}")
         finally:
             if not capture_stopped: self._stop_native(wake_id)
@@ -521,6 +531,7 @@ def run_voice_agent_cli(
     parser = build_parser(); args = parser.parse_args(argv)
     backend, timeout_s, cwd, agent_argv = validate_voice_args(parser, args)
     validate_ui_args(parser, args, backend)
+    os.environ.pop("OPENRAYNEO_UI_TOKEN", None)
     client, transcriber, recorder, follow_up_recorder = build_cli_io(
         parser, args, validate_url=validate_loopback_url, read_token=_read_token,
         client_cls=VoiceBridgeClient, transcriber_cls=WhisperTranscriber, recorder_cls=PipeWireRecorder,
@@ -547,10 +558,10 @@ def run_voice_agent_cli(
                     args, backend=backend, responder=responder, cwd=cwd, mode=args.mode, hydrate_mode=hydrate_mode, log_fn=_log,
                 )
             except OSError as error: parser.error(f"companion UI failed to bind {args.ui_host}:{args.ui_port}: {error}")
-            if not (port_fallback and read_remote_state(args.state_file) is not None):
-                state_tracker = RemoteStateTracker(
-                    path=args.state_file, cwd=cwd, mode=args.mode, conversation_id=responder.conversation_id or "", state="idle",
-                )
+            state_tracker = RemoteStateTracker(
+                path=args.state_file, cwd=cwd, mode=args.mode, conversation_id=responder.conversation_id or "",
+                state="idle", claim_if_live=not port_fallback,
+            )
             cmd_label = shlex.split(args.agy_cmd)[0]
         else:
             responder, cmd_label = AgentResponder(agent_argv, timeout_s=timeout_s), agent_argv[0]

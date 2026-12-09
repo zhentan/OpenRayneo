@@ -579,4 +579,22 @@ class FormattingModeResetHydrationAndStagingTests(unittest.TestCase):
                 dt.join(timeout=2.0); proc.stdout.close(); proc.stderr.close()
             self.assertEqual(rc, 0, "\n".join(lines))
 
+    def test_audit_r1_hardening_regressions(self):
+        self.assertEqual(ui.validate_loopback_host("localhost"), "127.0.0.1")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); tf = root / "tok.txt"; tf.write_text("file-tok-99\n", encoding="utf-8"); tf.chmod(0o600)
+            p = va.build_parser(env={}); a = p.parse_args(["--ui-token-file", str(tf)]); ui.validate_ui_args(p, a, "agy-stream"); self.assertEqual(a.ui_token, "file-tok-99")
+            plan = {"turns": [{"events": [_ev_init("cid-u"), {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "grep", "status": "running"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "read", "status": "running"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "grep", "status": "error"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "read", "status": "done"}}, _ev_res("ok")]}]}
+            with _wired_stack(root, plan, "r1") as (_, _, _, _, hub, srv, _):
+                auth = {"Authorization": f"Bearer {srv.token}"}; self.assertEqual((hub.active_reservation_ref()[0], hub.snapshot()["busy"]), (None, False))
+                self.assertEqual(_raw_http("127.0.0.1", srv.port, "GET", "/api/state?x=1", auth)[0], 400)
+                self.assertEqual(_raw_http("127.0.0.1", srv.port, "POST", "/api/message", {**auth, "Content-Type": "application/json"}, b'{"content":"\\ud800"}')[0], 400)
+                st_m, _, dm = _req(srv, "POST", "/api/message", {"content": "ok"}); self.assertEqual(st_m, 202); self.assertTrue(dm["turn_id"].startswith(hub.snapshot()["server_id"] + "-t-"))
+                self.assertTrue(_wait_idle(hub, 1)); self.assertEqual([(t["tool_name"], t["state"]) for t in hub.snapshot()["turns"][-1]["tools"]], [("grep", "error"), ("read", "done")])
+            fifo_dir = root / "brain" / "cid-fifo" / ".system_generated" / "logs"; fifo_dir.mkdir(parents=True); os.mkfifo(fifo_dir / "transcript.jsonl")
+            t0 = time.monotonic(); self.assertEqual(hub_mod.hydrate_transcript("cid-fifo", brain_root=root / "brain"), []); self.assertLess(time.monotonic() - t0, 1.0)
+            sp = root / "r.json"; tr1 = rs.RemoteStateTracker(path=sp, cwd=str(root)); tr2 = rs.RemoteStateTracker(path=sp, cwd=str(root), claim_if_live=False)
+            self.assertTrue(tr2.displaced); self.assertEqual(rs.read_remote_state(sp).owner_token, tr1.owner_token); tr2.close(); self.assertIsNotNone(rs.read_remote_state(sp))
+            with rs._file_lock(sp): t1 = time.monotonic(); self.assertFalse(tr1.close(timeout_s=0.05)); self.assertLess(time.monotonic() - t1, 0.5)
+            tr1.close()
 if __name__ == "__main__": unittest.main()

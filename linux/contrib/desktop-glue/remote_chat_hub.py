@@ -25,19 +25,13 @@ class ChatTurn:
     tools: list[dict[str, Any]] = field(default_factory=list)
     status: str = "running"; error: str = ""; created_at: float = 0.0; finished_at: float | None = None
     def to_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "source": self.source, "prompt": self.prompt, "reply": self.reply,
-                "tools": [dict(t, subagents=list(t.get("subagents", ()))) for t in self.tools],
-                "status": self.status, "error": self.error, "created_at": self.created_at, "finished_at": self.finished_at}
+        return {"id": self.id, "source": self.source, "prompt": self.prompt, "reply": self.reply, "tools": [dict(t, subagents=list(t.get("subagents", ()))) for t in self.tools], "status": self.status, "error": self.error, "created_at": self.created_at, "finished_at": self.finished_at}
 @dataclass(frozen=True)
-class StateHooks:
-    claim: Callable[..., bool]; publish: Callable[..., bool]; release: Callable[..., bool]; publish_idle_meta: Callable[..., bool]
+class StateHooks: claim: Callable[..., bool]; publish: Callable[..., bool]; release: Callable[..., bool]; publish_idle_meta: Callable[..., bool]
 @dataclass
-class _Reservation:
-    token: str; gen: int; kind: str; turn_id: str | None = None
-    cancel_ev: threading.Event | None = None; thread: threading.Thread | None = None; pre_cancel: bool = False
+class _Reservation: token: str; gen: int; kind: str; turn_id: str | None = None; cancel_ev: threading.Event | None = None; thread: threading.Thread | None = None; pre_cancel: bool = False
 @dataclass
-class _PendingHandoff:
-    expected_token: str; next_token: str; next_kind: str; done_ev: threading.Event; transferred: bool = False
+class _PendingHandoff: expected_token: str; next_token: str; next_kind: str; done_ev: threading.Event; transferred: bool = False
 
 def cancel_responder_targeted(responder: object, cancel_event: threading.Event | None = None) -> bool:
     if not callable(cancel_fn := getattr(responder, "cancel", None)): return False
@@ -76,13 +70,14 @@ def _extract_text(raw: Any) -> str:
 def _read_transcript_tail(cid: str, brain_root: Path | None) -> str | None:
     if not isinstance(cid, str) or not _CID_RE.fullmatch(cid) or ".." in cid or cid == ".": return None
     root = Path(brain_root) if brain_root is not None else (Path.home() / ".gemini" / "antigravity-cli" / "brain")
-    if root.is_symlink() or not root.is_dir(): return None
-    cur = root
-    for seg in (cid, ".system_generated", "logs", "transcript.jsonl"):
-        if (cur := cur / seg).is_symlink(): return None
+    d_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    f_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    dfd: int | None = None
     try:
-        if not cur.resolve(strict=True).is_relative_to(root.resolve(strict=True)): return None
-        with os.fdopen(os.open(cur, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as fh:
+        dfd = os.open(root, d_flags)
+        for seg in (cid, ".system_generated", "logs"):
+            nxt = os.open(seg, d_flags, dir_fd=dfd); os.close(dfd); dfd = nxt
+        with os.fdopen(os.open("transcript.jsonl", f_flags, dir_fd=dfd), "rb") as fh:
             if not stat.S_ISREG((st := os.fstat(fh.fileno())).st_mode): return None
             if st.st_size > _MAX_TRANSCRIPT_BYTES:
                 fh.seek(st.st_size - _MAX_TRANSCRIPT_BYTES, os.SEEK_SET)
@@ -90,6 +85,10 @@ def _read_transcript_tail(cid: str, brain_root: Path | None) -> str | None:
             else: raw = fh.read(_MAX_TRANSCRIPT_BYTES)
         return raw.decode("utf-8", "replace")
     except OSError: return None
+    finally:
+        if dfd is not None:
+            try: os.close(dfd)
+            except OSError: pass
 def hydrate_transcript(cid: str, *, brain_root: Path | None = None, max_turns: int = MAX_HISTORY_TURNS) -> list[ChatTurn]:
     if max_turns <= 0 or (text := _read_transcript_tail(cid, brain_root)) is None: return []
     turns, cur, seq, hint = [], None, 0, VOICE_TURN_HINT.strip()
@@ -119,8 +118,7 @@ def _tool_dict(act: Any) -> dict[str, Any]:
     return {"step_index": idx, "tool_name": tname, "label": str(getattr(act, "label", "") or tname), "state": state, "is_subagent": is_sub, "subagents": subs}
 def _upsert_tool(tools: list[dict[str, Any]], inc: dict[str, Any]) -> dict[str, Any] | None:
     idx = inc["step_index"]
-    target = (next((t for t in tools if t["step_index"] == idx), None) if idx >= 0
-              else (next((t for t in reversed(tools) if t["state"] == "running" and t["tool_name"] == inc["tool_name"]), None) if inc["state"] != "running" else None))
+    target = next((t for t in tools if t["step_index"] == idx), None)
     if target is None: tools.append(inc); return dict(inc, subagents=list(inc["subagents"]))
     merged = {**target, "state": inc["state"], "is_subagent": bool(target["is_subagent"] or inc["is_subagent"])}
     if inc["state"] == "running": merged.update(tool_name=inc["tool_name"], label=inc["label"], subagents=list(inc["subagents"]))
@@ -136,7 +134,7 @@ class VoiceTurnSink:
     def __init__(self, hub: RemoteChatHub, turn_id: str, *, sender: AppendStreamSender | None, cancel_event: threading.Event,
                  suppressed: threading.Event, state_publish: Callable[..., bool] | None, cwd: str, mode_fn: Callable[[], str] | None) -> None:
         self._hub, self.turn_id, self._sender = hub, turn_id, sender
-        self._cancel_event, self._suppressed, self._state_publish, self._cwd, self._mode_fn, self._finished = cancel_event, suppressed, state_publish, cwd, mode_fn, False
+        self._cancel_event, self._suppressed, self._state_publish, self._cwd, self._mode_fn, self._finished, self._last_act = cancel_event, suppressed, state_publish, cwd, mode_fn, False, None
     def _hud_ok(self) -> bool: return self._sender is not None and self._sender.stream_replies and not self._suppressed.is_set()
     def on_delta(self, accumulated: str) -> None:
         if self._cancel_event.is_set() or self._finished: return
@@ -144,10 +142,11 @@ class VoiceTurnSink:
         if self._hud_ok(): self._sender.on_delta(accumulated)  # type: ignore[union-attr]
     def on_activity(self, act: Any) -> None:
         if self._cancel_event.is_set() or self._finished: return
-        self._hub._record_tool(self.turn_id, act)
+        if act is not self._last_act: self._hub._record_tool(self.turn_id, act)
         if self._hud_ok() and getattr(act, "is_active", True) and (line := getattr(act, "hud_line", "")): self._sender.send_status(line)  # type: ignore[union-attr]
     def on_state(self, info: Any) -> None:
         if self._cancel_event.is_set() or self._finished: return
+        if (la := getattr(info, "last_tool_activity", None)) is not None: self._last_act = la
         self._hub._handle_session_state(self.turn_id, info)
         if callable(self._state_publish): _publish_tracker_info(self._state_publish, info, self._cwd, self._mode_fn() if callable(self._mode_fn) else "")
     def finish(self, *, reply: str = "", status: str = "done", error: str = "") -> dict[str, Any] | None:
@@ -182,7 +181,7 @@ class RemoteChatHub:
         cid = (getattr(snap, "conversation_id", None) if snap is not None else None) or getattr(self._responder, "conversation_id", None)
         return str(cid).strip() if isinstance(cid, str) and cid.strip() else ""
     def _alloc_reservation_locked(self, kind: str) -> _Reservation:
-        self._res_gen += 1; self._reservation = _Reservation(f"res-{self._res_gen}-{secrets.token_hex(4)}", self._res_gen, kind); return self._reservation
+        self._res_gen += 1; self._reservation = _Reservation(f"{self._server_id}-r-{self._res_gen}-{secrets.token_hex(3)}", self._res_gen, kind); return self._reservation
     def _snapshot_locked(self, *, full: bool) -> dict[str, Any]:
         res, active = self._reservation, self._active_turn
         source = active.source if active is not None else (res.kind if (res is not None and res.kind in ("voice", "text")) else None)
@@ -220,7 +219,7 @@ class RemoteChatHub:
     def _start_turn_locked(self, *, source: str, prompt: str) -> ChatTurn:
         self._turn_seq += 1; now = float(self._now_fn())
         if self._hydration_pending and self._first_turn_started_at is None: self._first_turn_started_at = now
-        turn = ChatTurn(id=f"t-{self._turn_seq}", source=source, prompt=prompt, created_at=now)
+        turn = ChatTurn(id=f"{self._server_id}-t-{self._turn_seq}", source=source, prompt=prompt, created_at=now)
         self._active_turn, self._state, self._active_tool, self._subagents = turn, "thinking", "", ()
         if self._reservation is not None: self._reservation.turn_id = turn.id
         self._push_event_locked("turn_start", {"turn": turn.to_dict()}); self._broadcast_state_locked(full=False); return turn
@@ -239,6 +238,8 @@ class RemoteChatHub:
             q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=_SUBSCRIBER_QUEUE_MAX); self._subscribers.add(q); return q, self._snapshot_locked(full=True)
     def unsubscribe(self, q: queue.Queue[dict[str, Any] | None]) -> None:
         with self._lock: self._subscribers.discard(q)
+    def active_reservation_ref(self) -> tuple[str | None, int]:
+        with self._lock: return (self._reservation.token, self._reservation.gen) if self._reservation is not None else (None, self._res_gen)
     def reserve_voice_capture(self) -> tuple[str | None, str | None, str | None, int]:
         with self._lock:
             if self._closing: return None, "closing", None, self._res_gen
@@ -255,18 +256,18 @@ class RemoteChatHub:
                 self._state = nxt; self._broadcast_state_locked(full=False)
     def release_reservation(self, token: str) -> None:
         with self._lock: self._release_reservation_locked(token, emit_idle_state=True)
-    def claim_overlay_handoff(self, expected_token: str | None, expected_gen: int, *, next_kind: str = "voice", timeout: float = 5.0) -> str | None:
+    def claim_overlay_handoff(self, expected_token: str | None, expected_gen: int, *, next_kind: str = "voice", timeout: float = 5.0, cancel_event: threading.Event | None = None) -> str | None:
         if next_kind not in ("voice", "control"): raise ValueError(f"invalid handoff kind: {next_kind!r}")
         deadline = time.monotonic() + max(0.0, float(timeout))
         with self._lock:
-            if self._closing: return None
+            if self._closing or (cancel_event is not None and cancel_event.is_set()): return None
             if self._reservation is None:
                 if self._res_gen != expected_gen: return None
                 res = self._alloc_reservation_locked(next_kind)
                 if next_kind == "voice": self._broadcast_state_locked(full=False)
                 return res.token
             if expected_token is None or self._reservation.token != expected_token or self._pending_handoff is not None: return None
-            next_tok = f"res-ho-{self._res_gen + 1}-{secrets.token_hex(4)}"
+            next_tok = f"{self._server_id}-ho-{self._res_gen + 1}-{secrets.token_hex(3)}"
             handoff = _PendingHandoff(expected_token, next_tok, next_kind, threading.Event())
             self._pending_handoff, target_thread = handoff, self._reservation.thread
         try: self.cancel(target_id=expected_token)
@@ -276,7 +277,8 @@ class RemoteChatHub:
             target_thread.join(timeout=max(0.0, deadline - time.monotonic()))
         with self._lock:
             alive = target_thread is not None and target_thread is not threading.current_thread() and target_thread.is_alive()
-            if handoff.transferred and not self._closing and not alive and self._reservation is not None and self._reservation.token == next_tok: return next_tok
+            aborted = cancel_event is not None and cancel_event.is_set()
+            if handoff.transferred and not self._closing and not aborted and not alive and self._reservation is not None and self._reservation.token == next_tok: return next_tok
             if self._pending_handoff is handoff: self._pending_handoff = None
             if handoff.transferred: self._release_reservation_locked(next_tok, emit_idle_state=not self._closing)
             return None
@@ -347,31 +349,22 @@ class RemoteChatHub:
             turn.status, turn.error, turn.finished_at = final_status, error, float(self._now_fn())
             self._active_turn, self._state, self._turns = None, "idle", [*self._turns, turn][-MAX_HISTORY_TURNS:]
             if release_token is not None: self._release_reservation_locked(release_token, emit_idle_state=False)
-            turn_dict = turn.to_dict(); self._push_event_locked("turn_end", {"turn": turn_dict})
+            turn_dict = turn.to_dict(); self._push_event_locked("turn_end", {"turn": turn_dict, "busy": self._reservation is not None})
             if release_token is not None and self._reservation is None: self._broadcast_state_locked(full=False)
             return turn_dict
-    def submit_text(self, content: str) -> dict[str, Any]:
-        if not isinstance(content, str) or not content.strip(): raise ValueError("message content must not be empty")
-        with self._lock:
-            if self._closing: raise HubClosingError("hub is closing")
-            if self._reservation is not None: raise HubBusyError("hub is busy")
-            res, cancel_ev = self._alloc_reservation_locked("text"), threading.Event(); res.cancel_ev = cancel_ev
-            turn = self._start_turn_locked(source="text", prompt=content); turn_dict = turn.to_dict()
-            t = threading.Thread(target=self._run_text_turn, args=(res.token, turn.id, content, cancel_ev), name=f"remote-chat-{turn.id}", daemon=True)
-            res.thread = t; self._active_workers.add(t); t.start()
-        return turn_dict
     def _run_text_turn(self, res_token: str, turn_id: str, prompt: str, cancel_ev: threading.Event) -> None:
-        state_owner, reply, status, err_msg = object(), "", "done", ""
+        state_owner, reply, status, err_msg, last_act = object(), "", "done", "", [None]
         with self._lock: hooks, cwd, mode, cid0 = self._state_hooks, self._cwd, self._mode, self._conversation_id
         if hooks is not None: hooks.claim(state_owner, "thinking", conversation_id=cid0, cwd=cwd, mode=mode, active_tool="", subagents=())
         def _on_state(info: Any) -> None:
             if cancel_ev.is_set(): return
+            if (la := getattr(info, "last_tool_activity", None)) is not None: last_act[0] = la
             self._handle_session_state(turn_id, info)
             if hooks is not None: _publish_tracker_info(lambda *a, **kw: hooks.publish(state_owner, *a, **kw), info, cwd, mode)
         try:
             if cancel_ev.is_set(): raise TurnCancelledError("turn cancelled before start")
             raw = invoke_responder(self._responder, prompt, cancel_ev, on_delta=lambda a: None if cancel_ev.is_set() else self._record_delta(turn_id, a),
-                                   on_activity=lambda a: None if cancel_ev.is_set() else self._record_tool(turn_id, a), on_state=_on_state)
+                                   on_activity=lambda a: None if (cancel_ev.is_set() or a is last_act[0]) else self._record_tool(turn_id, a), on_state=_on_state)
             status, reply, err_msg = ("cancelled", "", "") if cancel_ev.is_set() else (("error", "", "agent returned an empty reply") if not raw.strip() else ("done", raw, ""))
         except TurnCancelledError: status = "cancelled"
         except Exception as exc: status, err_msg = ("cancelled", "") if cancel_ev.is_set() else ("error", str(exc) or type(exc).__name__)
@@ -383,6 +376,16 @@ class RemoteChatHub:
             self._finish_active_turn(turn_id, reply=reply, status=status, error=err_msg, release_token=res_token, latest_cid=cid)
             if cid: self._hydrate_continue(cid, from_result=True)
             with self._lock: self._active_workers.discard(threading.current_thread())
+    def submit_text(self, content: str) -> dict[str, Any]:
+        if not isinstance(content, str) or not content.strip(): raise ValueError("message content must not be empty")
+        with self._lock:
+            if self._closing: raise HubClosingError("hub is closing")
+            if self._reservation is not None: raise HubBusyError("hub is busy")
+            res, cancel_ev = self._alloc_reservation_locked("text"), threading.Event(); res.cancel_ev = cancel_ev
+            turn = self._start_turn_locked(source="text", prompt=content); turn_dict = turn.to_dict()
+            t = threading.Thread(target=self._run_text_turn, args=(res.token, turn.id, content, cancel_ev), name=f"remote-chat-{turn.id}", daemon=True)
+            res.thread = t; self._active_workers.add(t); t.start()
+        return turn_dict
     def _cancel_active_locked(self, target_id: str | None, *, allow_closing: bool):
         if not allow_closing and self._closing: raise HubClosingError("hub is closing")
         if (res := self._reservation) is None or res.kind == "control" or (target_id and target_id not in (res.turn_id, res.token)): return None

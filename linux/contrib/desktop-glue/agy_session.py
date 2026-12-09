@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import ctypes, json, math, os, queue, select, shlex, signal, subprocess, sys, threading, time
 from typing import Any, Callable, Sequence
 from voice_agent_responder import (AGENT_POLL_S, AgentCommandError, AgentTimeoutError, TurnCancelledError,
@@ -44,7 +44,7 @@ def _start_pgid_watchdog(pgid: int) -> tuple[Any, int] | None:
     r_fd, w_fd = os.pipe()
     try:
         wd = subprocess.Popen(["/bin/sh", "-c", _PGID_WATCHDOG_SH, "_", str(pgid)], stdin=r_fd,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True, env=_child_env())
     except OSError:
         os.close(r_fd); os.close(w_fd); return None
     os.close(r_fd)
@@ -483,8 +483,8 @@ class AgySession:
         on_activity: Callable[[ToolActivity], None] | None, on_state: Callable[[AgySessionInfo], None] | None,
     ) -> str:
         deadline, stdout_fd = time.monotonic() + self.timeout_s, (proc.stdout.fileno() if proc.stdout is not None else -1)
-        step_texts, step_pos, seen_act = [], {}, set()
-        epoch, last_emitted, saw_delta, first_raw = 0, "", False, ""
+        step_texts, step_pos, seen_act, anon_active = [], {}, set(), {}
+        epoch, anon_seq, last_emitted, saw_delta, first_raw = 0, 0, "", False, ""
         def _abort(exc_cls, msg: str, *, reap: bool = True, err_text: str = "") -> None:
             snap = self._reap_and_detach(proc, err_t, last_error=err_text) if reap else None
             if snap is None:
@@ -492,7 +492,7 @@ class AgySession:
             _emit(self._on_state, on_state, snap)
             raise exc_cls(msg)
         def _handle(line: str) -> tuple[bool, str]:
-            nonlocal epoch, last_emitted, saw_delta, first_raw
+            nonlocal epoch, anon_seq, last_emitted, saw_delta, first_raw
             if not first_raw and line.strip(): first_raw = line.strip()
             if is_cancelled() or (ev := parse_stream_event(line)) is None: return False, ""
             kind = ev["event"]
@@ -519,6 +519,15 @@ class AgySession:
                         return False, ""
                 elif (act := format_tool_status(upd)) is not None:
                     epoch += 1
+                    if act.step_index < 0:
+                        ak = (act.tool_name, act.is_subagent)
+                        if act.is_active:
+                            anon_seq -= 1; anon_active.setdefault(ak, []).append(anon_seq); aid = anon_seq
+                        elif anon_active.get(ak):
+                            aid = anon_active[ak].pop(0)
+                        else:
+                            anon_seq -= 1; aid = anon_seq
+                        act = replace(act, step_index=aid)
                     with self._proc_lock:
                         if act.is_active:
                             if act.is_subagent: self._active_subagents[act.step_index] = act.subagent_names or (act.subagent_name or "subagent",)

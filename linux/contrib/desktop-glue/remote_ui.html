@@ -237,7 +237,8 @@
         if (!copyCidBtn._copyTimer) copyCidBtn.textContent = cidLabel();
         copyCidBtn.title = app.conversationId ? "agy -r " + app.conversationId : "No active conversation";
         sendBtn.type = app.busy ? "button" : "submit"; sendBtn.textContent = app.busy ? "Stop" : "Send";
-        sendBtn.className = app.busy ? "btn btn-stop" : "btn btn-primary"; sendBtn.disabled = !app.connected || (!app.busy && sending);
+        sendBtn.className = app.busy ? "btn btn-stop" : "btn btn-primary";
+        sendBtn.disabled = !app.connected || (app.busy ? !app.activeTargetId : sending);
       }
 
       function appendInline(parent, text) {
@@ -252,7 +253,16 @@
         if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
       }
 
-      const splitRow = (l) => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+      function splitRow(l) {
+        const s = l.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, ""), out = [];
+        let cur = "";
+        for (let i = 0; i < s.length; i++) {
+          if (s[i] === "\\" && s[i + 1] === "|") { cur += "|"; i++; }
+          else if (s[i] === "|") { out.push(cur.trim()); cur = ""; }
+          else cur += s[i];
+        }
+        out.push(cur.trim()); return out;
+      }
       const isTableSep = (l) => l.includes("|") && splitRow(l).every((c) => /^:?-{1,}:?$/.test(c));
       function buildCodeBlock(lang, codeText) {
         const wrap = mk("div", "code-block"), head = mk("div", "code-head"), pre = mk("pre", "scroller");
@@ -276,10 +286,11 @@
         const frag = document.createDocumentFragment(), lines = String(src || "").replace(/\r\n/g, "\n").split("\n");
         for (let i = 0; i < lines.length;) {
           const line = lines[i]; if (!line.trim()) { i++; continue; }
-          const fence = /^```([\w.+-]*)\s*$/.exec(line);
+          const fence = /^(`{3,})\s*([^\s`]*)[^`]*$/.exec(line);
           if (fence) {
-            const body = []; for (i++; i < lines.length && !/^```\s*$/.test(lines[i]); i++) body.push(lines[i]);
-            if (i < lines.length) i++; frag.appendChild(buildCodeBlock(fence[1] || "", body.join("\n"))); continue;
+            const closeRe = new RegExp("^`{" + fence[1].length + ",}\\s*$"), body = [];
+            for (i++; i < lines.length && !closeRe.test(lines[i]); i++) body.push(lines[i]);
+            if (i < lines.length) i++; frag.appendChild(buildCodeBlock(fence[2] || "", body.join("\n"))); continue;
           }
           const h = /^(#{1,6})\s+(.+?)\s*#*$/.exec(line);
           if (h) { const el = mk("h" + h[1].length); appendInline(el, h[2]); frag.appendChild(el); i++; continue; }
@@ -299,7 +310,7 @@
             frag.appendChild(listEl); continue;
           }
           const p = mk("p");
-          for (let first = true; i < lines.length && lines[i].trim() && !/^```|^#{1,6}\s+|^>\s?|^\s*[-*]\s+|^\s*\d+\.\s+/.test(lines[i]) && !(lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])); i++, first = false) {
+          for (let first = true; i < lines.length && (first || (lines[i].trim() && !/^`{3,}|^#{1,6}\s+|^>\s?|^\s*[-*]\s+|^\s*\d+\.\s+/.test(lines[i]) && !(lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])))); i++, first = false) {
             if (!first) p.appendChild(mk("br")); appendInline(p, lines[i]);
           }
           frag.appendChild(p);
@@ -405,7 +416,7 @@
           if (target) {
             const idx = target.tools.findIndex((x) => x.step_index === data.tool.step_index);
             if (idx >= 0) target.tools[idx] = { ...data.tool };
-            else { target.tools.push({ ...data.tool }); target.tools.sort((a, b) => (a.step_index || 0) - (b.step_index || 0)); }
+            else target.tools.push({ ...data.tool });
             const el = turnEls.get(target.id); if (el) withStick(() => syncTurnEl(el, target, "tools"));
           }
           renderHeader();
@@ -422,7 +433,8 @@
           const idx = app.turns.findIndex((t) => t.id === doneTurn.id);
           if (idx >= 0) app.turns[idx] = doneTurn; else app.turns.push(doneTurn);
           if (app.turns.length > MAX_TURNS) app.turns = app.turns.slice(-MAX_TURNS);
-          clearIdle(); if (app.connected) app.state = "idle";
+          if (data.busy === true) { app.busy = true; app.activeTool = ""; app.subagents = []; }
+          else { clearIdle(); if (app.connected) app.state = "idle"; }
           renderHeader(); upsertTurnDom(doneTurn);
         } else if (eventName === "reset") {
           app.turns = []; app.activeTurn = null; app.conversationId = ""; clearIdle();
@@ -484,11 +496,11 @@
       }
       async function sendMessage() {
         if (sending || app.busy) return;
-        const content = composer.value.trim(); if (!content) return;
+        const content = composer.value; if (!content.trim()) return;
         sending = true; renderHeader();
         const res = await apiPost("/api/message", { content });
         sending = false;
-        if (res.ok) { composer.value = ""; syncComposerSize(); showNotice(""); stickToBottom = true; }
+        if (res.ok) { if (composer.value === content) { composer.value = ""; syncComposerSize(); } showNotice(""); stickToBottom = true; }
         else if (res.status === 409) showNotice((res.data && res.data.message) || "Agent is busy (voice turn active). Draft kept.");
         else if (res.status !== 401) showNotice((res.data && res.data.message) || "Failed to send (" + res.status + ").");
         renderHeader();
@@ -498,8 +510,8 @@
       composer.addEventListener("keydown", (e) => { if (!e.isComposing && e.keyCode !== 229 && e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!app.busy) composerForm.requestSubmit(); } });
       composerForm.addEventListener("submit", (e) => { e.preventDefault(); sendMessage(); });
       sendBtn.addEventListener("click", async () => {
-        if (!app.busy) return;
-        const res = await apiPost("/api/cancel", app.activeTargetId ? { target_id: app.activeTargetId } : {});
+        if (!app.busy || !app.activeTargetId) return;
+        const res = await apiPost("/api/cancel", { target_id: app.activeTargetId });
         if (!res.ok && res.status !== 401) showNotice((res.data && res.data.message) || "Cancel failed (" + res.status + ").");
       });
       modeSelect.addEventListener("change", async () => {

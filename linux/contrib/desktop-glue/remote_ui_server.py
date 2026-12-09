@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-import argparse, errno, hmac, inspect, ipaddress, json, math, os, queue, secrets, selectors, socket, socketserver, sys, threading, time
+import argparse, errno, hmac, inspect, ipaddress, json, math, os, queue, secrets, selectors, socket, socketserver, stat, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -13,20 +13,19 @@ from agy_session import AGY_MODES
 
 DEFAULT_UI_HOST, DEFAULT_UI_PORT, MAX_BODY_BYTES, DEFAULT_SSE_KEEPALIVE_S = "127.0.0.1", 8766, 262_144, 15.0
 _HTML_FILENAME, _NONCE_PLACEHOLDER, _CLOSING = "remote_ui.html", "__CSP_NONCE__", (503, "closing", "server shutting down")
-_ROUTES = {"/": ("GET",), "/api/state": ("GET",), "/api/events": ("GET",),
-           "/api/message": ("POST",), "/api/cancel": ("POST",), "/api/reset": ("POST",), "/api/mode": ("POST",)}
+_ROUTES = {"/": ("GET",), "/api/state": ("GET",), "/api/events": ("GET",), "/api/message": ("POST",), "/api/cancel": ("POST",), "/api/reset": ("POST",), "/api/mode": ("POST",)}
 _BASE_HDRS = (("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"))
-_SSE_HDRS = (("Content-Type", "text/event-stream; charset=utf-8"), ("Cache-Control", "no-cache, no-store"),
-             ("X-Accel-Buffering", "no"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"))
-__all__ = [
-    "DEFAULT_SSE_KEEPALIVE_S", "DEFAULT_UI_HOST", "DEFAULT_UI_PORT", "MAX_BODY_BYTES", "RemoteUIServer",
-    "StagedUI", "activate_companion_ui", "add_ui_flags", "prepare_companion_ui", "shutdown_companion_ui",
-    "validate_loopback_host", "validate_ui_args", "validate_ui_token",
-]
+_SSE_HDRS = (("Content-Type", "text/event-stream; charset=utf-8"), ("Cache-Control", "no-cache, no-store"), ("X-Accel-Buffering", "no"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"))
+__all__ = ["DEFAULT_SSE_KEEPALIVE_S", "DEFAULT_UI_HOST", "DEFAULT_UI_PORT", "MAX_BODY_BYTES", "RemoteUIServer", "StagedUI", "activate_companion_ui", "add_ui_flags", "prepare_companion_ui", "shutdown_companion_ui", "validate_loopback_host", "validate_ui_args", "validate_ui_token"]
 
+def _accepts_kw(fn: Any, name: str) -> bool:
+    try: ps = inspect.signature(fn).parameters
+    except (TypeError, ValueError): return False
+    return name in ps or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values())
 def _default_log(msg: str) -> None: print(f"[remote_ui_server] {msg}", file=sys.stderr, flush=True)
 def _remaining(deadline: float) -> float: return max(0.0, deadline - time.monotonic())
 def _json_line(payload: Any) -> str: return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+def _safe_utf8(text: str) -> bytes: return text.encode("utf-8", "replace")
 def _call_quiet(fn: Any, *args: Any, **kwargs: Any) -> None:
     if callable(fn):
         try: fn(*args, **kwargs)
@@ -44,16 +43,15 @@ def _wake_queue(q: queue.Queue[Any]) -> None:
             try: q.get_nowait()
             except queue.Empty: pass
 def _validate_port(port: Any) -> int:
-    if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
-        raise ValueError(f"UI port must be an integer between 0 and 65535, got {port!r}")
+    if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535): raise ValueError(f"UI port must be an integer between 0 and 65535, got {port!r}")
     return port
 
 def validate_loopback_host(host: str) -> str:
-    """Validate and normalize a loopback host (``localhost``, ``127.x.y.z``, ``::1``, or ``[::1]``)."""
+    """Validate and normalize a loopback host to a verified numeric loopback IP."""
     raw = host.strip() if isinstance(host, str) else ""
     bracketed = raw.startswith("[") and raw.endswith("]")
     inner = raw[1:-1] if bracketed else raw
-    if not bracketed and inner.lower() == "localhost": return "localhost"
+    if not bracketed and inner.lower() == "localhost": return "127.0.0.1"
     if inner and "%" not in inner:
         try: addr = ipaddress.ip_address(inner)
         except ValueError: addr = None
@@ -66,6 +64,19 @@ def validate_ui_token(token: str) -> str:
     if not isinstance(token, str) or not token or any(not (0x21 <= ord(ch) <= 0x7E) for ch in token):
         raise ValueError("UI token must be non-empty printable ASCII without whitespace or control characters")
     return token
+
+def _read_token_file(path: str) -> str:
+    p = os.path.expanduser(path.strip()) if isinstance(path, str) else ""
+    if not p: raise ValueError("--ui-token-file must not be empty")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        with os.fdopen(os.open(p, flags), "rb") as fh:
+            if not stat.S_ISREG((st := os.fstat(fh.fileno())).st_mode): raise ValueError("--ui-token-file must be a regular file")
+            if st.st_size > 4096: raise ValueError("--ui-token-file exceeds 4096 bytes")
+            raw = fh.read(4097).decode("ascii").strip("\r\n")
+    except (OSError, UnicodeDecodeError) as err:
+        raise ValueError(f"failed to read --ui-token-file: {err}") from None
+    return validate_ui_token(raw)
 
 def _parse_authority(authority: str) -> tuple[str, int] | None:
     if not authority or authority.endswith(":") or any(ch <= " " or ch in "/?#@\\" for ch in authority): return None
@@ -100,17 +111,21 @@ def add_ui_flags(parser: argparse.ArgumentParser, env: Mapping[str, str] | None 
     parser.add_argument("--ui-port", type=int, default=DEFAULT_UI_PORT, action=_TrackUIFlagAction)
     parser.add_argument("--no-ui", action="store_true")
     parser.add_argument("--ui-token", default=(raw_token if raw_token else None), action=_TrackUIFlagAction)
+    parser.add_argument("--ui-token-file", default=None, action=_TrackUIFlagAction)
 
 def validate_ui_args(parser: argparse.ArgumentParser, args: argparse.Namespace, backend: str) -> None:
     """Validate companion UI CLI flags against the resolved ``backend``."""
     explicit = set(getattr(args, "_explicit_ui_flags", None) or ())
     if backend == "oneshot":
-        if bad := [f for f in ("--ui-host", "--ui-port", "--ui-token") if f in explicit]:
+        if bad := [f for f in ("--ui-host", "--ui-port", "--ui-token", "--ui-token-file") if f in explicit]:
             parser.error(f"{', '.join(bad)} require --backend agy-stream (not supported with oneshot backend)")
         args.ui_token = None; return
+    if "--ui-token" in explicit and "--ui-token-file" in explicit:
+        parser.error("--ui-token and --ui-token-file are mutually exclusive")
     try:
         args.ui_host = validate_loopback_host(args.ui_host); _validate_port(args.ui_port)
-        if args.ui_token is not None: validate_ui_token(args.ui_token)
+        if getattr(args, "ui_token_file", None) is not None: args.ui_token = _read_token_file(args.ui_token_file)
+        elif args.ui_token is not None: validate_ui_token(args.ui_token)
     except ValueError as err: parser.error(str(err))
 
 class _CompanionUIHandler(BaseHTTPRequestHandler):
@@ -125,7 +140,7 @@ class _CompanionUIHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD" and body: self.wfile.write(body)
     def _send_json(self, status: int, payload: Mapping[str, Any], extra: Mapping[str, str] | None = None) -> None:
-        self._send_bytes(status, _json_line(payload).encode("utf-8"), "application/json; charset=utf-8", extra)
+        self._send_bytes(status, _safe_utf8(_json_line(payload)), "application/json; charset=utf-8", extra)
     def _send_err(self, status: int, code: str, message: str, extra: Mapping[str, str] | None = None) -> None:
         self._send_json(status, {"error": code, "message": message}, extra)
     def _check_authority(self) -> bool:
@@ -152,32 +167,32 @@ class _CompanionUIHandler(BaseHTTPRequestHandler):
         if len(raw := self.rfile.read(length)) != length: return None, (400, "invalid_json", "incomplete request body")
         try: text = raw.decode("utf-8"); data = {} if (allow_empty and not text.strip()) else json.loads(text)
         except (UnicodeDecodeError, json.JSONDecodeError): return None, (400, "invalid_json", "invalid UTF-8 JSON payload")
-        return (data, None) if isinstance(data, dict) else (None, (400, "invalid_request", "JSON body must be an object"))
+        if not isinstance(data, dict): return None, (400, "invalid_request", "JSON body must be an object")
+        try: _json_line(data).encode("utf-8")
+        except UnicodeEncodeError: return None, (400, "invalid_json", "invalid unicode surrogate in JSON payload")
+        return data, None
 
     def _dispatch(self) -> None:
         if not self._check_authority(): return self._send_err(403, "forbidden", "invalid Host or Origin")
         if self.server.closing: return self._send_err(*_CLOSING)
-        path = self.path.split("?", 1)[0].split("#", 1)[0]
+        path, has_q, _ = self.path.partition("?")
+        path, has_f, _ = path.partition("#")
         if (path == "/api" or path.startswith("/api/")) and not self._check_bearer():
             return self._send_err(401, "unauthorized", "missing or invalid bearer token", {"WWW-Authenticate": "Bearer"})
+        if has_q or has_f: return self._send_err(400, "invalid_request", "query parameters are not allowed")
         if (allowed := _ROUTES.get(path)) is None: return self._send_err(404, "not_found", "endpoint not found")
-        if self.command not in allowed:
-            return self._send_err(405, "method_not_allowed", "method not allowed", {"Allow": ", ".join(allowed)})
+        if self.command not in allowed: return self._send_err(405, "method_not_allowed", "method not allowed", {"Allow": ", ".join(allowed)})
         if path == "/": self._handle_index()
         elif path == "/api/state": self._send_json(200, self.server.hub.snapshot())
         elif path == "/api/events": self._handle_events()
         else: self._handle_post(path)
     do_GET = do_POST = do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _dispatch
-
     def _handle_index(self) -> None:
         try: template = self.server._html_path.read_text(encoding="utf-8")
         except OSError: return self._send_err(500, "ui_unavailable", "companion UI asset not found")
         nonce = secrets.token_urlsafe(16)
-        csp = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
-               "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-        self._send_bytes(200, template.replace(_NONCE_PLACEHOLDER, nonce).encode("utf-8"),
-                         "text/html; charset=utf-8", {"Content-Security-Policy": csp, "X-Frame-Options": "DENY"})
-
+        csp = f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        self._send_bytes(200, template.replace(_NONCE_PLACEHOLDER, nonce).encode("utf-8"), "text/html; charset=utf-8", {"Content-Security-Policy": csp, "X-Frame-Options": "DENY"})
     def _handle_events(self) -> None:
         srv, thread, q = self.server, threading.current_thread(), None
         with srv._sse_lock:
@@ -195,7 +210,7 @@ class _CompanionUIHandler(BaseHTTPRequestHandler):
             for k, v in _SSE_HDRS: self.send_header(k, v)
             self.end_headers()
             init_rev = snap.get("rev", 0) if isinstance(snap, dict) else 0
-            self.wfile.write(f"retry: 2000\n\nevent: state\ndata: {_json_line(snap)}\n\n".encode("utf-8")); self.wfile.flush()
+            self.wfile.write(_safe_utf8(f"retry: 2000\n\nevent: state\ndata: {_json_line(snap)}\n\n")); self.wfile.flush()
             while not srv.closing:
                 try: item = q.get(timeout=srv._keepalive_s)
                 except queue.Empty:
@@ -204,33 +219,26 @@ class _CompanionUIHandler(BaseHTTPRequestHandler):
                 if item is None: break
                 ev, data = (item.get("event", "message"), item.get("data")) if isinstance(item, dict) else item
                 if isinstance(ev_rev := (data.get("rev") if isinstance(data, dict) else None), int) and ev_rev <= init_rev: continue
-                self.wfile.write(f"event: {str(ev).replace(chr(13), '').replace(chr(10), '')}\ndata: {_json_line(data)}\n\n".encode("utf-8"))
-                self.wfile.flush()
+                self.wfile.write(_safe_utf8(f"event: {str(ev).replace(chr(13), '').replace(chr(10), '')}\ndata: {_json_line(data)}\n\n")); self.wfile.flush()
         except OSError: pass
         finally:
             if q is not None: _call_quiet(srv.hub.unsubscribe, q)
             with srv._sse_lock: srv._sse_clients.pop(self.connection, None); srv._sse_threads.discard(thread)
-
     def _handle_post(self, path: str) -> None:
         body, err = self._read_json_body(allow_empty=path in ("/api/cancel", "/api/reset"))
         if err is not None: return self._send_err(*err)
         assert body is not None
         try:
             if path == "/api/message":
-                if not isinstance(content := body.get("content"), str) or not content.strip():
-                    return self._send_err(400, "invalid_request", "content must be a non-empty string")
-                turn = self.server.hub.submit_text(content)
-                td = turn.to_dict() if hasattr(turn, "to_dict") else turn
+                if not isinstance(content := body.get("content"), str) or not content.strip(): return self._send_err(400, "invalid_request", "content must be a non-empty string")
+                turn = self.server.hub.submit_text(content); td = turn.to_dict() if hasattr(turn, "to_dict") else turn
                 self._send_json(202, {"ok": True, "turn_id": td["id"], "turn": td})
             elif path == "/api/cancel":
-                if (tid := body.get("target_id")) is not None and not isinstance(tid, str):
-                    return self._send_err(400, "invalid_request", "target_id must be a string")
-                cancelled, res_tid = self.server.hub.cancel(target_id=tid)
-                self._send_json(200, {"ok": True, "cancelled": bool(cancelled), "target_id": res_tid})
+                if (tid := body.get("target_id")) is not None and not isinstance(tid, str): return self._send_err(400, "invalid_request", "target_id must be a string")
+                cancelled, res_tid = self.server.hub.cancel(target_id=tid); self._send_json(200, {"ok": True, "cancelled": bool(cancelled), "target_id": res_tid})
             elif path == "/api/reset": self._send_json(200, self.server.hub.reset())
             elif path == "/api/mode":
-                if not isinstance(mode := body.get("mode"), str) or mode not in AGY_MODES:
-                    return self._send_err(400, "invalid_request", f"mode must be one of {', '.join(AGY_MODES)}")
+                if not isinstance(mode := body.get("mode"), str) or mode not in AGY_MODES: return self._send_err(400, "invalid_request", f"mode must be one of {', '.join(AGY_MODES)}")
                 self._send_json(200, self.server.hub.set_mode(mode))
         except ValueError as exc: self._send_err(400, "invalid_request", str(exc) or "invalid request")
         except Exception as exc:
@@ -295,8 +303,7 @@ class RemoteUIServer(ThreadingHTTPServer):
     def mark_closing(self) -> None:
         with self._sse_lock: self._closing = True
     def interrupt_and_stop(self, deadline: float) -> None:
-        with self._sse_lock:
-            self._closing = True; clients, threads = list(self._sse_clients.items()), list(self._sse_threads)
+        with self._sse_lock: self._closing = True; clients, threads = list(self._sse_clients.items()), list(self._sse_threads)
         for sock, q in clients:
             if q is not None: _wake_queue(q)
             try: sock.shutdown(socket.SHUT_RDWR)
@@ -311,18 +318,15 @@ class RemoteUIServer(ThreadingHTTPServer):
     def __exit__(self, *_exc: object) -> None: self.close()
 
 class StagedUI:
-    """Holds a bound ``RemoteUIServer`` + ``RemoteChatHub`` before activation."""
     def __init__(self, *, hub: Any, server: RemoteUIServer) -> None: self.hub, self.server = hub, server
     @property
     def launch_url(self) -> str: return self.server.launch_url
-    def close(self, timeout_s: float = 2.0) -> None:
-        self.server.mark_closing(); _call_quiet(getattr(self.hub, "begin_close", None)); self.server.close(timeout_s=timeout_s)
+    def close(self, timeout_s: float = 2.0) -> None: self.server.mark_closing(); _call_quiet(getattr(self.hub, "begin_close", None)); self.server.close(timeout_s=timeout_s)
     def __enter__(self) -> StagedUI: return self
     def __exit__(self, *_exc: object) -> None: self.close()
 
 def prepare_companion_ui(args: argparse.Namespace, *, backend: str, responder: object, cwd: str, mode: str,
                          hydrate_mode: str = "none", log_fn: Callable[[str], None] = _default_log) -> tuple[StagedUI | None, bool]:
-    """Bind the companion UI socket before state-file claiming; returns ``(staged, port_fallback)``."""
     if backend != "agy-stream" or bool(getattr(args, "no_ui", False)): return None, False
     ui_host, ui_port = validate_loopback_host(getattr(args, "ui_host", DEFAULT_UI_HOST)), _validate_port(getattr(args, "ui_port", DEFAULT_UI_PORT))
     ef = getattr(args, "_explicit_ui_flags", None)
@@ -333,14 +337,12 @@ def prepare_companion_ui(args: argparse.Namespace, *, backend: str, responder: o
     try: server.bind()
     except OSError as err:
         server.server_close(); _call_quiet(getattr(hub, "begin_close", None))
-        if err.errno == errno.EADDRINUSE and not explicit:
-            log_fn(f"companion UI disabled: {ui_host}:{ui_port} already in use (pass --ui-port to pick another port)"); return None, True
+        if err.errno == errno.EADDRINUSE and not explicit: log_fn(f"companion UI disabled: {ui_host}:{ui_port} already in use (pass --ui-port to pick another port)"); return None, True
         raise
     return StagedUI(hub=hub, server=server), False
 
 def activate_companion_ui(staged: StagedUI | None, *, agent: object, state_tracker: object | None = None,
                           log_fn: Callable[[str], None] | None = None) -> tuple[Any, RemoteUIServer | None]:
-    """Attach voice/state hooks to ``staged.hub`` BEFORE starting the HTTP listener."""
     if staged is None: return None, None
     from remote_chat_hub import StateHooks
     hub, server = staged.hub, staged.server
@@ -355,8 +357,7 @@ def activate_companion_ui(staged: StagedUI | None, *, agent: object, state_track
             with lock: return False if getattr(agent, "_state_owner", None) is not None else bool(tracker.update("idle", **kw))
         return bool(tracker.update("idle", **kw))
     def _cancel_voice(target_id: str | None = None) -> bool:
-        if callable(fn := getattr(agent, "cancel_voice_turn", None)): return bool(fn(target_id))
-        return bool(fn()) if callable(fn := getattr(agent, "_cancel_primary_and_wait", None)) else False
+        return bool(fn(target_id)) if callable(fn := getattr(agent, "cancel_voice_turn", None)) else (bool(fn()) if callable(fn := getattr(agent, "_cancel_primary_and_wait", None)) else False)
     def _on_mode_change(m: str) -> None:
         if callable(fn := getattr(agent, "on_mode_change", None)): fn(m)
         else: setattr(agent, "mode", m)
@@ -367,18 +368,13 @@ def activate_companion_ui(staged: StagedUI | None, *, agent: object, state_track
 
 def shutdown_companion_ui(staged_or_server: StagedUI | RemoteUIServer | None, hub: Any, agent: Any, responder: Any,
                           state_tracker: Any, *, timeout_s: float = 6.0) -> None:
-    """Single-monotonic-deadline teardown across HTTP/SSE server, hub, voice agent, responder, and tracker."""
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     server = staged_or_server.server if isinstance(staged_or_server, StagedUI) else staged_or_server
     if hub is None and isinstance(staged_or_server, StagedUI): hub = staged_or_server.hub
-    for fn in (getattr(server, "mark_closing", None), getattr(hub, "begin_close", None), getattr(hub, "signal_cancel", None)):
-        _call_quiet(fn)
+    for fn in (getattr(server, "mark_closing", None), getattr(hub, "begin_close", None), getattr(hub, "signal_cancel", None)): _call_quiet(fn)
     if agent is not None and callable(stop_fn := getattr(agent, "stop", None)):
-        try: params = inspect.signature(stop_fn).parameters
-        except (TypeError, ValueError): params = {}
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) or "close_resources" in params:
-            _call_quiet(stop_fn, wait=False, close_resources=False)
-        else: _call_quiet(stop_fn, wait=False) if "wait" in params else _call_quiet(stop_fn)
+        if _accepts_kw(stop_fn, "close_resources"): _call_quiet(stop_fn, wait=False, close_resources=False)
+        else: _call_quiet(stop_fn, wait=False) if _accepts_kw(stop_fn, "wait") else _call_quiet(stop_fn)
     if server is not None:
         if callable(fn := getattr(server, "interrupt_and_stop", None)): _call_quiet(fn, deadline)
         else: _call_quiet(getattr(server, "close", None), timeout_s=_remaining(deadline))
@@ -386,14 +382,14 @@ def shutdown_companion_ui(staged_or_server: StagedUI | RemoteUIServer | None, hu
     if agent is not None:
         if hasattr(agent, "_overlay_thread") or hasattr(agent, "_thread"):
             for attr in ("_overlay_thread", "_thread"):
-                if (t := getattr(agent, attr, None)) is not None and t is not threading.current_thread() and t.is_alive():
-                    t.join(timeout=_remaining(deadline))
+                if (t := getattr(agent, attr, None)) is not None and t is not threading.current_thread() and t.is_alive(): t.join(timeout=_remaining(deadline))
         else: _call_quiet(getattr(agent, "wait", None), timeout=_remaining(deadline))
     if responder is not None: _call_quiet(getattr(responder, "cancel", None)); _call_quiet(getattr(responder, "close", None))
     if state_tracker is not None and callable(close_fn := getattr(state_tracker, "close", None)):
-        lock = getattr(agent, "_state_lock", None) if agent is not None else None
-        if lock is not None and lock.acquire(timeout=_remaining(deadline)):
-            try: setattr(agent, "_state_owner", None); _call_quiet(close_fn)
-            finally: lock.release()
-        else: _call_quiet(close_fn)
+        close_kw = lambda rem: _call_quiet(close_fn, timeout_s=rem) if _accepts_kw(close_fn, "timeout_s") else _call_quiet(close_fn)
+        if (lock := getattr(agent, "_state_lock", None) if agent is not None else None) is not None:
+            if lock.acquire(timeout=_remaining(deadline)):
+                try: setattr(agent, "_state_owner", None); close_kw(_remaining(deadline))
+                finally: lock.release()
+        else: close_kw(_remaining(deadline))
     _call_quiet(getattr(server, "server_close", None))
