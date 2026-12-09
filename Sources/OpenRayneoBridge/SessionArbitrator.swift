@@ -20,24 +20,21 @@ enum SessionOwner: Equatable {
     case promptText
     case captions
 
-    var isVirtualMic: Bool {
+    var isVirtualMic: Bool { if case .virtualMicStarting = self { return true }; if case .virtualMicActive = self { return true }; return false }
+    var isNativeAssistant: Bool { switch self { case .nativeAssistantStarting, .nativeAssistantCapturing, .nativeAssistantUncertain: return true; default: return false } }
+    var isAudioSpeech: Bool { switch self { case .virtualMicStarting, .virtualMicActive, .asr, .wavRecording, .assistantAudio: return true; default: return false } }
+    var cancellationScope: String {
         switch self {
-        case .virtualMicStarting, .virtualMicActive: return true
-        default: return false
-        }
-    }
-
-    var isNativeAssistant: Bool {
-        switch self {
-        case .nativeAssistantStarting, .nativeAssistantCapturing, .nativeAssistantUncertain: return true
-        default: return false
-        }
-    }
-
-    var isAudioSpeech: Bool {
-        switch self {
-        case .virtualMicStarting, .virtualMicActive, .asr, .wavRecording, .assistantAudio: return true
-        default: return false
+        case .idle: return ""
+        case .virtualMicStarting, .virtualMicActive: return "virtualMic"
+        case .asr, .wavRecording: return "asrOrRecording"
+        case .assistantAudio: return "assistant"
+        case .nativeAssistantStarting, .nativeAssistantCapturing, .nativeAssistantUncertain: return "nativeAssistant"
+        case .lifeLogObserving, .lifeLogFinalizing: return "lifeLog"
+        case .nativeRecording: return "nativeRecording"
+        case .teleprompter: return "teleprompter"
+        case .promptText: return "promptText"
+        case .captions: return "captions"
         }
     }
 }
@@ -68,11 +65,12 @@ final class SessionArbitrator {
         notify?()
     }
 
-    func recordCancelledClientOperation(_ clientOperationID: String) {
+    func recordCancelledClientOperation(_ clientOperationID: String, scope: String = "") {
         guard !clientOperationID.isEmpty else { return }
+        let key = "\(scope):\(clientOperationID)"
         arbitratorLock.lock()
-        if !cancelledOperations.contains(clientOperationID) {
-            cancelledOperations.append(clientOperationID)
+        if !cancelledOperations.contains(key) {
+            cancelledOperations.append(key)
             if cancelledOperations.count > Self.maxCancelledTombstones {
                 cancelledOperations.removeFirst(cancelledOperations.count - Self.maxCancelledTombstones)
             }
@@ -80,10 +78,10 @@ final class SessionArbitrator {
         arbitratorLock.unlock()
     }
 
-    func isClientOperationCancelled(_ clientOperationID: String?) -> Bool {
+    func isClientOperationCancelled(_ clientOperationID: String?, scope: String = "") -> Bool {
         guard let id = clientOperationID, !id.isEmpty else { return false }
         arbitratorLock.lock(); defer { arbitratorLock.unlock() }
-        return cancelledOperations.contains(id)
+        return cancelledOperations.contains("\(scope):\(id)") || (!scope.isEmpty && cancelledOperations.contains(":\(id)"))
     }
 
     @discardableResult
@@ -96,7 +94,9 @@ final class SessionArbitrator {
     ) throws -> SessionOwner {
         var notify: (() -> Void)?
         arbitratorLock.lock()
-        if let id = clientOperationID, !id.isEmpty, cancelledOperations.contains(id) {
+        let scope = next.cancellationScope
+        if let id = clientOperationID, !id.isEmpty,
+           (cancelledOperations.contains("\(scope):\(id)") || cancelledOperations.contains(":\(id)")) {
             arbitratorLock.unlock()
             throw BridgeError(status: 409, message: "Request was cancelled before activation")
         }

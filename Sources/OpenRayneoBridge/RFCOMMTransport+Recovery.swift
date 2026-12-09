@@ -251,7 +251,7 @@ extension RFCOMMTransport {
         do { try sendInitialVisibility(on: writer, cycle: cycle, epoch: epoch, deadline: deadline) }
         catch { visFailure = error; trace("App visibility notification failed: \(visibilityError ?? error.localizedDescription)") }
         recoveryCondition.lock()
-        let install = connectionDesired && !recoverySuspended && recoveryCycle == cycle && demandEpoch == epoch
+        let install = Date() < deadline && connectionDesired && !recoverySuspended && recoveryCycle == cycle && demandEpoch == epoch
             && isBLEReady && !writer.isRetired && openedChannel.isOpen()
         if install { channelLock.lock(); activeWriter = writer; channelGeneration = generation; channelDelegate = delegate; channelLock.unlock() }
         recoveryCondition.unlock()

@@ -106,9 +106,10 @@ extension BridgeController {
             try sendTeleprompter(type: 3, action: 2, body: ["action": 2, "did": did, "code": 2])
             throw BridgeError(status: 409, message: "眼镜请求播放的稿件与已准备稿件不一致")
         }
-        var acquired = false
+        let wasActive = did == activeDocumentID
+        var acquired = false, priorOwner: SessionOwner = .idle
         do {
-            _ = try arbitrator.acquire(.teleprompter, allowCurrent: { $0 == .idle || $0 == .teleprompter }, allowPeerBusy: "teleprompter")
+            priorOwner = try arbitrator.acquire(.teleprompter, allowCurrent: { $0 == .idle || $0 == .teleprompter }, allowPeerBusy: "teleprompter")
             acquired = true
             if activeTeleprompterSettings["scroll"] as? Int == 1 {
                 try teleprompterFollow.start(did: did, text: activeDocumentText, settings: activeTeleprompterSettings)
@@ -122,7 +123,11 @@ extension BridgeController {
             activeDocumentID = did; pendingDocumentID = nil; activeTeleprompterClientOperationID = nil; teleprompterPaused = false; teleprompterError = nil
         } catch {
             teleprompterFollow.stop()
-            if acquired { arbitrator.release(exact: .teleprompter) }
+            if acquired {
+                if wasActive {
+                    if priorOwner != .teleprompter { arbitrator.setPeerBusy("teleprompter", active: true); arbitrator.release(exact: .teleprompter) }
+                } else { arbitrator.release(exact: .teleprompter) }
+            }
             try? sendTeleprompter(type: 3, action: 2, body: ["action": 2, "did": did, "code": 2])
             throw error
         }

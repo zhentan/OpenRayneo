@@ -17,6 +17,7 @@ private final class NativeStartOp {
     let firstWrite = TrackedWriteState()
     let secondWrite = TrackedWriteState()
     var timedOutUncertain = false
+    var watchdogHandling = false
     var watchdogWork: DispatchWorkItem?
 
     init(wakeID: String, writer: RFCOMMChannelWriter, feed: AssistantAudioFeed, clientOperationID: String?) {
@@ -303,13 +304,23 @@ final class NativeAssistantController {
             return (202, result)
         } catch let startupError {
             op.watchdogWork?.cancel(); op.watchdogWork = nil
-            let (phase, wasWatchdogUncertain) = writer.withStateLock { _ -> (NativeStartPhase, Bool) in
-                let p = op.phase, u = op.timedOutUncertain
+            let (phase, wasWatchdogUncertain, watchdogOwns) = writer.withStateLock { _ -> (NativeStartPhase, Bool, Bool) in
+                let p = op.phase, u = op.timedOutUncertain, w = op.watchdogHandling
                 if p != .completed {
                     op.phase = .cancelled
                     op.firstWrite.abortIfNotAdmitted(); op.secondWrite.abortIfNotAdmitted()
                 }
-                return (p, u)
+                return (p, u, w)
+            }
+            if watchdogOwns {
+                queue.sync {
+                    op.feed.append("end", round: op.wakeID); op.feed.finish()
+                    guard self.activeStartOp === op, self.capturingGeneration == writer.generation else { return }
+                    self.activeStartOp = nil; self.decoder = nil
+                    self.failure = (startupError as? BridgeError)?.message ?? startupError.localizedDescription
+                    if self.feed === op.feed { self.feed = nil }
+                }
+                throw startupError
             }
 
             var needsUncertain = wasWatchdogUncertain
@@ -343,7 +354,7 @@ final class NativeAssistantController {
             let p = op.phase
             guard p != .completed, p != .cancelled else { return nil }
             op.phase = .cancelled
-            if p == .writingFirst || p == .firstSent || p == .writingSecond { op.timedOutUncertain = true }
+            if p == .writingFirst || p == .firstSent || p == .writingSecond { op.timedOutUncertain = true; op.watchdogHandling = true }
             return p
         }
         guard let prior else { return }
@@ -353,42 +364,44 @@ final class NativeAssistantController {
             if case .abortedNotSent(retiredBlocker: true) = writer.timeoutAction(for: op.firstWrite) {
                 transport.finalizeRetiredWriter(writer, reason: "Native start blocked by stalled write")
             }
-            queue.async { [weak self] in
-                guard let self, self.activeStartOp === op, self.capturingGeneration == writer.generation else { return }
-                self.activeStartOp = nil; self.decoder = nil
-                self.failure = "原生助手启动超时（未获得写入机会）。"
-                op.feed.append("end", round: op.wakeID); op.feed.finish()
-                if self.feed === op.feed { self.feed = nil }
-                self.arbitrator.release(exact: .nativeAssistantStarting(op.opID, generation: writer.generation))
-            }
+            finishWatchdogCleanup(op, message: "原生助手启动超时（未获得写入机会）。", stopSettled: true)
         case .writingFirst:
+            let settled: Bool
             switch writer.timeoutAction(for: op.firstWrite) {
-            case .retiredWedged(didRetire: true): transport.finalizeRetiredWriter(writer, reason: "Native start first write timed out")
-            case .abortedNotSent(retiredBlocker: true): transport.finalizeRetiredWriter(writer, reason: "Native start blocked by stalled write")
-            case .completedNeedsExit: _ = sendBoundedStopRC2(on: writer)
-            default: break
+            case .retiredWedged(didRetire: true): transport.finalizeRetiredWriter(writer, reason: "Native start first write timed out"); settled = true
+            case .abortedNotSent(retiredBlocker: true): transport.finalizeRetiredWriter(writer, reason: "Native start blocked by stalled write"); settled = true
+            case .abortedNotSent(retiredBlocker: false): settled = true
+            case .completedNeedsExit: settled = sendBoundedStopRC2(on: writer)
+            default: settled = writer.isRetired
             }
-            markUncertainAfterTimeout(op, message: "原生助手启动第一步写入超时。")
+            finishWatchdogCleanup(op, message: "原生助手启动第一步写入超时。", stopSettled: settled)
         case .firstSent, .writingSecond:
+            let settled: Bool
             switch writer.timeoutAction(for: op.secondWrite) {
-            case .retiredWedged(didRetire: true): transport.finalizeRetiredWriter(writer, reason: "Native start second write timed out")
-            case .abortedNotSent(retiredBlocker: true): transport.finalizeRetiredWriter(writer, reason: "Native start blocked by stalled write")
-            default: _ = sendBoundedStopRC2(on: writer)
+            case .retiredWedged(didRetire: true): transport.finalizeRetiredWriter(writer, reason: "Native start second write timed out"); settled = true
+            case .abortedNotSent(retiredBlocker: true): transport.finalizeRetiredWriter(writer, reason: "Native start blocked by stalled write"); settled = sendBoundedStopRC2(on: writer)
+            default: settled = sendBoundedStopRC2(on: writer)
             }
-            markUncertainAfterTimeout(op, message: "原生助手启动第二步写入超时。")
+            finishWatchdogCleanup(op, message: "原生助手启动第二步写入超时。", stopSettled: settled)
         case .completed, .cancelled: break
         }
     }
 
-    private func markUncertainAfterTimeout(_ op: NativeStartOp, message: String) {
+    private func finishWatchdogCleanup(_ op: NativeStartOp, message: String, stopSettled: Bool) {
         queue.async { [weak self] in
-            guard let self, self.activeStartOp === op, self.capturingGeneration == op.writer.generation else { return }
-            self.activeStartOp = nil; self.decoder = nil; self.uncertain = true; self.failure = message
-            op.feed.append("end", round: op.wakeID); op.feed.finish()
-            if self.feed === op.feed { self.feed = nil }
-            self.arbitrator.transitionIfMatching({
-                $0 == .nativeAssistantStarting(op.opID, generation: op.writer.generation)
-            }, to: .nativeAssistantUncertain(generation: op.writer.generation))
+            guard let self else { return }
+            let expected = SessionOwner.nativeAssistantStarting(op.opID, generation: op.writer.generation)
+            if self.activeStartOp === op, self.capturingGeneration == op.writer.generation {
+                self.activeStartOp = nil; self.decoder = nil; self.failure = message
+                op.feed.append("end", round: op.wakeID); op.feed.finish()
+                if self.feed === op.feed { self.feed = nil }
+            }
+            if stopSettled || op.writer.isRetired {
+                self.arbitrator.release(exact: expected)
+            } else {
+                if self.capturingGeneration == op.writer.generation { self.uncertain = true }
+                self.arbitrator.transitionIfMatching({ $0 == expected }, to: .nativeAssistantUncertain(generation: op.writer.generation))
+            }
         }
     }
 
@@ -415,13 +428,21 @@ final class NativeAssistantController {
 
         var sendStop = shouldSendStop
         if let op = matchedOp {
-            let prior = op.writer.withStateLock { _ -> NativeStartPhase in
-                let p = op.phase
+            let (prior, watchdogOwns) = op.writer.withStateLock { _ -> (NativeStartPhase, Bool) in
+                let p = op.phase, w = op.watchdogHandling
                 if p != .completed {
                     op.phase = .cancelled
                     op.firstWrite.abortIfNotAdmitted(); op.secondWrite.abortIfNotAdmitted()
                 }
-                return p
+                return (p, w)
+            }
+            if watchdogOwns {
+                queue.sync {
+                    op.feed.append("end", round: op.wakeID); op.feed.finish()
+                    if self.feed === op.feed { self.feed = nil }
+                    if !self.capturing { self.decoder = nil }
+                }
+                throw BridgeError(status: 504, message: "Native assistant stop command timed out")
             }
             if prior == .writingFirst || prior == .firstSent || prior == .writingSecond || prior == .completed {
                 sendStop = true
@@ -461,17 +482,18 @@ final class NativeAssistantController {
     private func cancelActiveStartOpOnQueue(reason: String, sendStopIfNeeded: Bool) {
         guard let op = activeStartOp else { return }
         activeStartOp = nil; op.watchdogWork?.cancel(); op.watchdogWork = nil
-        let prior = op.writer.withStateLock { _ -> NativeStartPhase in
-            let p = op.phase
+        let (prior, watchdogOwns) = op.writer.withStateLock { _ -> (NativeStartPhase, Bool) in
+            let p = op.phase, w = op.watchdogHandling
             if p != .completed {
                 op.phase = .cancelled
                 op.firstWrite.abortIfNotAdmitted(); op.secondWrite.abortIfNotAdmitted()
             }
-            return p
+            return (p, w)
         }
         op.feed.append("end", round: op.wakeID); op.feed.finish()
         if feed === op.feed { feed = nil }
         decoder = nil
+        if watchdogOwns { return }
         let expectedOwner = SessionOwner.nativeAssistantStarting(op.opID, generation: op.writer.generation)
         if sendStopIfNeeded, (prior == .firstSent || prior == .writingSecond || prior == .writingFirst), op.writer.isUsable {
             retainOwnerUntilBoundedStop(owner: expectedOwner, writer: op.writer)
@@ -484,15 +506,11 @@ final class NativeAssistantController {
         let gen = writer.generation
         wireQueue.async { [weak self] in
             guard let self else { return }
-            let ok = self.sendBoundedStopRC2(on: writer)
-            if ok || writer.isRetired {
-                self.arbitrator.release(exact: owner)
-            } else {
-                self.queue.async { [weak self] in
-                    guard let self else { return }
-                    if self.arbitrator.transition(from: owner, to: .nativeAssistantUncertain(generation: gen)) {
-                        self.uncertain = true; self.capturingGeneration = gen
-                    }
+            if self.sendBoundedStopRC2(on: writer) || writer.isRetired { self.arbitrator.release(exact: owner); return }
+            self.queue.async { [weak self] in
+                guard let self else { return }
+                if self.arbitrator.transition(from: owner, to: .nativeAssistantUncertain(generation: gen)) {
+                    self.uncertain = true; self.capturingGeneration = gen
                 }
             }
         }
@@ -501,14 +519,11 @@ final class NativeAssistantController {
     @discardableResult
     private func sendBoundedStopRC2(on writer: RFCOMMChannelWriter) -> Bool {
         guard let frame = try? makeFrame(type: 2, body: ["rc": 2]) else { return false }
-        let exitState = ExitOpState(timeout: 4.0)
-        let done = DispatchSemaphore(value: 0)
+        let exitState = ExitOpState(timeout: 4.0), done = DispatchSemaphore(value: 0)
         var succeeded = false
         wireQueue.async { [weak self] in
-            defer { done.signal() }
-            guard let self else { return }
-            do { try self.transport.send(frame, on: writer, exitState: exitState); succeeded = true }
-            catch { succeeded = false }
+            defer { done.signal() }; guard let self else { return }
+            do { try self.transport.send(frame, on: writer, exitState: exitState); succeeded = true } catch { succeeded = false }
         }
         if done.wait(timeout: .now() + 4.0) == .timedOut {
             switch writer.timeoutAction(for: exitState) {
@@ -577,7 +592,5 @@ final class NativeAssistantController {
         return try ProtocolCodec.displayFrame(protocolID: 0x0d, sequence: seq, type: type, body: body)
     }
 
-    private func send(type: UInt64, body: [String: Any]) throws {
-        try transport.send(makeFrame(type: type, body: body))
-    }
+    private func send(type: UInt64, body: [String: Any]) throws { try transport.send(makeFrame(type: type, body: body)) }
 }

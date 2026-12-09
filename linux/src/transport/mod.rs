@@ -13,7 +13,9 @@ pub mod recovery;
 
 pub use self::fake::FakeTransport;
 
-use self::ble::{mark_lost, mark_ready, run_notify_loop, run_outbound_writer, OUTBOUND_QUEUE_CAPACITY};
+#[cfg(test)]
+use self::ble::run_notify_loop;
+use self::ble::{mark_lost, mark_ready, record_replay_control, run_notify_loop_with, run_outbound_writer, OUTBOUND_QUEUE_CAPACITY};
 use self::gatt::{bt_err, DeviceRetirement, DisconnectProbe, Established};
 use self::recovery::{drive_recovery, RecoverySupervisor};
 use crate::types::{
@@ -267,12 +269,16 @@ impl Inner {
             })
             .await;
         });
-        let reader_inner = self.clone();
-        let reader_tx = self.tx.clone();
-        let reader_writer_tx = writer_tx.clone();
+        let (reader_inner, pub_inner, reader_wtx) = (self.clone(), self.clone(), writer_tx.clone());
         let (notify, link_down, processor) = (est.notify, est.link_down, est.processor);
         let reader = tokio::spawn(async move {
-            let reason = run_notify_loop(generation, notify, link_down, processor, reader_writer_tx, reader_tx).await;
+            let reason = run_notify_loop_with(notify, link_down, processor, reader_wtx, |message| {
+                let mut active = pub_inner.active.lock().unwrap();
+                if let Some(link) = active.as_mut().filter(|l| l.generation == generation) {
+                    record_replay_control(&mut link.handshake, &message);
+                    let _ = pub_inner.tx.send(InboundEvent::RemoteMessage { generation, message });
+                }
+            }).await;
             reader_inner.trigger_async_retire(generation, reason);
         });
         *active = Some(ActiveLink {
@@ -314,10 +320,7 @@ impl Inner {
                 }
             }
             tracing::warn!(generation = link.generation, %reason, "BLE data link retired");
-            let _ = self.tx.send(InboundEvent::ConnectionLost {
-                generation: link.generation,
-                reason: reason.to_string(),
-            });
+            let _ = self.tx.send(InboundEvent::ConnectionLost { generation: link.generation, reason: reason.to_string() });
             link.sink.poison();
             link.reader.abort();
             let (done_tx, done_rx) = self.register_pending_retirement();
@@ -501,11 +504,9 @@ impl GlassesTransport for BleTransport {
         let active = self.inner.active.lock().unwrap();
         let mut diag = self.inner.diag.lock().unwrap().clone();
         diag.recovery_suspended = supervisor.is_suspended();
-        let handshake = active
-            .as_ref()
+        let handshake = active.as_ref()
             .filter(|a| diag.data_channel_ready && a.generation == diag.connection_generation)
-            .map(|a| a.handshake.clone())
-            .unwrap_or_default();
+            .map(|a| a.handshake.clone()).unwrap_or_default();
         (diag, handshake, self.inner.tx.subscribe())
     }
 

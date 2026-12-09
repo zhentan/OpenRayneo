@@ -219,6 +219,7 @@ final class VirtualMicDemandMonitor {
     }
 
     func notifyRuntimeStateChanged() { scheduleEvaluation() }
+    func notifyReconciliationChanged() { stateLock.lock(); clearDebounceLocked(); stateLock.unlock(); scheduleEvaluation() }
 
     func clearCooldownAndEvaluate() {
         stateLock.lock(); cooldownUntil = nil; cooldownWork?.cancel(); cooldownWork = nil; stateLock.unlock()
@@ -268,9 +269,10 @@ final class VirtualMicDemandMonitor {
         }
     }
 
-    func rebind(isWatchdogRetry: Bool, targetDeviceID: AudioDeviceID? = nil) {
+    func rebind(isWatchdogRetry: Bool, targetDeviceID: AudioDeviceID? = nil, expectedBindingGen: UInt64? = nil) {
         stateLock.lock()
         guard !stopped else { stateLock.unlock(); return }
+        if let expectedGen = expectedBindingGen, currentBindingGen != expectedGen { stateLock.unlock(); return }
         if !isWatchdogRetry, let target = targetDeviceID,
            bindingInFlightDeviceID == target || (bindingInFlightDeviceID == nil && boundDeviceID == target) {
             stateLock.unlock(); return
@@ -314,9 +316,7 @@ final class VirtualMicDemandMonitor {
             var stateAddr = Self.globalAddr(supportsV4 ? Self.orcsSelector : kAudioDevicePropertyDeviceIsRunningSomewhere)
             let stateBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.dispatchRead(bindingGen: gen, pendingID: nil) }
             let aliveBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                guard let self else { return }
-                self.stateLock.lock(); let cur = self.currentBindingGen == gen; self.stateLock.unlock()
-                if cur { self.rebind(isWatchdogRetry: false) }
+                self?.rebind(isWatchdogRetry: false, expectedBindingGen: gen)
             }
             if primaryID != AudioDeviceID(kAudioObjectUnknown) {
                 _ = AudioObjectAddPropertyListenerBlock(primaryID, &stateAddr, self.halNotifyQueue, stateBlock)
@@ -354,7 +354,7 @@ final class VirtualMicDemandMonitor {
             self.stateLock.lock()
             let shouldRebind = !self.stopped && self.pendingDismissal?.id == pendingID && self.currentBindingGen == bindingGen
             self.stateLock.unlock()
-            if shouldRebind { self.rebind(isWatchdogRetry: true) }
+            if shouldRebind { self.rebind(isWatchdogRetry: true, expectedBindingGen: bindingGen) }
         }
     }
 

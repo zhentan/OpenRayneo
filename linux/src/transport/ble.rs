@@ -13,7 +13,9 @@ use crate::protocol::tlv::{
     parse_pairing_command, verify_auth_response, CMD_AUTH_RESPONSE, CMD_DEVICE_INFO,
     TLV_ECDH_PUBLIC_KEY,
 };
-use crate::protocol::{PROTO_CAPABILITIES, PROTO_PAIRING};
+use crate::protocol::{
+    PROTO_CAPABILITIES, PROTO_CAPTIONS, PROTO_NATIVE_ASSISTANT, PROTO_PAIRING, PROTO_PROMPT,
+};
 use crate::types::{
     alloc_receive_order_range, now_unix_ms, BleDiagnostics, BridgeError, InboundEvent,
     PreWriteCheck, RemoteMessage, TransportDiagnostics, TransportKind,
@@ -268,16 +270,68 @@ pub trait FrameSink: Send + Sync {
 pub type ByteStream = Pin<Box<dyn Stream<Item = Vec<u8>> + Send>>;
 pub type ReasonStream = Pin<Box<dyn Stream<Item = String> + Send>>;
 
+/// Records non-ACK peer/control frames into a link's replay log so late or
+/// post-lag `subscribe_inbound_synced()` callers observe post-install state.
+pub(crate) fn record_replay_control(log: &mut Vec<RemoteMessage>, msg: &RemoteMessage) {
+    if msg.is_ack {
+        return;
+    }
+    let (proto, limit, mut entry) = match (msg.protocol_id, msg.message_type) {
+        (PROTO_CAPTIONS, Some(2 | 3 | 6)) => (PROTO_CAPTIONS, 16usize, msg.clone()),
+        (PROTO_CAPTIONS, Some(4)) => {
+            let sid = msg.json.as_ref().and_then(|j| j.get("sid")).and_then(|v| v.as_str());
+            let dup = log.iter().rev().find(|m| m.protocol_id == PROTO_CAPTIONS).is_some_and(|m| {
+                m.message_type == Some(4)
+                    && m.json.as_ref().and_then(|j| j.get("sid")).and_then(|v| v.as_str()) == sid
+            });
+            if dup { return; }
+            let mut m = msg.clone();
+            m.audio_data = None;
+            m.raw_payload.clear();
+            (PROTO_CAPTIONS, 16usize, m)
+        }
+        (PROTO_PROMPT, Some(3 | 11)) => (PROTO_PROMPT, 16usize, msg.clone()),
+        (PROTO_NATIVE_ASSISTANT, Some(1 | 8 | 11)) => (PROTO_NATIVE_ASSISTANT, 8usize, msg.clone()),
+        _ => return,
+    };
+    entry.audio_data = None;
+    log.push(entry);
+    let mut excess = log.iter().filter(|m| m.protocol_id == proto).count().saturating_sub(limit);
+    if excess > 0 {
+        log.retain(|m| {
+            if excess > 0 && m.protocol_id == proto {
+                excess -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
 /// Drives `processor` over the notify stream without blocking on BLE writes:
 /// enqueues ACK/`0x06` replies onto `writer_tx` via `try_send(64)` and emits
 /// generation-tagged business frames.
 pub async fn run_notify_loop(
     generation: u64,
+    notify: ByteStream,
+    link_down: ReasonStream,
+    processor: BleProtocolProcessor,
+    writer_tx: mpsc::Sender<Vec<u8>>,
+    tx: broadcast::Sender<InboundEvent>,
+) -> String {
+    run_notify_loop_with(notify, link_down, processor, writer_tx, |message| {
+        let _ = tx.send(InboundEvent::RemoteMessage { generation, message });
+    })
+    .await
+}
+
+pub(crate) async fn run_notify_loop_with<F: FnMut(RemoteMessage)>(
     mut notify: ByteStream,
     mut link_down: ReasonStream,
     mut processor: BleProtocolProcessor,
     writer_tx: mpsc::Sender<Vec<u8>>,
-    tx: broadcast::Sender<InboundEvent>,
+    mut publish: F,
 ) -> String {
     loop {
         let chunk = tokio::select! {
@@ -300,10 +354,7 @@ pub async fn run_notify_loop(
             }
         }
         for message in out.inbound {
-            let _ = tx.send(InboundEvent::RemoteMessage {
-                generation,
-                message,
-            });
+            publish(message);
         }
     }
 }

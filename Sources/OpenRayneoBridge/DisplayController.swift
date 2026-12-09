@@ -155,12 +155,8 @@ final class DisplayController {
 
     func updateSharedSpeechText(_ body: [String: Any], expectedSID: String, clear: Bool = false) throws -> (Int, [String: Any])? {
         speechUpdateLock.lock(); let current = speechUpdateSID; speechUpdateLock.unlock()
-        lock.lock()
-        let allowed = current == expectedSID && speechReserved && session?.id == expectedSID
-        lock.unlock()
-        guard allowed else {
-            throw BridgeError(status: 409, message: "Audio display changed or is stopping; reply was not sent")
-        }
+        lock.lock(); let allowed = current == expectedSID && speechReserved && session?.id == expectedSID; lock.unlock()
+        guard allowed else { throw BridgeError(status: 409, message: "Audio display changed or is stopping; reply was not sent") }
         return try route(method: "POST", path: clear ? "/v1/prompts/clear" : "/v1/prompts/text", body: body, forSpeech: true)
     }
 
@@ -174,14 +170,11 @@ final class DisplayController {
         }
         guard let target else { return }
         defer { lock.lock(); speechReserved = false; lock.unlock() }
-        if target.online, let writer = transport.currentWriter() {
-            let ok = sendBoundedExit(protocolID: 0x17, sid: target.sid, reasonCode: 2, on: writer, markPendingOnTimeout: true)
-            if !ok { throw BridgeError(status: 504, message: "Timed out sending glasses stop command") }
+        if target.online, let writer = transport.currentWriter(),
+           !sendBoundedExit(protocolID: 0x17, sid: target.sid, reasonCode: 2, on: writer, markPendingOnTimeout: true) {
+            throw BridgeError(status: 504, message: "Timed out sending glasses stop command")
         }
-        lock.lock()
-        if let current = session, current.operationID == target.opID { lastSession = sessionInfo(current, active: false); lastSession["phase"] = "closed"; session = nil }
-        if promptReconciliationPending?.sid == target.sid { promptReconciliationPending = nil }
-        lock.unlock(); reconciliationChangedHandler?()
+        clearPromptSessionAfterStop(opID: target.opID, sid: target.sid, forSpeech: true)
     }
 
     func connectionLost(bleDisconnected: Bool = true, generation: Int) {
@@ -350,7 +343,7 @@ final class DisplayController {
                 if (speechReserved && !forSpeech) || lifeLogObservationID != nil {
                     throw BridgeError(status: 409, message: "Stop the audio session before controlling its display session")
                 }
-                if !forSpeech, arbitrator.isClientOperationCancelled(clientOpID) {
+                if !forSpeech, arbitrator.isClientOperationCancelled(clientOpID, scope: "promptText") {
                     throw BridgeError(status: 409, message: "Request was cancelled before activation")
                 }
                 guard session == nil else { throw BridgeError(status: 409, message: "Stop the current text display session first") }
@@ -377,7 +370,7 @@ final class DisplayController {
         let effectivePreWrite: (() -> Bool)? = forSpeech ? preWriteCheck : { [weak self] in
             guard let self else { return false }
             if let preWriteCheck, !preWriteCheck() { return false }
-            return !self.arbitrator.isClientOperationCancelled(clientOpID) && self.isReservedTextPrompt(myOpID)
+            return !self.arbitrator.isClientOperationCancelled(clientOpID, scope: "promptText") && self.isReservedTextPrompt(myOpID)
         }
         let tracked = TrackedWriteState(), writeDone = DispatchSemaphore(value: 0)
         var writeError: Error?
@@ -415,7 +408,7 @@ final class DisplayController {
             }
             let stillActive: Bool = lock.syncIfNeeded {
                 let ok = session?.operationID == myOpID && session?.writerGeneration == myWriter.generation
-                    && !arbitrator.isClientOperationCancelled(clientOpID) && isReservedTextPrompt(myOpID)
+                    && !arbitrator.isClientOperationCancelled(clientOpID, scope: "promptText") && isReservedTextPrompt(myOpID)
                 if ok { activePromptSettings = settings }
                 return ok
             }
@@ -426,7 +419,7 @@ final class DisplayController {
         let code = (json["code"] as? NSNumber)?.intValue
         let stillCurrent: Bool = lock.syncIfNeeded {
             let ok = session?.operationID == myOpID && session?.writerGeneration == myWriter.generation
-                && (forSpeech || (!arbitrator.isClientOperationCancelled(clientOpID) && isReservedTextPrompt(myOpID)))
+                && (forSpeech || (!arbitrator.isClientOperationCancelled(clientOpID, scope: "promptText") && isReservedTextPrompt(myOpID)))
             if ok {
                 session?.ready = code == 1; session?.phase = code == 1 ? "active" : "failed"; activePromptSettings = settings
                 if code == 1, let actual = json["final_settings"] as? [String: Any] { activePromptSettings.merge(actual) { _, r in r } }
@@ -466,12 +459,15 @@ final class DisplayController {
                 throw BridgeError(status: 409, message: "Stop the audio session before controlling its display session")
             }
             guard let current = session, current.protocolID == 0x17 else {
-                if session == nil, let clientOpID, requestedSID == nil { arbitrator.recordCancelledClientOperation(clientOpID) }
+                if session == nil, let clientOpID, requestedSID == nil {
+                    arbitrator.recordCancelledClientOperation(clientOpID, scope: "promptText")
+                    if arbitrator.currentOwner == .idle { arbitrator.recordCancelledClientOperation(clientOpID, scope: "virtualMic") }
+                }
                 throw BridgeError(status: 409, message: "No matching text display session")
             }
             if let clientOpID, current.clientOperationID != clientOpID { throw BridgeError(status: 409, message: "显示会话已变化。") }
             if let requestedSID, requestedSID != current.id { throw BridgeError(status: 409, message: "显示会话已变化。") }
-            if let clientOpID { arbitrator.recordCancelledClientOperation(clientOpID) }
+            if let clientOpID { arbitrator.recordCancelledClientOperation(clientOpID, scope: "promptText") }
             speechUpdateLock.lock(); if reservedTextPromptOpID == current.operationID { reservedTextPromptOpID = nil }; speechUpdateLock.unlock()
             target = (current.operationID, current.id, connectionOnline, transport.currentWriter())
         }
@@ -479,7 +475,7 @@ final class DisplayController {
             let now1 = DispatchTime.now()
             let remNs = deadline.uptimeNanoseconds > now1.uptimeNanoseconds ? deadline.uptimeNanoseconds - now1.uptimeNanoseconds : 0
             guard remNs > 0 else {
-                lock.lock(); promptReconciliationPending = (writer.generation, target.sid); lock.unlock(); reconciliationChangedHandler?()
+                markPromptReconciliationPending(generation: writer.generation, sid: target.sid, deadline: deadline)
                 throw BridgeError(status: 504, message: "Prompt stop timed out before exit send")
             }
             let exitState = ExitOpState(timeout: min(4.0, Double(remNs) / 1_000_000_000)), exitWait = min(deadline, now1 + .seconds(4))
@@ -489,27 +485,43 @@ final class DisplayController {
             wireQueue.async { [weak self] in
                 defer { done.signal() }
                 guard let self else { return }
-                do { try self.transport.send(frame, on: writer, exitState: exitState); self.clearPromptSessionAfterStop(opID: target.opID, sid: target.sid, forSpeech: forSpeech) }
-                catch { sendErr = error }
+                do { try self.transport.send(frame, on: writer, exitState: exitState) } catch { sendErr = error }
             }
             if done.wait(timeout: exitWait) == .timedOut {
-                if handleExpiredExit(exitState: exitState, writer: writer, sid: target.sid, markPending: true) {
-                    clearPromptSessionAfterStop(opID: target.opID, sid: target.sid, forSpeech: forSpeech)
-                } else { throw BridgeError(status: 504, message: "Prompt stop timed out; session clears if wire write finishes") }
-            }
-            if let sendErr { throw sendErr }
-        } else { clearPromptSessionAfterStop(opID: target.opID, sid: target.sid, forSpeech: forSpeech) }
+                if !handleExpiredExit(exitState: exitState, writer: writer, sid: target.sid, markPending: true, deadline: deadline) {
+                    throw BridgeError(status: 504, message: "Prompt stop timed out; session clears if wire write finishes")
+                }
+            } else if let sendErr { throw sendErr }
+        }
+        if !clearPromptSessionAfterStop(opID: target.opID, sid: target.sid, forSpeech: forSpeech, deadline: deadline) {
+            wireQueue.async { [weak self] in self?.clearPromptSessionAfterStop(opID: target.opID, sid: target.sid, forSpeech: forSpeech) }
+            throw BridgeError(status: 504, message: "Prompt stop timed out finalizing session cleanup")
+        }
         return (202, ["sid": target.sid, "sent": "stop", "visible": "unverified"])
     }
 
-    private func clearPromptSessionAfterStop(opID: UUID, sid: String, forSpeech: Bool) {
-        lock.lock()
+    private func lockBefore(_ deadline: DispatchTime?) -> Bool {
+        guard let deadline else { lock.lock(); return true }
+        let now = DispatchTime.now()
+        guard now < deadline else { return false }
+        return lock.lock(before: Date().addingTimeInterval(Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000))
+    }
+
+    private func markPromptReconciliationPending(generation: Int, sid: String, deadline: DispatchTime? = nil) {
+        if lockBefore(deadline) { promptReconciliationPending = (generation, sid); lock.unlock(); reconciliationChangedHandler?(); return }
+        speechUpdateLock.lock(); promptReconciliationFlag = true; speechUpdateLock.unlock(); reconciliationChangedHandler?()
+        wireQueue.async { [weak self] in guard let self else { return }; self.lock.lock(); if self.transport.currentConnectionGeneration == generation { self.promptReconciliationPending = (generation, sid) } else { self.speechUpdateLock.lock(); self.promptReconciliationFlag = self.promptReconciliationPending != nil; self.speechUpdateLock.unlock() }; self.lock.unlock(); self.reconciliationChangedHandler?() }
+    }
+
+    @discardableResult
+    private func clearPromptSessionAfterStop(opID: UUID, sid: String, forSpeech: Bool, deadline: DispatchTime? = nil) -> Bool {
+        guard lockBefore(deadline) else { return false }
         if let current = session, current.operationID == opID {
             lastSession = sessionInfo(current, active: false); lastSession["phase"] = "closed"; session = nil
             if !forSpeech { arbitrator.release(exact: .promptText) }
         }
         if promptReconciliationPending?.sid == sid { promptReconciliationPending = nil }
-        lock.unlock(); reconciliationChangedHandler?()
+        lock.unlock(); reconciliationChangedHandler?(); return true
     }
 
     private func clearSessionIfMatching(opID: UUID, generation: Int, forSpeech: Bool) {
@@ -522,31 +534,23 @@ final class DisplayController {
     func sendBoundedExit(protocolID: UInt8, sid: String, reasonCode: Int, on writer: RFCOMMChannelWriter, markPendingOnTimeout: Bool) -> Bool {
         guard let frame = try? makeDisplayFrame(protocolID, type: 3, body: ["sid": sid, "reason_code": reasonCode, "text": ""]) else { return false }
         let exitState = ExitOpState(timeout: 4.0)
-        let done = DispatchSemaphore(value: 0)
-        var succeeded = false
+        let done = DispatchSemaphore(value: 0); var succeeded = false
         wireQueue.async { [weak self] in
-            defer { done.signal() }
-            guard let self else { return }
-            do { try self.transport.send(frame, on: writer, exitState: exitState); succeeded = true }
-            catch { succeeded = false }
+            defer { done.signal() }; guard let self else { return }
+            do { try self.transport.send(frame, on: writer, exitState: exitState); succeeded = true } catch { succeeded = false }
         }
-        if done.wait(timeout: .now() + 4.0) == .timedOut {
-            return handleExpiredExit(exitState: exitState, writer: writer, sid: sid, markPending: markPendingOnTimeout)
-        }
+        if done.wait(timeout: .now() + 4.0) == .timedOut { return handleExpiredExit(exitState: exitState, writer: writer, sid: sid, markPending: markPendingOnTimeout) }
         return succeeded
     }
 
-    private func handleExpiredExit(exitState: ExitOpState, writer: RFCOMMChannelWriter, sid: String, markPending: Bool) -> Bool {
+    private func handleExpiredExit(exitState: ExitOpState, writer: RFCOMMChannelWriter, sid: String, markPending: Bool, deadline: DispatchTime? = nil) -> Bool {
         switch writer.timeoutAction(for: exitState) {
         case .completedNeedsExit: return true
         case .retiredWedged(didRetire: true): transport.finalizeRetiredWriter(writer, reason: "Prompt exit write timed out")
         case .abortedNotSent(retiredBlocker: true): transport.finalizeRetiredWriter(writer, reason: "Prompt exit blocked by stalled write")
         default: break
         }
-        if markPending {
-            lock.lock(); promptReconciliationPending = (writer.generation, sid); lock.unlock()
-            reconciliationChangedHandler?()
-        }
+        if markPending { markPromptReconciliationPending(generation: writer.generation, sid: sid, deadline: deadline) }
         return false
     }
 

@@ -232,3 +232,84 @@ async fn lag_recovery_across_reconnect_with_buffered_captions_preserves_preempt_
     let _ = demand_task.await;
     inbound_task.abort();
 }
+
+/// Regression #10: post-install `0x13` caption start and terminal close emitted
+/// BEFORE `subscribe_inbound_synced()` are replayed in order so resubscription
+/// neither allows auto-capture over active captions nor stays stuck after close.
+#[tokio::test]
+async fn post_install_captions_start_and_close_survive_subscribe_inbound_synced() {
+    let bt = Arc::new(BleTransport::new(BleTransportConfig::default()));
+    bt.suspend_recovery().await;
+    let sink = Arc::new(RecordingSink::default());
+    let feed = install_fake_link(&bt, sink.clone());
+    let mut probe_rx = bt.subscribe_inbound();
+
+    let cap_start = build_display_frame(PROTO_CAPTIONS, 1, 2, &json!({ "sid": "cap-post-1", "code": 1 })).unwrap();
+    feed.send(cap_start).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), probe_rx.recv()).await.unwrap().unwrap();
+
+    // Resubscribing AFTER post-install caption-start MUST replay it and keep demand blocked.
+    let (diag1, hs1, _rx1) = bt.subscribe_inbound_synced();
+    assert!(diag1.data_channel_ready);
+    assert!(hs1.iter().any(|m| m.protocol_id == PROTO_CAPTIONS && m.message_type == Some(2)));
+    let c1 = Arc::new(
+        SessionCoordinator::new(bt.clone(), Arc::new(FakeAudioEngine::new()), Duration::from_millis(500))
+            .with_mic_config(MicModeConfig { demand_mode: DemandMode::On, start_debounce_ms: 0, preempt_captions: false, ..MicModeConfig::default() })
+            .with_peer_reconcile_grace(Duration::from_millis(30)),
+    );
+    let inb1 = c1.spawn_inbound_loop();
+    let d1 = c1.spawn_mic_demand_loop();
+    let has_prompt_start = || {
+        sink.frames.lock().unwrap().iter().any(|f| {
+            decode_data_frame(f).is_some_and(|m| m.protocol_id == PROTO_PROMPT && m.message_type == Some(PROMPT_TYPE_START))
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!has_prompt_start(), "post-install caption-start must block demand");
+    d1.abort();
+    inb1.abort();
+
+    // Now emit post-install caption-close BEFORE another resubscription: replay must settle & unblock!
+    let cap_close = build_display_frame(PROTO_CAPTIONS, 2, 3, &json!({ "sid": "cap-post-1", "reason_code": 2 })).unwrap();
+    feed.send(cap_close).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), probe_rx.recv()).await.unwrap().unwrap();
+    let c2 = Arc::new(
+        SessionCoordinator::new(bt.clone(), Arc::new(FakeAudioEngine::new()), Duration::from_millis(500))
+            .with_mic_config(MicModeConfig { demand_mode: DemandMode::On, start_debounce_ms: 0, preempt_captions: false, ..MicModeConfig::default() })
+            .with_peer_reconcile_grace(Duration::from_millis(30)),
+    );
+    let inb2 = c2.spawn_inbound_loop();
+    let d2 = c2.spawn_mic_demand_loop();
+    wait_until("post-install caption-close replay unblocks demand", has_prompt_start).await;
+    c2.shutdown().await;
+    let _ = d2.await;
+    inb2.abort();
+}
+
+/// Regression #14: when a deadline-bounded HTTP stop hits its exit timeout on an
+/// active generation whose retirement stalls, the caller gets 504 at its deadline
+/// without waiting a fresh 5-second retirement timeout.
+#[tokio::test]
+async fn stop_write_timeout_does_not_block_past_deadline_on_stalled_retirement() {
+    struct StallOnWriteSink;
+    #[async_trait]
+    impl ble::FrameSink for StallOnWriteSink {
+        async fn write_frame(&self, _frame: &[u8]) -> Result<(), BridgeError> {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(())
+        }
+        async fn release(&self) { tokio::time::sleep(Duration::from_secs(2)).await; }
+    }
+    let bt = Arc::new(BleTransport::new(BleTransportConfig::default()));
+    bt.suspend_recovery().await;
+    let _feed = install_fake_link(&bt, Arc::new(StallOnWriteSink));
+    let coord = SessionCoordinator::new(bt, Arc::new(FakeAudioEngine::new()), Duration::from_millis(500))
+        .with_wire_write_timeout(Duration::from_millis(60))
+        .with_stop_admission_timeout(Duration::from_millis(60));
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
+    let started = std::time::Instant::now();
+    let err = coord.send_prompt_exit_for_gen_until(1, "stall-sid", Some(deadline)).await.unwrap_err();
+    let elapsed = started.elapsed();
+    assert_eq!(err.status, 504);
+    assert!(elapsed < Duration::from_millis(300), "stalled retirement added extra wait past deadline: {elapsed:?}");
+}

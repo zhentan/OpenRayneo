@@ -33,6 +33,7 @@ enum VirtualMicRouteBinding: Equatable {
 enum StopOwnerKind: Equatable {
     case virtualMic, assistant, asrOrRecording
     var isSharedPrompt: Bool { self == .virtualMic || self == .assistant }
+    var cancellationScope: String { self == .virtualMic ? "virtualMic" : self == .assistant ? "assistant" : "asrOrRecording" }
 }
 
 struct EarlySpeechClose { let phase: String; let reason: Int; let eventTicks: UInt64 }
@@ -50,12 +51,13 @@ final class PendingSpeechStart {
     let id = UUID(), ownerKind: StopOwnerKind, demandOwned: Bool, clientOperationID: String?
     let completion = DispatchGroup()
     private let stateLock = NSLock()
-    private var cancelledFlag = false, storedSID: String?, storedEarlyClose: EarlySpeechClose?, storedStopTimeoutError: BridgeError?, storedTerminalResponse: [String: Any]?
+    private var cancelledFlag = false, storedSID: String?, storedEarlyClose: EarlySpeechClose?, storedStopTimeoutError: BridgeError?, storedTerminalResponse: [String: Any]?, storedStopOp: SpeechStopOperation?
     var isCancelled: Bool { stateLock.lock(); defer { stateLock.unlock() }; return cancelledFlag }
     var assignedSID: String? { stateLock.lock(); defer { stateLock.unlock() }; return storedSID }
     var earlyClosed: EarlySpeechClose? { stateLock.lock(); defer { stateLock.unlock() }; return storedEarlyClose }
     var stopTimeoutError: BridgeError? { stateLock.lock(); defer { stateLock.unlock() }; return storedStopTimeoutError }
     var terminalResponse: [String: Any]? { stateLock.lock(); defer { stateLock.unlock() }; return storedTerminalResponse }
+    var handoffStopOp: SpeechStopOperation? { stateLock.lock(); defer { stateLock.unlock() }; return storedStopOp }
     func markCancelled() { stateLock.lock(); cancelledFlag = true; stateLock.unlock() }
     func setAssignedSID(_ sid: String) { stateLock.lock(); storedSID = sid; stateLock.unlock() }
     func recordEarlyClose(phase: String, reason: Int, eventTicks: UInt64) {
@@ -63,6 +65,7 @@ final class PendingSpeechStart {
     }
     func setStopTimeoutError(_ err: BridgeError) { stateLock.lock(); storedStopTimeoutError = err; stateLock.unlock() }
     func setTerminalResponse(_ response: [String: Any]) { stateLock.lock(); storedTerminalResponse = response; stateLock.unlock() }
+    func setHandoffStopOp(_ op: SpeechStopOperation) { stateLock.lock(); storedStopOp = op; stateLock.unlock() }
     init(ownerKind: StopOwnerKind, demandOwned: Bool, clientOperationID: String?) {
         self.ownerKind = ownerKind; self.demandOwned = demandOwned; self.clientOperationID = clientOperationID
     }

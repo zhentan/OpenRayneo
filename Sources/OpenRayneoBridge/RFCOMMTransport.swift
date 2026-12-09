@@ -323,14 +323,15 @@ final class RFCOMMTransport: NSObject {
             doneLock.lock(); writeErr = err; finished = true; doneLock.unlock()
             self?.recoveryCondition.lock(); self?.recoveryCondition.broadcast(); self?.recoveryCondition.unlock()
         }
+        var completedInWindow = false
         recoveryCondition.lock()
         while connectionDesired, !recoverySuspended, recoveryCycle == cycle, demandEpoch == epoch {
             doneLock.lock(); let done = finished; doneLock.unlock()
-            if done { break }
-            if !recoveryCondition.wait(until: visDeadline) { break }
+            if done { completedInWindow = true; break }
+            if Date() >= visDeadline || !recoveryCondition.wait(until: visDeadline) { break }
         }
         recoveryCondition.unlock()
-        doneLock.lock(); let done = finished; let err = writeErr; doneLock.unlock()
+        doneLock.lock(); let done = completedInWindow && finished && Date() < deadline; let err = writeErr; doneLock.unlock()
         if !done {
             let msg = "Initial visibility send timed out or recovery cancelled"
             _ = writer.timeoutAction(for: tracked); _ = writer.markRetired()

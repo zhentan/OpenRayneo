@@ -236,9 +236,14 @@ fn build_vm_terminal_json(vm: &VirtualMicData, mut audio: AudioStatus, devices: 
 /// Captures audio counters on link loss while an admitted stop is still in flight,
 /// deferring immutable finalization to the stop's single publish path.
 pub(super) fn capture_vm_stop_base(inner: &mut Inner, audio: AudioStatus, devices: &[VirtualAudioDeviceInfo]) {
+    let base = build_vm_terminal_json(&inner.vm, audio, devices);
+    if inner.vm.reservation_id >= inner.last_vm_terminal_res_id {
+        inner.last_vm_terminal_json = Some(base.clone());
+        inner.last_vm_terminal_res_id = inner.vm.reservation_id;
+    }
     let mut slot = inner.vm.stop_result_slot.lock().expect("vm stop slot lock");
     if matches!(*slot, StopResultSlot::Empty) {
-        *slot = StopResultSlot::PendingBase(build_vm_terminal_json(&inner.vm, audio, devices));
+        *slot = StopResultSlot::PendingBase(base);
     }
 }
 

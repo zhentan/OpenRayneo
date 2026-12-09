@@ -29,7 +29,7 @@ extension SpeechController {
             }
         )
         demandMonitor = VirtualMicDemandMonitor(callbacks: callbacks)
-        displays.setReconciliationChangedHandler { [weak self] in self?.demandMonitor?.notifyRuntimeStateChanged() }
+        displays.setReconciliationChangedHandler { [weak self] in self?.demandMonitor?.notifyReconciliationChanged() }
         arbitrator.setChangeHandler { [weak self] in self?.demandMonitor?.notifyRuntimeStateChanged() }
         demandMonitor.start()
     }
@@ -83,7 +83,7 @@ extension SpeechController {
         }
         let explicitChannel = try parseStrictChannel(body, rawBody: rawBody)
         let clientOpID = (body["clientOperationID"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        if arbitrator.isClientOperationCancelled(clientOpID) { throw BridgeError(status: 409, message: "Request was cancelled before activation") }
+        if arbitrator.isClientOperationCancelled(clientOpID, scope: "virtualMic") { throw BridgeError(status: 409, message: "Request was cancelled before activation") }
 
         let targetUID = explicitUID ?? VirtualMicrophone.primaryDeviceUID
         let binding: VirtualMicRouteBinding = explicitUID == nil
@@ -96,7 +96,7 @@ extension SpeechController {
         } ?? VirtualMicrophone.builtInPrimary(routeBinding: binding, sourceProvider: sourceProvider)
 
         let promoted: [String: Any]? = try queue.sync {
-            if arbitrator.isClientOperationCancelled(clientOpID) { throw BridgeError(status: 409, message: "Request was cancelled before activation") }
+            if arbitrator.isClientOperationCancelled(clientOpID, scope: "virtualMic") { throw BridgeError(status: 409, message: "Request was cancelled before activation") }
             guard running, !stoppingDisplay, demandOwned, pendingStartOperation == nil,
                   let primary = virtualMicrophones.first, primary.device.id == VirtualMicrophone.primaryDeviceUID,
                   targetUID == VirtualMicrophone.primaryDeviceUID,
@@ -185,7 +185,14 @@ extension SpeechController {
                 pending.completion.enter(); pendingStartOperation = pending
             }
         } catch { arbitrator.release(exact: targetOwner); throw error }
-        defer { queue.sync { if pendingStartOperation === pending { pendingStartOperation = nil }; if !running || sessionID != pending.id { pending.setTerminalResponse(status()) }; pending.completion.leave() } }
+        defer {
+            queue.sync {
+                if pendingStartOperation === pending { pendingStartOperation = nil }
+                if stoppingDisplay, let op = activeStopOperation, op.sessionID == pending.id { pending.setHandoffStopOp(op) }
+                else if !running || sessionID != pending.id { pending.setTerminalResponse(status()) }
+                pending.completion.leave()
+            }
+        }
 
         if prior == .promptText || prior == .captions {
             do { try displays.preemptTextOrCaptionDisplay(allowCaptions: allowPreemptCaptions) }
@@ -197,7 +204,7 @@ extension SpeechController {
             guard let self else { return false }
             if let req = demandRequest, !self.demandMonitor.isDemandEligibleNow(request: req) { return false }
             if let token = replacementToken, !self.arbitrator.isReplacementValid(token) { return false }
-            if let op = clientOperationID, self.arbitrator.isClientOperationCancelled(op) { return false }
+            if let op = clientOperationID, self.arbitrator.isClientOperationCancelled(op, scope: targetOwner.cancellationScope) { return false }
             return !pending.isCancelled
         }
 
@@ -274,31 +281,34 @@ extension SpeechController {
             admission.complete(Result {
                 if let pending = self.pendingStartOperation {
                     try self.verifyStopTarget(kind: pending.ownerKind, targetOpID: pending.clientOperationID, targetSID: pending.assignedSID, path: path, clientOpID: clientOpID, requestedSID: requestedSID)
-                    if let clientOpID { self.arbitrator.recordCancelledClientOperation(clientOpID) }
+                    if let clientOpID { self.arbitrator.recordCancelledClientOperation(clientOpID, scope: pending.ownerKind.cancellationScope) }
                     if pending.ownerKind == .virtualMic { self.recordExplicitVMStop(at: mach_absolute_time()) }
                     pending.markCancelled(); return .waitPending(pending)
                 }
                 if self.stoppingDisplay, let stopOp = self.activeStopOperation {
                     try self.verifyStopTarget(kind: stopOp.ownerKind, targetOpID: stopOp.clientOperationID, targetSID: stopOp.sid, path: path, clientOpID: clientOpID, requestedSID: requestedSID)
-                    if let clientOpID { self.arbitrator.recordCancelledClientOperation(clientOpID) }
+                    if let clientOpID { self.arbitrator.recordCancelledClientOperation(clientOpID, scope: stopOp.ownerKind.cancellationScope) }
                     if stopOp.ownerKind == .virtualMic { self.recordExplicitVMStop(at: mach_absolute_time()) }
                     return .waitStop(stopOp)
                 }
                 if self.running {
                     let kind = self.activeStopOwnerKind ?? (self.assistantCapturing ? .assistant : !self.virtualMicrophones.isEmpty ? .virtualMic : .asrOrRecording)
                     if let clientOpID, kind == .virtualMic, self.demandOwned, self.activeClientOperationID == nil,
-                       requestedSID == nil, self.aliasMatches(path: path, kind: .virtualMic) {
-                        self.arbitrator.recordCancelledClientOperation(clientOpID)
+                       (requestedSID == nil || requestedSID == self.sid), self.aliasMatches(path: path, kind: .virtualMic) {
+                        self.arbitrator.recordCancelledClientOperation(clientOpID, scope: "virtualMic")
                     }
                     try self.verifyStopTarget(kind: kind, targetOpID: self.activeClientOperationID, targetSID: self.sid, path: path, clientOpID: clientOpID, requestedSID: requestedSID)
-                    if let clientOpID { self.arbitrator.recordCancelledClientOperation(clientOpID) }
+                    if let clientOpID { self.arbitrator.recordCancelledClientOperation(clientOpID, scope: kind.cancellationScope) }
                     let stopTicks = mach_absolute_time()
                     if kind == .virtualMic { self.recordExplicitVMStop(at: stopTicks) }
                     self.stop()
                     return self.activeStopOperation.map { .waitStop($0) } ?? .alreadyIdle(self.status())
                 }
                 if path == "/v1/prompts/stop" { return .fallthroughToTextPrompt }
-                if let clientOpID { self.arbitrator.recordCancelledClientOperation(clientOpID) }
+                if let clientOpID {
+                    let scope = path == "/v1/virtual-mic/stop" ? "virtualMic" : path == "/v1/assistant-audio/stop" ? "assistant" : "asrOrRecording"
+                    self.arbitrator.recordCancelledClientOperation(clientOpID, scope: scope)
+                }
                 if path == "/v1/virtual-mic/stop", clientOpID == nil { self.recordExplicitVMStop(at: mach_absolute_time()) }
                 return .alreadyIdle(self.status())
             })
@@ -315,6 +325,7 @@ extension SpeechController {
         case .waitPending(let pending):
             if pending.completion.wait(timeout: requestDeadline) == .timedOut { throw BridgeError(status: 504, message: "Pending audio start is still unwinding") }
             if let err = pending.stopTimeoutError { throw err }
+            if let handoffOp = pending.handoffStopOp { return try finishStopWait(handoffOp) }
             if let snap = pending.terminalResponse { return (200, snap) }
             let followReq = PendingStopRequest<(SpeechStopOperation?, [String: Any]?)>(deadline: requestDeadline)
             queue.async { [weak self] in

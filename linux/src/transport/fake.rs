@@ -3,7 +3,7 @@
 
 //! In-memory [`FakeTransport`] used by session, HTTP and integration tests.
 
-use super::{mark_lost, mark_ready, INBOUND_CAPACITY};
+use super::{mark_lost, mark_ready, record_replay_control, INBOUND_CAPACITY};
 use crate::types::{
     next_receive_order, BleDiagnostics, BridgeError, GlassesTransport, InboundEvent,
     PreWriteCheck, RemoteMessage, TransportDiagnostics,
@@ -85,7 +85,11 @@ impl FakeTransport {
         if msg.received_order == 0 {
             msg.received_order = next_receive_order();
         }
-        let generation = self.state.lock().unwrap().diag.connection_generation;
+        let mut state = self.state.lock().unwrap();
+        let generation = state.diag.connection_generation;
+        if state.diag.data_channel_ready {
+            record_replay_control(&mut state.handshake, &msg);
+        }
         let _ = self.tx.send(InboundEvent::RemoteMessage {
             generation,
             message: msg,
@@ -95,6 +99,10 @@ impl FakeTransport {
     pub fn emit_inbound_for_generation(&self, generation: u64, mut msg: RemoteMessage) {
         if msg.received_order == 0 {
             msg.received_order = next_receive_order();
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.diag.data_channel_ready && state.diag.connection_generation == generation {
+            record_replay_control(&mut state.handshake, &msg);
         }
         let _ = self.tx.send(InboundEvent::RemoteMessage {
             generation,

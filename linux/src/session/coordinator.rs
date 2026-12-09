@@ -234,23 +234,19 @@ impl SessionCoordinator {
         &self, expected_gen: u64, deadline: Option<tokio::time::Instant>, fut: F,
     ) -> Result<(), BridgeError> {
         let budget = match deadline {
-            Some(dl) => {
-                let rem = dl.saturating_duration_since(tokio::time::Instant::now());
-                (!rem.is_zero()).then(|| rem.min(self.wire_write_timeout))
-            }
+            Some(dl) => { let r = dl.saturating_duration_since(tokio::time::Instant::now()); (!r.is_zero()).then(|| r.min(self.wire_write_timeout)) }
             None => Some(self.wire_write_timeout),
         };
-        let timed = match budget {
-            Some(b) => tokio::time::timeout(b, fut).await.ok(),
-            None => None,
-        };
-        match timed {
-            Some(res) => res,
-            None => {
-                self.transport.interrupt_data_channel_if_generation(expected_gen).await;
-                Err(BridgeError::gateway_timeout("timed out writing frame to glasses"))
-            }
+        if let Some(res) = match budget { Some(b) => tokio::time::timeout(b, fut).await.ok(), None => None } {
+            return res;
         }
+        if let Some(dl) = deadline {
+            let t = Arc::clone(&self.transport);
+            let _ = tokio::time::timeout_at(dl, tokio::spawn(async move { t.interrupt_data_channel_if_generation(expected_gen).await })).await;
+        } else {
+            self.transport.interrupt_data_channel_if_generation(expected_gen).await;
+        }
+        Err(BridgeError::gateway_timeout("timed out writing frame to glasses"))
     }
 
     /// Bounded send for `wire_op_lock` holders: interrupts active generation on timeout.
@@ -284,7 +280,7 @@ impl SessionCoordinator {
         self.send_bounded_until(frame, deadline).await
     }
 
-    pub(super) async fn send_prompt_exit_for_gen_until(&self, expected_gen: u64, sid: &str, deadline: Option<tokio::time::Instant>) -> Result<(), BridgeError> {
+    pub(crate) async fn send_prompt_exit_for_gen_until(&self, expected_gen: u64, sid: &str, deadline: Option<tokio::time::Instant>) -> Result<(), BridgeError> {
         let frame = build_prompt_exit_frame(self.next_sequence(), sid)?;
         self.send_bounded_checked_until(expected_gen, frame, Box::new(|| Ok(())), deadline).await
     }

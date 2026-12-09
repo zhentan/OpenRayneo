@@ -474,3 +474,37 @@ async fn http_stop_endpoints_share_single_deadline_across_admission_and_exit_wri
     assert_eq!(err.status, 504);
     assert!(t.frames().is_empty(), "already-expired deadline must not send an exit frame");
 }
+
+/// Regression #13: link loss during an admitted stop caches the captured base
+/// terminal body immediately so shutdown cancellation before finalization still
+/// serves that VM's counters on an idle retry (never an older VM or zeroes).
+#[tokio::test]
+async fn link_loss_during_admitted_stop_then_abort_preserves_vm_terminal_body() {
+    let t = crate::http::test_support::TestTransport::new(true);
+    let c = Arc::new(
+        SessionCoordinator::new(t.clone(), crate::http::test_support::TestAudio::new(), Duration::from_secs(2))
+            .with_wire_write_timeout(Duration::from_secs(5))
+            .with_stop_admission_timeout(Duration::from_secs(5)),
+    );
+    let sid = start_vm(&c, &t).await;
+    c.handle_inbound(inbound(PR, 4, Some(json!({"sid": sid})), Some(vec![0xfc, 1, 2])));
+    t.clear();
+
+    let gate = t.gate_protocol(PR);
+    let stop_task = tokio::spawn({ let c = c.clone(); async move { c.stop_virtual_mic_http().await } });
+    t.wait_frame(PR, 3).await;
+    assert_eq!(c.state(), SessionState::Stopping);
+
+    // Link drops while stop is in Stopping, then shutdown cancels stop_task before finalization!
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "link drop".into() });
+    assert_eq!(c.state(), SessionState::Idle);
+    stop_task.abort();
+    let _ = stop_task.await;
+    t.clear_gate();
+    gate.add_permits(2);
+
+    let (status, body) = c.stop_virtual_mic_http().await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["audioPackets"], json!(1), "captured base body must survive cancelled stop: {body}");
+    assert!(body["decodedSeconds"].as_f64().unwrap() > 0.0);
+}
