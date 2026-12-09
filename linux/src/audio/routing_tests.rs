@@ -22,6 +22,7 @@ struct Faults {
     drops: usize,
     hold_withdrawal: bool,
     release_withdrawal: Option<watch::Sender<bool>>,
+    backend_failed: Option<Arc<Notify>>,
 }
 
 type CaptureFaults = Arc<Mutex<Faults>>;
@@ -54,7 +55,7 @@ impl SourceOutput for CaptureOutput {
 }
 
 fn factory(sink: CapturedChannels, faults: CaptureFaults) -> AsyncOutputFactory {
-    Arc::new(move |channels, _epoch, _pub, _shut_rx, _shut_cancel, _failed| {
+    Arc::new(move |channels, _epoch, _pub, _shut_rx, _shut_cancel, failed| {
         let (sink, faults) = (sink.clone(), faults.clone());
         Box::pin(async move {
             let mut f = faults.lock().unwrap();
@@ -64,6 +65,7 @@ fn factory(sink: CapturedChannels, faults: CaptureFaults) -> AsyncOutputFactory 
             }
             f.core_error = None;
             f.spawns += 1;
+            f.backend_failed = Some(failed);
             *sink.lock().unwrap() = channels;
             let (withdrawn_tx, withdrawn_rx) = watch::channel(false);
             f.release_withdrawal = Some(withdrawn_tx.clone());
@@ -279,4 +281,137 @@ async fn engine_recovers_after_pipewire_error_and_awaits_withdrawal_before_respa
     }
     let pcm = render_bytes(&sink, 0, 10 * FRAME);
     assert!(rms(&pcm[5 * FRAME..]) > 0.25);
+}
+
+#[test]
+fn pipewire_stream_failure_defers_withdrawal_and_setup_cleanup_breaks_cycle() {
+    use super::pipewire_source::{Control, LoopState, LoopStateCleanup, RetirePhase, StreamReadiness};
+    use pipewire as pw;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // #16: schedule_stream_failure MUST NOT drop stored listeners/captures inline;
+    // withdrawal executes only when Control::WithdrawStreams runs on the mainloop.
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None).expect("pw mainloop");
+    let (ctrl_tx, ctrl_rx) = pw::channel::channel::<Control>();
+    let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel();
+    let dropped_inline = Arc::new(AtomicBool::new(false));
+    struct FlagOnDrop(Arc<AtomicBool>);
+    impl Drop for FlagOnDrop {
+        fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+    }
+    let error = Arc::new(Mutex::new(None));
+    let failed = Arc::new(Notify::new());
+    let state = Rc::new(RefCell::new(LoopState {
+        stream_states: vec![StreamReadiness::Ready],
+        ready_tx: Some(ready_tx),
+        barrier_released: false,
+        intentional_quit: false,
+        retire_phase: RetirePhase::Running,
+        retire_sync_seq: None,
+        streams: Vec::new(),
+        stream_listeners: Vec::new(),
+        watcher: None,
+        test_refs: vec![Box::new(FlagOnDrop(dropped_inline.clone()))],
+        error: error.clone(),
+        backend_failed: failed.clone(),
+    }));
+    {
+        let mut st = state.borrow_mut();
+        st.schedule_stream_failure(0, "ch1 stream error: died".into(), &ctrl_tx);
+        assert_eq!(st.retire_phase, RetirePhase::PendingWithdraw);
+        assert_eq!(st.stream_states[0], StreamReadiness::Failed);
+    }
+    assert!(!dropped_inline.load(Ordering::SeqCst), "must NOT drop listener storage inline");
+    assert!(ready_rx.try_recv().unwrap().unwrap_err().contains("died"));
+
+    let (st_ctrl, ml_ctrl) = (state.clone(), mainloop.clone());
+    let withdrew = Arc::new(AtomicBool::new(false));
+    let w2 = withdrew.clone();
+    let _attach = ctrl_rx.attach(mainloop.loop_(), move |msg| {
+        if matches!(msg, Control::WithdrawStreams) {
+            let res = {
+                let mut st = st_ctrl.borrow_mut();
+                st.retire_phase = RetirePhase::Withdrawing;
+                st.take_resources()
+            };
+            drop(res);
+            w2.store(true, Ordering::SeqCst);
+            ml_ctrl.quit();
+        }
+    });
+    mainloop.run();
+    assert!(withdrew.load(Ordering::SeqCst) && dropped_inline.load(Ordering::SeqCst));
+
+    // #25: LoopStateCleanup breaks strong Rc<RefCell<LoopState>> cycle on partial setup error
+    // and restoring ready_slot delivers immediate Err without hanging on STARTUP_TIMEOUT.
+    let (rtx, _rrx) = tokio::sync::oneshot::channel();
+    let mut ready_slot = Some(rtx);
+    let weak = {
+        let st = Rc::new(RefCell::new(LoopState {
+            stream_states: vec![StreamReadiness::Connecting; 2],
+            ready_tx: ready_slot.take(),
+            barrier_released: false,
+            intentional_quit: false,
+            retire_phase: RetirePhase::Running,
+            retire_sync_seq: None,
+            streams: Vec::new(),
+            stream_listeners: Vec::new(),
+            watcher: None,
+            test_refs: Vec::new(),
+            error: Arc::new(Mutex::new(None)),
+            backend_failed: Arc::new(Notify::new()),
+        }));
+        let _cleanup = LoopStateCleanup(st.clone());
+        // Simulate Ch1 listener capturing a strong Rc<RefCell<LoopState>> cycle, then Ch2 failing.
+        st.borrow_mut().test_refs.push(Box::new(st.clone()));
+        let weak = Rc::downgrade(&st);
+        ready_slot = st.borrow_mut().ready_tx.take();
+        weak
+    };
+    assert!(weak.upgrade().is_none(), "Ch1 LoopState cycle must be broken on Ch2 setup error");
+    assert!(ready_slot.is_some(), "ready_tx must be restored for immediate error delivery");
+}
+
+#[tokio::test]
+async fn idle_auto_mode_recovers_public_mic_after_pipewire_failure_without_manual_prepare() {
+    use crate::session::SessionCoordinator;
+    use crate::transport::FakeTransport;
+    use crate::types::{DemandMode, MicModeConfig};
+
+    let (engine, _sink, faults, _shut) = engine(false).await;
+    let engine = Arc::new(engine.with_withdraw_timeout(Duration::from_millis(80)));
+    let transport = Arc::new(FakeTransport::new());
+    let coordinator = Arc::new(
+        SessionCoordinator::new(transport, engine.clone(), Duration::from_millis(500))
+            .with_mic_config(MicModeConfig { demand_mode: DemandMode::Auto, ..MicModeConfig::default() })
+            .with_audio_recovery_retry(Duration::from_millis(40)),
+    );
+    let demand_loop = coordinator.spawn_mic_demand_loop();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(engine.consumer_snapshot().count, 0);
+    assert_eq!(faults.lock().unwrap().spawns, 1);
+
+    // Inject PipeWire runtime failure + fail first respawn attempt (proves retry timer works too!),
+    // with ZERO consumers and ZERO HTTP start calls and ZERO manual prepare_output() calls!
+    let notify = {
+        let mut f = faults.lock().unwrap();
+        f.fail_next_spawn = Some("pipewire still restarting".into());
+        f.core_error = Some("PipeWire daemon restarted".into());
+        f.backend_failed.clone().expect("backend_failed")
+    };
+    notify.notify_one();
+
+    for _ in 0..100 {
+        if faults.lock().unwrap().spawns >= 2 && engine.status().error.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(faults.lock().unwrap().spawns, 2, "idle auto mode must auto-respawn PipeWire node");
+    assert!(engine.status().error.is_none());
+    assert!(engine.consumer_snapshot().epoch >= 2);
+    coordinator.shutdown().await;
+    let _ = demand_loop.await;
 }

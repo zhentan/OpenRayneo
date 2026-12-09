@@ -17,8 +17,8 @@ use openrayneo_linux::protocol::{PROTO_NATIVE_ASSISTANT, PROTO_PROMPT};
 use openrayneo_linux::session::{SessionCoordinator, SessionState, SHUTDOWN_BUDGET};
 use openrayneo_linux::transport::FakeTransport;
 use openrayneo_linux::types::{
-    next_receive_order, now_unix_ms, AudioEngine, AudioMode, DemandMode, MicModeConfig,
-    RemoteMessage, SourceMode,
+    next_receive_order, now_unix_ms, AudioEngine, AudioMode, DemandMode, GlassesTransport,
+    MicModeConfig, RemoteMessage, SourceMode,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -212,7 +212,7 @@ async fn single_mic_identity_mode_validation_and_exact_get_vs_post_schemas() {
         assert_eq!(h.raw_http("POST", target, b"{}").await.0, 400, "{target}");
     }
     let invalid_bodies: &[&[u8]] = &[
-        b"[]", b"null", br#"{"demandMode":null}"#, br#"{"sourceMode":null}"#,
+        b"", b"   ", b"[]", b"null", br#"{"demandMode":null}"#, br#"{"sourceMode":null}"#,
         br#"{"startDebounceMs":250.0}"#, br#"{"startDebounceMs":2.5e2}"#,
         br#"{"startDebounceMs":true}"#, br#"{"startDebounceMs":5001}"#,
         br#"{"stopGraceMs":3000.0}"#, br#"{"stopGraceMs":false}"#,
@@ -444,15 +444,29 @@ async fn single_worker_graceful_shutdown_and_binary_sigterm_exit_within_budget()
     let h = E2eHarness::start(MicModeConfig {
         demand_mode: DemandMode::On, start_debounce_ms: 0, stop_grace_ms: 50, ..MicModeConfig::default()
     }).await;
-    let _sid = h.accept_next_vm().await;
+    let sid = h.accept_next_vm().await;
+    h.transport.clear_sent_frames();
     let started = Instant::now();
-    h.coordinator.shutdown_with_deadline(tokio::time::Instant::now() + SHUTDOWN_BUDGET).await;
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
+    h.transport.begin_shutdown_admission();
+    h.audio.begin_shutdown();
+    h.coordinator.shutdown_with_deadline(deadline).await;
+    h.transport.finish_shutdown(deadline).await;
+    let decoded = h.decoded_frames();
     let _ = h.handle.shutdown.send(());
     let _ = h.handle.task.await;
     h.demand_task.abort();
     h.inbound_task.abort();
     assert!(started.elapsed() <= SHUTDOWN_BUDGET);
     assert_eq!(h.audio.active_mode(), None);
+    let exit = decoded
+        .into_iter()
+        .find(|m| m.protocol_id == PROTO_PROMPT && m.message_type == Some(PROMPT_TYPE_EXIT));
+    assert_eq!(
+        exit.and_then(|m| m.json).and_then(|j| j.get("sid").cloned()),
+        Some(json!(sid)),
+        "SIGTERM shutdown sequence must transmit active VM 0x17 type=3 exit frame"
+    );
 
     // 2. Real compiled binary SIGTERM exit-0 test (<= 6 s) when a PipeWire socket is present.
     let has_pw = std::env::var_os("XDG_RUNTIME_DIR")

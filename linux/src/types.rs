@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, watch, Notify};
 
 static NEXT_RECEIVE_ORDER: AtomicU64 = AtomicU64::new(0);
 
@@ -417,7 +418,11 @@ pub trait GlassesTransport: Send + Sync {
             None
         }
     }
-    fn begin_shutdown(&self) {}
+    /// Closes connect/pairing admission, cancels LE kicks, and suspends recovery
+    /// WITHOUT poisoning the live GATT sink so active sessions can transmit exits.
+    fn begin_shutdown_admission(&self) {}
+    /// Poisons/detaches the live link and drains pending retirements within `deadline`.
+    async fn finish_shutdown(&self, _deadline: tokio::time::Instant) {}
     async fn suspend_recovery(&self);
     fn diagnostics(&self) -> TransportDiagnostics;
 }
@@ -527,6 +532,14 @@ pub trait AudioEngine: Send + Sync {
     }
     fn consumer_snapshot(&self) -> ConsumerSnapshot {
         ConsumerSnapshot::default()
+    }
+    /// Notification fired on asynchronous audio backend failure (e.g. PipeWire restart).
+    fn backend_failed_notify(&self) -> Option<Arc<Notify>> {
+        None
+    }
+    /// True when the underlying audio output backend is failed, retiring, or down.
+    fn is_backend_down(&self) -> bool {
+        false
     }
     fn begin_shutdown(&self) {}
     fn devices(&self) -> Vec<VirtualAudioDeviceInfo>;

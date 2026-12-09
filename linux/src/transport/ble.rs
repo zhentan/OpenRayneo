@@ -15,7 +15,8 @@ use crate::protocol::tlv::{
 };
 use crate::protocol::{PROTO_CAPABILITIES, PROTO_PAIRING};
 use crate::types::{
-    alloc_receive_order_range, now_unix_ms, BridgeError, InboundEvent, PreWriteCheck, RemoteMessage,
+    alloc_receive_order_range, now_unix_ms, BleDiagnostics, BridgeError, InboundEvent,
+    PreWriteCheck, RemoteMessage, TransportDiagnostics, TransportKind,
 };
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
@@ -25,6 +26,30 @@ use tokio::sync::{broadcast, mpsc};
 
 /// Bounded FIFO queue capacity for transport auto-replies (`55AA` ACK / `0x06`).
 pub const OUTBOUND_QUEUE_CAPACITY: usize = 64;
+
+/// Marks the BLE data channel ready and bumps the connection generation.
+pub(crate) fn mark_ready(diag: &mut TransportDiagnostics, mut ble: BleDiagnostics) {
+    ble.ready = true;
+    ble.phase = "ready".into();
+    ble.last_error = None;
+    diag.ble = ble;
+    diag.ble_ready = true;
+    diag.data_channel_ready = true;
+    diag.rfcomm_connected = false;
+    diag.transport = TransportKind::Ble;
+    diag.connection_generation += 1;
+    diag.last_error = None;
+}
+
+/// Clears every readiness flag after a link loss (generation is kept).
+pub(crate) fn mark_lost(diag: &mut TransportDiagnostics, reason: &str) {
+    diag.ble_ready = false;
+    diag.data_channel_ready = false;
+    diag.rfcomm_connected = false;
+    diag.ble.ready = false;
+    diag.ble.phase = "disconnected".into();
+    diag.last_error = Some(reason.to_string());
+}
 
 /// Fixed sequence of the `cmd=31` app-foreground frame.
 pub const FOREGROUND_SEQUENCE: u16 = 0x7800;
@@ -296,6 +321,7 @@ pub async fn run_outbound_writer<F>(
     while let Some(frame) = writer_rx.recv().await {
         if sink.is_poisoned() {
             while writer_rx.try_recv().is_ok() {}
+            on_write_failed("BLE link poisoned".into());
             return;
         }
         if let Err(err) = sink.write_frame(&frame).await {

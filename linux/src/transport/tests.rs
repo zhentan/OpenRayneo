@@ -8,6 +8,7 @@ use super::gatt::{is_device_gone_error, DeviceRetirement, DisconnectProbe};
 use super::recovery::{RecoveryDecision, RecoveryPolicy};
 use super::*;
 use crate::protocol::codec::{build_ack_frame, build_frame, DATA_MAGIC};
+use crate::types::{AudioEngine, BleDiagnostics, TransportKind};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
@@ -28,6 +29,7 @@ impl FrameSink for RecordingSink {
             return Err(BridgeError::service_unavailable("sink poisoned"));
         }
         if self.fail_writes.load(Ordering::SeqCst) {
+            self.poisoned.store(true, Ordering::SeqCst);
             return Err(BridgeError::service_unavailable("injected write error"));
         }
         self.frames.lock().unwrap().push(frame.to_vec());
@@ -420,12 +422,18 @@ async fn notify_loop_disconnect_writer_failure_and_atomic_shutdown_kick_cancel()
     assert_eq!(t.send_frame_checked(2, vec![1], Box::new(|| Err(BridgeError::conflict("aborted")))).await.unwrap_err().status, 409);
     assert!(sink2.frames.lock().unwrap().is_empty() && !sink2.is_poisoned());
 
-    // Atomic shutdown_state flips registered kick flags and blocks new kicks.
+    // Atomic shutdown_state flips registered kick flags and blocks new kicks WITHOUT
+    // poisoning live sink yet (#18), then finish_shutdown poisons & detaches live sink!
     let k1 = t.inner.register_kick_cancel().unwrap();
     assert!(!k1.load(Ordering::SeqCst));
-    t.begin_shutdown();
+    t.begin_shutdown_admission();
     assert!(k1.load(Ordering::SeqCst));
     assert_eq!(t.inner.register_kick_cancel().unwrap_err().status, 503);
+    assert!(!sink2.is_poisoned(), "admission shutdown must keep live sink writable for exit frames");
+    t.send_frame(vec![0xaa, 0x55]).await.unwrap();
+    assert_eq!(sink2.frames.lock().unwrap().len(), 1);
+    t.finish_shutdown(tokio::time::Instant::now() + Duration::from_secs(1)).await;
+    assert!(sink2.is_poisoned() && sink2.released.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -435,6 +443,10 @@ async fn connect_link_enforces_entry_anchored_deadline_over_stuck_retirement() {
     let gated = Arc::new(GatedSink::default());
     let _feed = install_fake_link(&t, gated.clone());
     let _done = t.inner.retire_active_link(Some(1), "stuck", false);
+    // #19: pending_retirements MUST already hold the uncompleted barrier synchronously
+    // the moment retire_active_link detaches active (even before gated.entered fires).
+    assert!(t.inner.active.lock().unwrap().is_none());
+    assert!(!t.inner.pending_retirements.lock().unwrap().is_empty());
     gated.entered.notified().await;
 
     let started = std::time::Instant::now();
@@ -442,4 +454,126 @@ async fn connect_link_enforces_entry_anchored_deadline_over_stuck_retirement() {
     assert_eq!(err.status, 503);
     assert!(started.elapsed() < Duration::from_millis(250));
     gated.gate.notify_one();
+}
+
+#[tokio::test]
+async fn concurrent_retirement_subscribe_and_install_never_deadlock() {
+    // #17: Stress active <-> supervisor lock ordering across retire, subscribe_inbound_synced, and install.
+    let t = Arc::new(BleTransport::new(BleTransportConfig::default()));
+    t.suspend_recovery().await;
+    let (t1, t2) = (t.clone(), t.clone());
+    let sub_task = tokio::task::spawn_blocking(move || {
+        for _ in 0..400 { let _ = t1.subscribe_inbound_synced(); }
+    });
+    let churn_task = tokio::spawn(async move {
+        for _ in 0..200 {
+            let _feed = install_fake_link(&t2, Arc::new(RecordingSink::default()));
+            let _ = t2.inner.retire_active_link(None, "churn", false);
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        sub_task.await.unwrap();
+        churn_task.await.unwrap();
+    })
+    .await
+    .expect("must never deadlock on active <-> supervisor lock order");
+}
+
+#[tokio::test]
+async fn failed_business_write_retires_poisoned_generation_and_triggers_recovery() {
+    // #20: Business write error poisoning sink MUST immediately retire generation and trigger recovery.
+    let recovery_calls = Arc::new(AtomicU32::new(0));
+    let calls = recovery_calls.clone();
+    let t = BleTransport::with_recovery_attempt(
+        BleTransportConfig::default(),
+        Arc::new(move |inner: Arc<Inner>| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let sink = Arc::new(RecordingSink::default());
+                let est = fake_established(sink, Box::pin(futures::stream::pending()));
+                inner.install(est, ConnectMode::Recovery, tokio::time::Instant::now() + Duration::from_secs(1)).await.map(|_| ())
+            })
+        }),
+    );
+    *t.inner.supervisor.lock().unwrap() = RecoverySupervisor::new(fast_policy());
+    let mut rx = t.subscribe_inbound();
+    let sink = Arc::new(RecordingSink::default());
+    sink.fail_writes.store(true, Ordering::SeqCst);
+    let _feed = install_fake_link(&t, sink.clone());
+    assert!(matches!(next_event(&mut rx).await, InboundEvent::LinkReady { generation: 1, .. }));
+
+    let err = t.send_frame_checked(1, vec![0xaa, 0x55], Box::new(|| Ok(()))).await.unwrap_err();
+    assert_eq!(err.status, 503);
+    assert!(sink.is_poisoned());
+    assert!(matches!(next_event(&mut rx).await, InboundEvent::ConnectionLost { generation: 1, .. }));
+    wait_until("recovery after poisoned business write", || {
+        recovery_calls.load(Ordering::SeqCst) >= 1 && t.diagnostics().connection_generation == 2
+    })
+    .await;
+    assert!(t.diagnostics().data_channel_ready);
+
+    // #20 + connect(): an already-poisoned sink in `active` must NOT be reported ready by connect().
+    t.suspend_recovery().await;
+    let poisoned = Arc::new(RecordingSink::default());
+    poisoned.poison();
+    let _feed_p = install_fake_link(&t, poisoned.clone());
+    assert_eq!(t.send_frame(vec![1]).await.unwrap_err().status, 503);
+    assert!(!t.diagnostics().data_channel_ready);
+}
+
+#[tokio::test]
+async fn pairing_handoff_timeout_returns_503_and_sigterm_sends_exit_within_deadline() {
+    use crate::audio::FakeAudioEngine;
+    use crate::protocol::codec::decode_data_frame;
+    use crate::protocol::messages::{build_display_frame, PROMPT_TYPE_RESULT};
+    use crate::protocol::PROTO_PROMPT;
+    use crate::session::SessionCoordinator;
+
+    // #21: Pairing provisional retirement exceeding caller_deadline MUST return 503 (never pairingPrepared).
+    let t = BleTransport::new(BleTransportConfig::default());
+    let gated = Arc::new(GatedSink::default());
+    let est = fake_established(gated.clone(), Box::pin(futures::stream::pending()));
+    let dl = tokio::time::Instant::now() + Duration::from_millis(40);
+    let err = t.inner.finish_pairing_handoff(est, dl).await.unwrap_err();
+    assert_eq!(err.status, 503);
+    assert_ne!(t.diagnostics().ble.phase, "pairingPrepared");
+    gated.gate.notify_one();
+
+    // #18: Exact main.rs shutdown sequence transmits active VM 0x17 type=3 over live BleTransport,
+    // then finish_shutdown poisons/releases sink; wedged retirement incurs ZERO wait past deadline.
+    let bt = Arc::new(BleTransport::new(BleTransportConfig::default()));
+    bt.suspend_recovery().await;
+    let sink = Arc::new(RecordingSink::default());
+    let _feed = install_fake_link(&bt, sink.clone());
+    let audio = Arc::new(FakeAudioEngine::new());
+    let coord = Arc::new(SessionCoordinator::new(bt.clone(), audio.clone(), Duration::from_millis(500)));
+    let inbound = coord.spawn_inbound_loop();
+    let start_task = tokio::spawn({ let c = coord.clone(); async move { c.start_virtual_mic(Some(60), None).await } });
+    wait_until("0x17 type=1 written", || !sink.frames.lock().unwrap().is_empty()).await;
+    let start_msg = decode_data_frame(&sink.frames.lock().unwrap()[0]).unwrap();
+    let sid = start_msg.json.unwrap()["sid"].as_str().unwrap().to_string();
+    let accept = build_display_frame(PROTO_PROMPT, 2, PROMPT_TYPE_RESULT, &serde_json::json!({"sid": sid, "code": 1})).unwrap();
+    let _ = _feed.send(accept);
+    start_task.await.unwrap().unwrap();
+    sink.frames.lock().unwrap().clear();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    bt.begin_shutdown_admission();
+    audio.begin_shutdown();
+    coord.shutdown_with_deadline(deadline).await;
+    bt.finish_shutdown(deadline).await;
+    inbound.abort();
+    let sent = sink.frames.lock().unwrap().clone();
+    assert!(sent.iter().any(|f| decode_data_frame(f).is_some_and(|m| m.protocol_id == PROTO_PROMPT && m.message_type == Some(3))),
+        "active VM exit frame MUST be sent before sink is poisoned");
+    assert!(sink.is_poisoned() && sink.released.load(Ordering::SeqCst));
+
+    // Stuck sink release during finish_shutdown must NOT exceed deadline!
+    let bt2 = Arc::new(BleTransport::new(BleTransportConfig::default()));
+    let stuck = Arc::new(GatedSink::default());
+    let _f2 = install_fake_link(&bt2, stuck.clone());
+    let t0 = std::time::Instant::now();
+    bt2.finish_shutdown(tokio::time::Instant::now() + Duration::from_millis(50)).await;
+    assert!(t0.elapsed() < Duration::from_millis(180), "finish_shutdown must not overrun deadline");
+    stuck.gate.notify_one();
 }

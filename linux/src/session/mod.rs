@@ -80,7 +80,7 @@ pub(super) struct VirtualMicData {
     pub(super) type2_accept_order: Option<u64>,
     pub(super) audio_owner_id: Option<u64>,
     pub(super) pending: Option<(String, oneshot::Sender<AcceptResult>)>,
-    pub(super) stop_result_slot: Arc<Mutex<Option<Value>>>,
+    pub(super) stop_result_slot: Arc<Mutex<Option<(u16, Value)>>>,
     pub(super) audio_packets: u64,
     pub(super) last_audio_at: Option<Instant>,
     pub(super) error: Option<String>,
@@ -210,11 +210,20 @@ pub(super) fn stopped_vm_json_from_devices(devices: &[VirtualAudioDeviceInfo]) -
 }
 
 /// Freezes the exact 14-key stopped virtual-mic JSON ONCE into BOTH `vm.stop_result_slot`
-/// and `inner.last_vm_terminal_json` under `inner`.
+/// (paired with its HTTP outcome code) and `inner.last_vm_terminal_json` under `inner`.
 pub(super) fn freeze_vm_terminal_status(
+    inner: &mut Inner,
+    audio: AudioStatus,
+    devices: &[VirtualAudioDeviceInfo],
+) {
+    freeze_vm_terminal_status_with_code(inner, audio, devices, 200);
+}
+
+pub(super) fn freeze_vm_terminal_status_with_code(
     inner: &mut Inner,
     mut audio: AudioStatus,
     devices: &[VirtualAudioDeviceInfo],
+    http_status: u16,
 ) {
     if audio.channels.is_empty() && !devices.is_empty() {
         audio.channels = stopped_channels_from_devices(devices);
@@ -239,7 +248,7 @@ pub(super) fn freeze_vm_terminal_status(
     });
     let mut slot = inner.vm.stop_result_slot.lock().expect("vm stop slot lock");
     if slot.is_none() {
-        *slot = Some(frozen.clone());
+        *slot = Some((http_status, frozen.clone()));
     }
     inner.last_vm_terminal_json = Some(frozen);
 }
@@ -362,7 +371,13 @@ impl Inner {
 
     /// Freezes terminal VM JSON and resets active VM flags to `Idle`.
     pub(super) fn finalize_vm_idle(&mut self, audio: AudioStatus, devices: &[VirtualAudioDeviceInfo]) {
-        freeze_vm_terminal_status(self, audio, devices);
+        self.finalize_vm_idle_with_code(audio, devices, 200);
+    }
+
+    pub(super) fn finalize_vm_idle_with_code(
+        &mut self, audio: AudioStatus, devices: &[VirtualAudioDeviceInfo], http_status: u16,
+    ) {
+        freeze_vm_terminal_status_with_code(self, audio, devices, http_status);
         self.cancel_clear_timer();
         self.state = SessionState::Idle;
         self.vm.sid = None;

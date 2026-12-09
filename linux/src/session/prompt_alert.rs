@@ -399,10 +399,10 @@ impl SessionCoordinator {
             inner.alert.sid = Some(sid.to_string());
             inner.alert.gen
         };
-        self.send_exit_and_finish(sid, stop_gen).await;
+        let _ = self.send_exit_and_finish(sid, stop_gen).await;
     }
 
-    async fn send_exit_and_finish(&self, sid: &str, stop_gen: u64) {
+    async fn send_exit_and_finish(&self, sid: &str, stop_gen: u64) -> Option<BridgeError> {
         struct PromptStopGuard<'a> { coordinator: &'a SessionCoordinator, sid: &'a str, stop_gen: u64, armed: bool }
         impl Drop for PromptStopGuard<'_> {
             fn drop(&mut self) {
@@ -410,9 +410,11 @@ impl SessionCoordinator {
             }
         }
         let mut guard = PromptStopGuard { coordinator: self, sid, stop_gen, armed: true };
-        if let Err(err) = self.send_prompt_exit(sid).await { tracing::warn!("prompt alert exit failed: {err}"); }
+        let err = self.send_prompt_exit(sid).await.err();
+        if let Some(ref e) = err { tracing::warn!("prompt alert exit failed: {e}"); }
         self.finish_prompt_stopping(sid, stop_gen);
         guard.armed = false;
+        err
     }
 
     fn finish_prompt_stopping(&self, sid: &str, stop_gen: u64) {
@@ -539,10 +541,12 @@ impl SessionCoordinator {
 
     async fn close_prompt_alert_inner(&self, expected_sid: Option<&str>, expected_gen: Option<u64>, from_timer: bool) -> bool {
         let _wire_guard = self.wire_op_lock.lock().await;
-        self.close_prompt_alert_locked(expected_sid, expected_gen, from_timer).await
+        self.close_prompt_alert_locked(expected_sid, expected_gen, from_timer).await.0
     }
 
-    async fn close_prompt_alert_locked(&self, expected_sid: Option<&str>, expected_gen: Option<u64>, from_timer: bool) -> bool {
+    pub(super) async fn close_prompt_alert_locked(
+        &self, expected_sid: Option<&str>, expected_gen: Option<u64>, from_timer: bool,
+    ) -> (bool, Option<BridgeError>) {
         let stop_target = {
             let mut inner = self.lock();
             match inner.state.clone() {
@@ -555,7 +559,7 @@ impl SessionCoordinator {
                         inner.state = inner.idle_or_wake();
                         drop(inner);
                         self.demand_notify.notify_one();
-                        return true;
+                        return (true, None);
                     }
                     let stop_gen = inner.alert.gen;
                     inner.state = SessionState::Stopping;
@@ -565,8 +569,8 @@ impl SessionCoordinator {
                 _ => None,
             }
         };
-        let Some((sid, stop_gen)) = stop_target else { return false };
-        self.send_exit_and_finish(&sid, stop_gen).await;
-        true
+        let Some((sid, stop_gen)) = stop_target else { return (false, None) };
+        let err = self.send_exit_and_finish(&sid, stop_gen).await;
+        (true, err)
     }
 }

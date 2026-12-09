@@ -126,6 +126,9 @@ fn parse_mic_mode_patch(request: &Request) -> Result<MicModePatch, BridgeError> 
             "query parameters are not supported on /v1/virtual-mic/mode",
         ));
     }
+    if request.raw_body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Err(BridgeError::bad_request("JSON body must be an object"));
+    }
     let body = json_object(&request.raw_body)?;
     let demand_mode = match body.get("demandMode") {
         None => None,
@@ -216,11 +219,8 @@ async fn dispatch(c: &Arc<SessionCoordinator>, request: &Request) -> Result<(u16
             let (duration, language) = (optional_int(&body, "duration")?, optional_str(&body, "language")?);
             (200, c.start_virtual_mic(duration, language).await?)
         }
-        ("POST", "/v1/virtual-mic/stop") => (200, c.stop_virtual_mic().await),
-        ("POST", "/v1/prompts/stop") => {
-            let _ = c.stop_prompt_alert().await;
-            (200, c.stop_virtual_mic().await)
-        }
+        ("POST", "/v1/virtual-mic/stop") => c.stop_virtual_mic_http().await?,
+        ("POST", "/v1/prompts/stop") => c.stop_prompts_http().await?,
         ("POST", "/v1/prompts/text") => {
             let Some(text) = optional_str(&body, "text")?.filter(|s| !s.is_empty()) else {
                 return Err(BridgeError::bad_request("text must be a non-empty string"));

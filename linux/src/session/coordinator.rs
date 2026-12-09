@@ -8,8 +8,9 @@
 use super::captions::apply_captions_inbound_locked;
 use super::glasses::apply_launcher_inbound_locked;
 use super::mic_demand::{
-    DeferredAction, PeerCaptionsState, PeerState, StopReason, DEMAND_RETRY_COOLDOWN,
-    PEER_RECONCILE_GRACE, SHUTDOWN_BUDGET, WIRE_WRITE_TIMEOUT,
+    DeferredAction, PeerCaptionsState, PeerState, StopReason, AUDIO_RECOVERY_RETRY_DELAY,
+    DEMAND_RETRY_COOLDOWN, PEER_RECONCILE_GRACE, SHUTDOWN_BUDGET, STOP_ADMISSION_TIMEOUT,
+    WIRE_WRITE_TIMEOUT,
 };
 use super::native::apply_native_inbound_locked;
 use super::{apply_prompt_inbound_locked, freeze_vm_terminal_status, Inner, SessionState, CROWN_DISMISS_GRACE};
@@ -58,6 +59,8 @@ pub struct SessionCoordinator {
     pub(super) peer_reconcile_grace: Duration,
     pub(super) demand_retry_cooldown: Duration,
     pub(super) wire_write_timeout: Duration,
+    pub(super) stop_admission_timeout: Duration,
+    pub(super) audio_recovery_retry_delay: Duration,
     pub(super) client_id: String,
     sequence: Arc<AtomicU16>,
     pub(super) inner: Arc<Mutex<Inner>>,
@@ -99,6 +102,8 @@ impl SessionCoordinator {
             peer_reconcile_grace: PEER_RECONCILE_GRACE,
             demand_retry_cooldown: DEMAND_RETRY_COOLDOWN,
             wire_write_timeout: WIRE_WRITE_TIMEOUT,
+            stop_admission_timeout: STOP_ADMISSION_TIMEOUT,
+            audio_recovery_retry_delay: AUDIO_RECOVERY_RETRY_DELAY,
             client_id: uuid::Uuid::new_v4().simple().to_string(),
             sequence: Arc::new(AtomicU16::new(SEQUENCE_START)),
             inner: Arc::new(Mutex::new(initial)),
@@ -145,6 +150,10 @@ impl SessionCoordinator {
     #[cfg(test)]
     pub(crate) fn with_wire_write_timeout(mut self, t: Duration) -> Self { self.wire_write_timeout = t; self }
     #[cfg(test)]
+    pub(crate) fn with_stop_admission_timeout(mut self, t: Duration) -> Self { self.stop_admission_timeout = t; self }
+    #[cfg(test)]
+    pub(crate) fn with_audio_recovery_retry(mut self, d: Duration) -> Self { self.audio_recovery_retry_delay = d; self }
+    #[cfg(test)]
     pub(crate) async fn hold_wire_ops(&self) -> tokio::sync::MutexGuard<'_, ()> { self.wire_op_lock.lock().await }
 
     /// Subscribes atomically via `subscribe_inbound_synced` and drives [`Self::handle_inbound`].
@@ -158,11 +167,12 @@ impl SessionCoordinator {
                     Ok(event) => me.handle_inbound(event),
                     Err(RecvError::Lagged(n)) => {
                         tracing::warn!("inbound loop lagged {n} events; retiring active link");
-                        let lagged_gen = match me.transport.retire_active_for_lag().await {
-                            Some(gen) => gen,
-                            None => me.lock().coord_generation,
-                        };
-                        me.connection_lost(lagged_gen, "inbound broadcast lagged");
+                        let transport_gen = me.transport.retire_active_for_lag().await;
+                        let coord_gen = me.lock().coord_generation;
+                        me.connection_lost(coord_gen, "inbound broadcast lagged");
+                        if let Some(t_gen) = transport_gen.filter(|&g| g != coord_gen) {
+                            me.connection_lost(t_gen, "inbound broadcast lagged");
+                        }
                         let (diag, new_rx) = me.transport.subscribe_inbound_synced();
                         me.sync_transport_snapshot(diag);
                         rx = new_rx;
@@ -348,6 +358,7 @@ impl SessionCoordinator {
             inner.cancel_launcher_waiters(&BridgeError::service_unavailable("daemon is shutting down"));
         }
         self.demand_notify.notify_waiters();
+        self.transport.begin_shutdown_admission();
         self.audio.begin_shutdown();
         let teardown = async {
             self.stop_virtual_mic_with_reason(StopReason::Shutdown).await;
@@ -356,11 +367,9 @@ impl SessionCoordinator {
             let _ = self.stop_native(None).await;
         };
         if tokio::time::timeout_at(deadline, teardown).await.is_err() {
-            tracing::warn!("shutdown teardown hit deadline; interrupting BLE link");
-            self.transport.begin_shutdown();
-            self.transport.interrupt_data_channel().await;
+            tracing::warn!("shutdown teardown hit deadline; detaching BLE link");
         }
-        self.transport.begin_shutdown();
+        self.transport.finish_shutdown(deadline).await;
         let mut inner = self.lock();
         inner.cancel_launcher_waiters(&BridgeError::service_unavailable("daemon is shutting down"));
         let freeze_vm = inner.vm_holds_mic();

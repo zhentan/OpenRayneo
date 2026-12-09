@@ -451,3 +451,81 @@ async fn wire_write_timeout_bounds_hung_send_and_failed_demand_obeys_cooldown() 
     c.shutdown().await;
     let _ = loop_task.await;
 }
+
+#[tokio::test]
+async fn broadcast_lag_across_reconnect_clears_stranded_previous_generation() {
+    // #22: Lag across gen 1 -> gen 2 MUST clean up coordinator's owned gen 1 VM/audio
+    // (not reject via fence on gen 2) so gen 3 start succeeds without 409!
+    let (c, t, a) = demand_harness(MicModeConfig::default());
+    let inbound_loop = c.spawn_inbound_loop();
+
+    let start1 = tokio::spawn({ let c = c.clone(); async move { c.start_virtual_mic(Some(60), None).await } });
+    let sid1 = t.wait_frame(PR, 1).await.json.unwrap()["sid"].as_str().unwrap().to_string();
+    let _ = t.tx.send(inbound_gen(1, PR, 2, Some(json!({"sid": sid1, "code": 1})), None));
+    start1.await.unwrap().unwrap();
+    assert_eq!((c.state(), a.mode()), (SessionState::VirtualMic(sid1), Some(AudioMode::Dual48k)));
+
+    // Simulate reconnect on transport to gen 2 + overflow broadcast (capacity 64) synchronously
+    // before inbound_loop polls again, causing RecvError::Lagged across the generation bump!
+    let gen2 = t.bump_generation();
+    let _ = t.tx.send(InboundEvent::ConnectionLost { generation: 1, reason: "drop".into() });
+    let _ = t.tx.send(InboundEvent::LinkReady { generation: gen2, handshake: vec![] });
+    for _ in 0..80 {
+        let _ = t.tx.send(inbound_gen(gen2, PR, 4, None, Some(vec![1])));
+    }
+    wait_state(&c, |s| *s == SessionState::Idle).await;
+    assert_eq!(a.mode(), None, "stranded gen 1 audio owner must be released on lag");
+    assert!(t.interrupts.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+    // Reconnect on gen 3 -> starting a fresh VM must succeed cleanly (no 409!).
+    t.clear();
+    let gen3 = t.bump_generation();
+    let _ = t.tx.send(InboundEvent::LinkReady { generation: gen3, handshake: vec![] });
+    let start3 = tokio::spawn({ let c = c.clone(); async move { c.start_virtual_mic(Some(60), None).await } });
+    let sid3 = t.wait_frame(PR, 1).await.json.unwrap()["sid"].as_str().unwrap().to_string();
+    let _ = t.tx.send(inbound_gen(gen3, PR, 2, Some(json!({"sid": sid3, "code": 1})), None));
+    let res = start3.await.unwrap().unwrap();
+    assert_eq!(res["sid"], json!(sid3));
+    inbound_loop.abort();
+}
+
+#[tokio::test]
+async fn demand_grace_stop_revalidates_after_wire_op_lock_wait() {
+    // #23: While DemandGrace waits on wire_op_lock, if (A) a consumer reconnects OR
+    // (B) mode switches to On, stop_virtual_mic_locked MUST revalidate and abort teardown!
+    let cfg = MicModeConfig {
+        demand_mode: DemandMode::Auto, start_debounce_ms: 10, stop_grace_ms: 25,
+        ..MicModeConfig::default()
+    };
+    let (c, t, a) = demand_harness(cfg);
+    let demand_loop = c.spawn_mic_demand_loop();
+
+    a.set_consumers(1);
+    let sid = accept_next_vm(&c, &t, 1).await;
+    t.clear();
+
+    // Case A: Hold wire_op_lock, drop consumer -> grace expires -> stop parks on wire_op_lock.
+    // Consumer reconnects BEFORE wire_op_lock releases -> mic MUST stay open with ZERO exit frames!
+    let wire_guard = c.hold_wire_ops().await;
+    a.set_consumers(0);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    a.set_consumers(1);
+    drop(wire_guard);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(c.state(), SessionState::VirtualMic(sid.clone()));
+    assert!(t.frames().is_empty(), "consumer reconnect during wire_op_lock wait must cancel grace stop");
+
+    // Case B: Hold wire_op_lock, drop consumer -> grace expires -> mode switches to `on`
+    // BEFORE wire_op_lock releases -> mic MUST stay open with ZERO exit frames!
+    let wire_guard = c.hold_wire_ops().await;
+    a.set_consumers(0);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    c.set_mic_mode(MicModePatch { demand_mode: Some(DemandMode::On), ..Default::default() }).await;
+    drop(wire_guard);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(c.state(), SessionState::VirtualMic(sid));
+    assert!(t.frames().is_empty(), "switch to DemandMode::On during wire_op_lock wait must cancel grace stop");
+
+    c.shutdown().await;
+    let _ = demand_loop.await;
+}

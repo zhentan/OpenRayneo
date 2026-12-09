@@ -13,12 +13,12 @@ pub mod recovery;
 
 pub use self::fake::FakeTransport;
 
-use self::ble::{run_notify_loop, run_outbound_writer, OUTBOUND_QUEUE_CAPACITY};
+use self::ble::{mark_lost, mark_ready, run_notify_loop, run_outbound_writer, OUTBOUND_QUEUE_CAPACITY};
 use self::gatt::{bt_err, DeviceRetirement, DisconnectProbe, Established};
 use self::recovery::{drive_recovery, RecoverySupervisor};
 use crate::types::{
-    BleDiagnostics, BleTransportConfig, BridgeError, GlassesTransport, InboundEvent, PreWriteCheck,
-    TransportDiagnostics, TransportKind,
+    BleTransportConfig, BridgeError, GlassesTransport, InboundEvent, PreWriteCheck,
+    TransportDiagnostics,
 };
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -31,42 +31,31 @@ use tokio::task::JoinHandle;
 const INBOUND_CAPACITY: usize = 256;
 const DEFAULT_RETIREMENT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Marks the BLE data channel ready and bumps the connection generation.
-fn mark_ready(diag: &mut TransportDiagnostics, mut ble: BleDiagnostics) {
-    ble.ready = true;
-    ble.phase = "ready".into();
-    ble.last_error = None;
-    diag.ble = ble;
-    diag.ble_ready = true;
-    diag.data_channel_ready = true;
-    diag.rfcomm_connected = false;
-    diag.transport = TransportKind::Ble;
-    diag.connection_generation += 1;
-    diag.last_error = None;
-}
-
-/// Clears every readiness flag after a link loss (generation is kept).
-fn mark_lost(diag: &mut TransportDiagnostics, reason: &str) {
-    diag.ble_ready = false;
-    diag.data_channel_ready = false;
-    diag.rfcomm_connected = false;
-    diag.ble.ready = false;
-    diag.ble.phase = "disconnected".into();
-    diag.last_error = Some(reason.to_string());
-}
-
-/// Why `connect_link` runs: an explicit `connect()` (clears suspension
-/// itself), an automatic recovery attempt (aborts if suspended), or pairing.
+/// Why `connect_link` runs: explicit `connect()`, automatic recovery, or pairing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConnectMode {
-    Explicit,
-    Recovery,
-    Pairing,
-}
+enum ConnectMode { Explicit, Recovery, Pairing }
 
 /// One automatic reconnect attempt (`connect_link(Recovery)` in production).
 type RecoveryAttempt =
     Arc<dyn Fn(Arc<Inner>) -> BoxFuture<'static, Result<(), BridgeError>> + Send + Sync>;
+
+struct DoneOnDrop(watch::Sender<bool>);
+impl Drop for DoneOnDrop {
+    fn drop(&mut self) { let _ = self.0.send(true); }
+}
+
+struct RetireIfPoisonedOnDrop<'a> {
+    inner: &'a Arc<Inner>,
+    generation: u64,
+    sink: &'a Arc<dyn ble::FrameSink>,
+}
+impl Drop for RetireIfPoisonedOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.sink.is_poisoned() {
+            self.inner.trigger_async_retire(self.generation, "BLE write cancelled after sink poisoned".into());
+        }
+    }
+}
 
 #[derive(Default)]
 struct ShutdownState {
@@ -106,23 +95,15 @@ impl Inner {
         diag
     }
 
-    fn set_phase(&self, phase: &str) {
-        self.diag.lock().unwrap().ble.phase = phase.to_string();
-    }
+    fn set_phase(&self, phase: &str) { self.diag.lock().unwrap().ble.phase = phase.to_string(); }
+    fn is_suspended(&self) -> bool { self.supervisor.lock().unwrap().is_suspended() }
+    fn is_shutting_down(&self) -> bool { self.shutdown_state.lock().unwrap().shutting_down }
 
     fn record_error(&self, err: &BridgeError) {
         let mut diag = self.diag.lock().unwrap();
         diag.ble.phase = "failed".into();
         diag.ble.last_error = Some(err.message.clone());
         diag.last_error = Some(err.message.clone());
-    }
-
-    fn is_suspended(&self) -> bool {
-        self.supervisor.lock().unwrap().is_suspended()
-    }
-
-    fn is_shutting_down(&self) -> bool {
-        self.shutdown_state.lock().unwrap().shutting_down
     }
 
     /// Atomically checks `!shutting_down` and registers a fresh kick cancel flag
@@ -138,7 +119,9 @@ impl Inner {
         Ok(flag)
     }
 
-    fn begin_shutdown(&self) {
+    /// Closes connect/pairing admission, cancels active LE kicks, and suspends recovery
+    /// WITHOUT poisoning the live sink so active sessions can transmit exit frames.
+    fn begin_shutdown_admission(&self) {
         {
             let mut st = self.shutdown_state.lock().unwrap();
             st.shutting_down = true;
@@ -148,20 +131,39 @@ impl Inner {
         }
         self.supervisor.lock().unwrap().suspend();
         self.cancel.notify_waiters();
-        if let Some(link) = self.active.lock().unwrap().as_ref() {
-            link.sink.poison();
+    }
+
+    async fn finish_shutdown(self: &Arc<Self>, deadline: tokio::time::Instant) {
+        self.begin_shutdown_admission();
+        let _ = self.retire_active_link(None, "daemon is shutting down", false);
+        if tokio::time::Instant::now() < deadline {
+            let _ = self.drain_retirements(deadline).await;
+        }
+    }
+
+    /// Registers a pending retirement watcher (caller may hold `active`, never `supervisor`).
+    fn register_pending_retirement(&self) -> (watch::Sender<bool>, watch::Receiver<bool>) {
+        let (done_tx, done_rx) = watch::channel(false);
+        let mut pending = self.pending_retirements.lock().unwrap();
+        pending.retain(|rx| !*rx.borrow());
+        pending.push(done_rx.clone());
+        (done_tx, done_rx)
+    }
+
+    fn drive_registered_retirement(&self, retirement: DeviceRetirement, done_tx: watch::Sender<bool>) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _done = DoneOnDrop(done_tx);
+                retirement.release().await;
+            });
+        } else {
+            let _ = done_tx.send(true);
         }
     }
 
     fn spawn_retirement(&self, retirement: DeviceRetirement) -> watch::Receiver<bool> {
-        let (done_tx, done_rx) = watch::channel(false);
-        tokio::spawn(async move {
-            retirement.release().await;
-            let _ = done_tx.send(true);
-        });
-        let mut pending = self.pending_retirements.lock().unwrap();
-        pending.retain(|rx| !*rx.borrow());
-        pending.push(done_rx.clone());
+        let (done_tx, done_rx) = self.register_pending_retirement();
+        self.drive_registered_retirement(retirement, done_tx);
         done_rx
     }
 
@@ -172,14 +174,13 @@ impl Inner {
             pending.clone()
         };
         for mut rx in waiters {
-            match tokio::time::timeout_at(deadline, rx.wait_for(|&d| d)).await {
-                Ok(_) => {}
-                Err(_) => {
-                    return Err(BridgeError::service_unavailable(
-                        "previous BLE link retirement did not finish within budget",
-                    ));
-                }
+            if *rx.borrow() { continue; }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(BridgeError::service_unavailable("previous BLE link retirement did not finish within budget"));
             }
+            let _ = tokio::time::timeout_at(deadline, rx.wait_for(|&d| d))
+                .await
+                .map_err(|_| BridgeError::service_unavailable("previous BLE link retirement did not finish within budget"))?;
         }
         self.pending_retirements.lock().unwrap().retain(|rx| !*rx.borrow());
         Ok(())
@@ -190,9 +191,28 @@ impl Inner {
         link: Arc<dyn ble::FrameSink>,
         probe: Option<Arc<dyn DisconnectProbe>>,
         deadline: tokio::time::Instant,
-    ) {
+    ) -> Result<(), BridgeError> {
         let mut done = self.spawn_retirement(DeviceRetirement::for_provisional(Some(link), probe, None));
-        let _ = tokio::time::timeout_at(deadline, done.wait_for(|&d| d)).await;
+        tokio::time::timeout_at(deadline, done.wait_for(|&d| d))
+            .await
+            .map(|_| ())
+            .map_err(|_| BridgeError::service_unavailable("BLE provisional link disconnect did not finish within budget"))
+    }
+
+    async fn finish_pairing_handoff(
+        &self,
+        established: Established,
+        caller_deadline: tokio::time::Instant,
+    ) -> Result<TransportDiagnostics, BridgeError> {
+        if let Err(err) = self.retire_provisional_bounded(established.link, established.probe, caller_deadline).await {
+            self.record_error(&err);
+            return Err(err);
+        }
+        let mut diag = self.diag.lock().unwrap();
+        diag.ble = established.ble;
+        diag.ble.phase = "pairingPrepared".into();
+        drop(diag);
+        Ok(self.snapshot())
     }
 
     /// Installs an authenticated link (marks ready, emits `LinkReady { generation, handshake }`,
@@ -207,12 +227,10 @@ impl Inner {
         if let Some(diag) = self.try_install(est, mode) {
             return Ok(diag);
         }
-        self.retire_provisional_bounded(link, probe, caller_deadline).await;
+        let _ = self.retire_provisional_bounded(link, probe, caller_deadline).await;
         self.set_phase("recoverySuspended");
         tracing::info!("recovery suspended mid-attempt; reconnected link released");
-        Err(BridgeError::service_unavailable(
-            "Recovery suspended before the reconnected link was installed",
-        ))
+        Err(BridgeError::service_unavailable("Recovery suspended before the reconnected link was installed"))
     }
 
     /// Lock order: supervisor → active → diag. Holding the supervisor makes
@@ -268,15 +286,16 @@ impl Inner {
         let _ = self.retire_active_link(Some(generation), &reason, true);
     }
 
-    /// Detaches the active link, marks lost, emits `ConnectionLost` while holding `active`,
-    /// spawns ordered `DeviceRetirement`, and optionally schedules recovery.
+    /// Detaches the active link, publishes its retirement barrier atomically under
+    /// `active` lock (NEVER acquiring `supervisor` while holding `active`), emits
+    /// `ConnectionLost`, drives ordered `DeviceRetirement`, and schedules recovery.
     fn retire_active_link(
         self: &Arc<Self>,
         expected_gen: Option<u64>,
         reason: &str,
         trigger_recovery: bool,
     ) -> Option<watch::Receiver<bool>> {
-        let (link, should_recover) = {
+        let (link, done_tx, done_rx) = {
             let mut active = self.active.lock().unwrap();
             if let Some(expected) = expected_gen {
                 if active.as_ref().is_none_or(|l| l.generation != expected) {
@@ -297,28 +316,28 @@ impl Inner {
             });
             link.sink.poison();
             link.reader.abort();
-            let recover = trigger_recovery && !self.is_suspended() && !self.is_shutting_down();
-            (link, recover)
+            let (done_tx, done_rx) = self.register_pending_retirement();
+            (link, done_tx, done_rx)
         };
-        let done_rx = self.spawn_retirement(DeviceRetirement::for_active(link.sink, link.writer_tx, link.writer, link.probe));
-        if should_recover {
-            let me = self.clone();
-            let lost_gen = link.generation;
-            let mut done_watch = done_rx.clone();
-            tokio::spawn(async move {
-                let _ = done_watch.wait_for(|&d| d).await;
-                if me.is_suspended() || me.is_shutting_down() {
-                    return;
-                }
-                let still_down = {
-                    let active = me.active.lock().unwrap();
-                    let diag = me.diag.lock().unwrap();
-                    active.is_none() && diag.connection_generation == lost_gen
-                };
-                if still_down {
-                    me.spawn_recovery();
-                }
-            });
+        let lost_gen = link.generation;
+        self.drive_registered_retirement(
+            DeviceRetirement::for_active(link.sink, link.writer_tx, link.writer, link.probe),
+            done_tx,
+        );
+        if trigger_recovery && !self.is_suspended() && !self.is_shutting_down() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let (me, mut done_watch) = (self.clone(), done_rx.clone());
+                handle.spawn(async move {
+                    let _ = done_watch.wait_for(|&d| d).await;
+                    if me.is_suspended() || me.is_shutting_down() { return; }
+                    let still_down = {
+                        let active = me.active.lock().unwrap();
+                        let diag = me.diag.lock().unwrap();
+                        active.is_none() && diag.connection_generation == lost_gen
+                    };
+                    if still_down { me.spawn_recovery(); }
+                });
+            }
         }
         Some(done_rx)
     }
@@ -353,27 +372,24 @@ impl Inner {
             if mode == ConnectMode::Recovery && self.is_suspended() {
                 return Err(BridgeError::service_unavailable("Recovery suspended"));
             }
-            if !pairing && self.active.lock().unwrap().is_some() {
-                return Ok(self.snapshot());
+            if !pairing {
+                let live = self.active.lock().unwrap().as_ref().map(|a| (a.generation, a.sink.is_poisoned()));
+                match live {
+                    Some((_, false)) => return Ok(self.snapshot()),
+                    Some((gen, true)) => { let _ = self.retire_active_link(Some(gen), "BLE link poisoned", false); }
+                    None => {}
+                }
             }
             if pairing {
                 let _ = self.retire_active_link(None, "Link released for pairing preparation", false);
             }
             self.drain_retirements(caller_deadline).await?;
-            let pair_value = if pairing {
-                1
-            } else {
-                self.config.pair_value_override.unwrap_or(2)
-            };
+            let pair_value = if pairing { 1 } else { self.config.pair_value_override.unwrap_or(2) };
             let phase = |p: &str| self.set_phase(p);
             let session = self.session.get_or_try_init(|| async {
-                bluer::Session::new()
-                    .await
-                    .map_err(bt_err("BlueZ D-Bus session"))
+                bluer::Session::new().await.map_err(bt_err("BlueZ D-Bus session"))
             });
-            let is_aborted = || {
-                self.is_shutting_down() || (mode == ConnectMode::Recovery && self.is_suspended())
-            };
+            let is_aborted = || self.is_shutting_down() || (mode == ConnectMode::Recovery && self.is_suspended());
             let abort = Some((&self.cancel, &is_aborted as &(dyn Fn() -> bool + Sync)));
             let register_kick = || self.register_kick_cancel();
             let retire_provisional = |r: DeviceRetirement| self.spawn_retirement(r);
@@ -383,30 +399,22 @@ impl Inner {
             let established = match attempt.await {
                 Ok(established) => established,
                 Err(err) => {
-                    if mode == ConnectMode::Recovery && self.is_suspended() {
-                        self.set_phase("recoverySuspended");
-                    } else {
-                        self.record_error(&err);
-                    }
+                    if mode == ConnectMode::Recovery && self.is_suspended() { self.set_phase("recoverySuspended"); }
+                    else { self.record_error(&err); }
                     return Err(err);
                 }
             };
             if pairing {
-                self.retire_provisional_bounded(established.link, established.probe, caller_deadline).await;
-                let mut diag = self.diag.lock().unwrap();
-                diag.ble = established.ble;
-                diag.ble.phase = "pairingPrepared".into();
-                drop(diag);
-                return Ok(self.snapshot());
+                return self.finish_pairing_handoff(established, caller_deadline).await;
             }
             if self.is_shutting_down() || (mode == ConnectMode::Recovery && self.is_suspended()) {
-                self.retire_provisional_bounded(established.link, established.probe, caller_deadline).await;
+                let _ = self.retire_provisional_bounded(established.link, established.probe, caller_deadline).await;
                 self.set_phase("recoverySuspended");
                 return Err(BridgeError::service_unavailable("Recovery suspended before foreground sync"));
             }
             let foreground = established.processor.foreground_frame()?;
             if let Err(err) = established.link.write_frame(&foreground).await {
-                self.retire_provisional_bounded(established.link, established.probe, caller_deadline).await;
+                let _ = self.retire_provisional_bounded(established.link, established.probe, caller_deadline).await;
                 self.record_error(&err);
                 return Err(err);
             }
@@ -431,24 +439,16 @@ impl BleTransport {
         )
     }
 
-    fn with_recovery_attempt(
-        config: BleTransportConfig,
-        recovery_attempt: RecoveryAttempt,
-    ) -> Self {
+    fn with_recovery_attempt(config: BleTransportConfig, recovery_attempt: RecoveryAttempt) -> Self {
         let (tx, _) = broadcast::channel(INBOUND_CAPACITY);
         Self {
             inner: Arc::new(Inner {
-                config,
-                retirement_wait_timeout: DEFAULT_RETIREMENT_WAIT_TIMEOUT,
-                tx,
-                diag: Mutex::new(TransportDiagnostics::default()),
-                active: Mutex::new(None),
+                config, retirement_wait_timeout: DEFAULT_RETIREMENT_WAIT_TIMEOUT, tx,
+                diag: Mutex::new(TransportDiagnostics::default()), active: Mutex::new(None),
                 supervisor: Mutex::new(RecoverySupervisor::default()),
                 shutdown_state: Mutex::new(ShutdownState::default()),
-                pending_retirements: Mutex::new(Vec::new()),
-                cancel: Notify::new(),
-                connect_lock: tokio::sync::Mutex::new(()),
-                session: tokio::sync::OnceCell::new(),
+                pending_retirements: Mutex::new(Vec::new()), cancel: Notify::new(),
+                connect_lock: tokio::sync::Mutex::new(()), session: tokio::sync::OnceCell::new(),
                 recovery_attempt,
             }),
         }
@@ -460,11 +460,7 @@ impl GlassesTransport for BleTransport {
     async fn connect(&self) -> Result<TransportDiagnostics, BridgeError> {
         self.inner.supervisor.lock().unwrap().resume_explicit();
         self.inner.cancel.notify_waiters();
-        let diag = self
-            .inner
-            .clone()
-            .connect_link(ConnectMode::Explicit)
-            .await?;
+        let diag = self.inner.clone().connect_link(ConnectMode::Explicit).await?;
         self.inner.supervisor.lock().unwrap().on_connected();
         Ok(diag)
     }
@@ -474,85 +470,46 @@ impl GlassesTransport for BleTransport {
     }
 
     async fn send_frame(&self, frame: Vec<u8>) -> Result<(), BridgeError> {
-        let sink = self
-            .inner
-            .active
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|a| !a.sink.is_poisoned())
-            .map(|a| a.sink.clone());
-        let sink =
-            sink.ok_or_else(|| BridgeError::service_unavailable("BLE data channel is not ready"))?;
-        sink.write_frame(&frame).await
+        self.write_on_active(None, &frame, None).await
     }
 
     async fn send_frame_checked(
-        &self,
-        expected_gen: u64,
-        frame: Vec<u8>,
-        pre_write_check: PreWriteCheck,
+        &self, expected_gen: u64, frame: Vec<u8>, pre_write_check: PreWriteCheck,
     ) -> Result<(), BridgeError> {
-        let sink = self
-            .inner
-            .active
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|a| a.generation == expected_gen && !a.sink.is_poisoned())
-            .map(|a| a.sink.clone());
-        let sink = sink.ok_or_else(|| {
-            BridgeError::service_unavailable("BLE data channel generation changed or is not ready")
-        })?;
-        sink.write_frame_checked(&frame, pre_write_check).await
+        self.write_on_active(Some(expected_gen), &frame, Some(pre_write_check)).await
     }
 
     fn is_generation_live(&self, expected_gen: u64) -> bool {
-        self.inner
-            .active
-            .lock()
-            .unwrap()
-            .as_ref()
+        self.inner.active.lock().unwrap().as_ref()
             .is_some_and(|a| a.generation == expected_gen && !a.sink.is_poisoned())
     }
 
-    fn subscribe_inbound(&self) -> broadcast::Receiver<InboundEvent> {
-        self.inner.tx.subscribe()
-    }
+    fn subscribe_inbound(&self) -> broadcast::Receiver<InboundEvent> { self.inner.tx.subscribe() }
 
-    fn subscribe_inbound_synced(
-        &self,
-    ) -> (TransportDiagnostics, broadcast::Receiver<InboundEvent>) {
+    fn subscribe_inbound_synced(&self) -> (TransportDiagnostics, broadcast::Receiver<InboundEvent>) {
         let supervisor = self.inner.supervisor.lock().unwrap();
         let _active = self.inner.active.lock().unwrap();
         let mut diag = self.inner.diag.lock().unwrap().clone();
         diag.recovery_suspended = supervisor.is_suspended();
-        let rx = self.inner.tx.subscribe();
-        (diag, rx)
+        (diag, self.inner.tx.subscribe())
     }
 
-    async fn interrupt_data_channel(&self) {
-        self.interrupt_inner(None).await;
-    }
+    async fn interrupt_data_channel(&self) { self.interrupt_inner(None).await; }
 
     async fn interrupt_data_channel_if_generation(&self, expected_gen: u64) {
         self.interrupt_inner(Some(expected_gen)).await;
     }
 
     async fn retire_active_for_lag(&self) -> Option<u64> {
-        let active_gen = self
-            .inner
-            .active
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|a| a.generation)?;
+        let active_gen = self.inner.active.lock().unwrap().as_ref().map(|a| a.generation)?;
         self.interrupt_inner(Some(active_gen)).await;
         Some(active_gen)
     }
 
-    fn begin_shutdown(&self) {
-        self.inner.begin_shutdown();
+    fn begin_shutdown_admission(&self) { self.inner.begin_shutdown_admission(); }
+
+    async fn finish_shutdown(&self, deadline: tokio::time::Instant) {
+        self.inner.finish_shutdown(deadline).await;
     }
 
     async fn suspend_recovery(&self) {
@@ -560,27 +517,51 @@ impl GlassesTransport for BleTransport {
         self.inner.cancel.notify_waiters();
     }
 
-    fn diagnostics(&self) -> TransportDiagnostics {
-        self.inner.snapshot()
-    }
+    fn diagnostics(&self) -> TransportDiagnostics { self.inner.snapshot() }
 }
 
 impl BleTransport {
+    async fn write_on_active(
+        &self, expected_gen: Option<u64>, frame: &[u8], check: Option<PreWriteCheck>,
+    ) -> Result<(), BridgeError> {
+        let picked = self.inner.active.lock().unwrap().as_ref()
+            .map(|a| (a.generation, a.sink.clone(), a.sink.is_poisoned()));
+        let (generation, sink) = match picked {
+            Some((gen, _, true)) => {
+                self.inner.trigger_async_retire(gen, "BLE link poisoned".into());
+                return Err(BridgeError::service_unavailable("BLE link is poisoned"));
+            }
+            Some((gen, sink, false)) if expected_gen.is_none_or(|e| e == gen) => (gen, sink),
+            _ => {
+                let msg = if expected_gen.is_some() {
+                    "BLE data channel generation changed or is not ready"
+                } else {
+                    "BLE data channel is not ready"
+                };
+                return Err(BridgeError::service_unavailable(msg));
+            }
+        };
+        let _guard = RetireIfPoisonedOnDrop { inner: &self.inner, generation, sink: &sink };
+        let res = match check {
+            Some(pre) => sink.write_frame_checked(frame, pre).await,
+            None => sink.write_frame(frame).await,
+        };
+        if let Err(ref err) = res {
+            if sink.is_poisoned() {
+                self.inner.trigger_async_retire(generation, format!("BLE write failed: {}", err.message));
+            }
+        }
+        res
+    }
+
     async fn interrupt_inner(&self, expected_gen: Option<u64>) {
-        match self.inner.retire_active_link(
-            expected_gen,
-            "Data channel interrupted for recovery",
-            true,
-        ) {
+        match self.inner.retire_active_link(expected_gen, "Data channel interrupted for recovery", true) {
             Some(mut done_rx) => {
-                let deadline =
-                    tokio::time::Instant::now() + self.inner.retirement_wait_timeout;
+                if self.inner.is_shutting_down() { return; }
+                let deadline = tokio::time::Instant::now() + self.inner.retirement_wait_timeout;
                 let _ = tokio::time::timeout_at(deadline, done_rx.wait_for(|&d| d)).await;
             }
-            None if expected_gen.is_none()
-                && !self.inner.is_suspended()
-                && !self.inner.is_shutting_down() =>
-            {
+            None if expected_gen.is_none() && !self.inner.is_suspended() && !self.inner.is_shutting_down() => {
                 self.inner.spawn_recovery();
             }
             None => {}

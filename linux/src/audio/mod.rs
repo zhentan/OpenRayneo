@@ -552,6 +552,14 @@ impl AudioEngine for PipeWireAudioEngine {
         self.publisher.snapshot()
     }
 
+    fn backend_failed_notify(&self) -> Option<Arc<Notify>> {
+        Some(self.backend_failed.clone())
+    }
+
+    fn is_backend_down(&self) -> bool {
+        self.backend_error().is_some()
+    }
+
     fn begin_shutdown(&self) {
         self.shutdown_cancel.store(true, Ordering::SeqCst);
         if let RespawnState::Live(out) = &*self.output.lock().expect("audio output lock") {

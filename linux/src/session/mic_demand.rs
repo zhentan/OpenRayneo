@@ -19,6 +19,10 @@ pub const PEER_RECONCILE_GRACE: Duration = Duration::from_millis(300);
 pub const DEMAND_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 /// Per-operation write deadline inside `wire_op_lock` holders.
 pub const WIRE_WRITE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Monotonic admission deadline while waiting for `wire_op_lock` on HTTP stop endpoints.
+pub const STOP_ADMISSION_TIMEOUT: Duration = Duration::from_secs(12);
+/// Retry interval for background PipeWire node recovery while backend is down.
+pub const AUDIO_RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Total graceful shutdown deadline budget (`<= 6 s`).
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(6);
 
@@ -65,9 +69,16 @@ impl StartOrigin {
     }
 }
 
-/// Reason a virtual-mic session is being stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StopReason { ExplicitHttp, DurationExpiry, DemandGrace, DemandOff, Replacement, Shutdown }
+pub(super) struct GraceCheck {
+    pub(super) owner_id: Option<u64>, pub(super) grace_gen: u64, pub(super) config_rev: u64,
+    pub(super) epoch: u64, pub(super) zero_crossings: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StopReason {
+    ExplicitHttp, DurationExpiry, DemandGrace(GraceCheck), DemandOff, Replacement, Shutdown,
+}
 
 /// Authoritative settlement outcome for a single `VirtualMic` reservation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -352,18 +363,40 @@ impl SessionCoordinator {
 
     async fn run_mic_demand_loop(self: &Arc<Self>) {
         let mut consumer_rx = self.audio.subscribe_consumers();
+        let backend_failed = self.audio.backend_failed_notify();
+        let mut audio_retry_at: Option<Instant> = None;
         if let Some(rx) = consumer_rx.as_mut() { let _ = *rx.borrow_and_update(); }
         loop {
+            if self.lock().shutting_down { return; }
+            if self.audio.is_backend_down() {
+                if audio_retry_at.is_none_or(|t| Instant::now() >= t) {
+                    match self.audio.prepare_output().await {
+                        Ok(()) => { audio_retry_at = None; continue; }
+                        Err(err) => {
+                            tracing::warn!("idle PipeWire backend recovery failed: {err}");
+                            audio_retry_at = Some(Instant::now() + self.audio_recovery_retry_delay);
+                        }
+                    }
+                }
+            } else { audio_retry_at = None; }
             let snap = read_consumer_snap(&mut consumer_rx, self.audio.as_ref());
             match self.plan_demand_step(snap, Instant::now()) {
                 DemandStep::Exit => return,
-                DemandStep::Wait(until) => wait_demand_event(&self.demand_notify, &mut consumer_rx, until).await,
+                DemandStep::Wait(until) => {
+                    let eff = match (until, audio_retry_at) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
+                    let watch_fail = audio_retry_at.is_none().then_some(backend_failed.as_deref()).flatten();
+                    wait_demand_event(&self.demand_notify, &mut consumer_rx, watch_fail, self.audio.as_ref(), eff).await;
+                }
                 DemandStep::CancelDemandOff { sid, res_id, own_rev } => {
                     let _ = self.stop_virtual_mic_targeted(&sid, res_id, own_rev, true, StopReason::DemandOff).await;
                 }
                 DemandStep::GraceStop(g) => {
                     if self.wait_grace_window(&g, &mut consumer_rx).await {
-                        let _ = self.stop_virtual_mic_targeted(&g.sid, g.res_id, g.own_rev, true, StopReason::DemandGrace).await;
+                        let check = GraceCheck {
+                            owner_id: g.owner_id, grace_gen: g.grace_gen, config_rev: g.config_rev,
+                            epoch: g.epoch, zero_crossings: g.zero_crossings,
+                        };
+                        let _ = self.stop_virtual_mic_targeted(&g.sid, g.res_id, g.own_rev, true, StopReason::DemandGrace(check)).await;
                     }
                 }
                 DemandStep::Start { origin, debounce } => {
@@ -412,7 +445,7 @@ impl SessionCoordinator {
             };
             if !valid { return false; }
             if Instant::now() >= deadline { return true; }
-            wait_demand_event(&self.demand_notify, consumer_rx, Some(deadline)).await;
+            wait_demand_event(&self.demand_notify, consumer_rx, None, self.audio.as_ref(), Some(deadline)).await;
         }
     }
 
@@ -431,7 +464,7 @@ impl SessionCoordinator {
             };
             if !valid { return false; }
             if Instant::now() >= deadline { return true; }
-            wait_demand_event(&self.demand_notify, consumer_rx, Some(deadline)).await;
+            wait_demand_event(&self.demand_notify, consumer_rx, None, self.audio.as_ref(), Some(deadline)).await;
         }
     }
 
@@ -516,6 +549,8 @@ fn read_consumer_snap(
 async fn wait_demand_event(
     notify: &tokio::sync::Notify,
     consumer_rx: &mut Option<tokio::sync::watch::Receiver<ConsumerSnapshot>>,
+    backend_failed: Option<&tokio::sync::Notify>,
+    audio: &dyn crate::types::AudioEngine,
     until: Option<Instant>,
 ) {
     let timer = async {
@@ -530,9 +565,17 @@ async fn wait_demand_event(
             None => std::future::pending::<()>().await,
         }
     };
+    let backend_fail = async {
+        let Some(nf) = backend_failed else { std::future::pending::<()>().await; return; };
+        let fut = nf.notified();
+        tokio::pin!(fut);
+        fut.as_mut().enable();
+        if !audio.is_backend_down() { fut.await; }
+    };
     tokio::select! {
         _ = notify.notified() => {}
         _ = consumer_change => {}
+        _ = backend_fail => {}
         _ = timer => {}
     }
 }

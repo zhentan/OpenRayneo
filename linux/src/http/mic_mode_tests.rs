@@ -165,7 +165,15 @@ async fn mode_get_post_exact_8_keys_and_strict_raw_entity_validation() {
         assert_eq!(post_raw_body(addr, target, b"").await.0, 400, "empty {target}");
     }
 
+    // #28: Zero-byte query-free POST /v1/virtual-mic/mode MUST return 400 (with or without Content-Length).
+    assert_eq!(post_raw_body(addr, "/v1/virtual-mic/mode", b"").await.0, 400, "zero-byte Content-Length: 0");
+    let no_cl = format!(
+        "POST /v1/virtual-mic/mode HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+    );
+    assert_eq!(send_raw(addr, no_cl.as_bytes()).await.0, 400, "zero-byte without Content-Length");
+
     let bad_bodies: &[&[u8]] = &[
+        b"",
         b"   ",
         b"[]",
         b"null",
@@ -315,4 +323,84 @@ async fn oversized_language_413_is_pre_destructive_and_no_target_stop_preserves_
     assert_eq!(post_raw_body(addr, "/v1/prompts/start", &body).await.0, 413);
     assert_eq!(c.native_snapshot()["wakeID"], json!(wake_id));
     assert!(t.frames().is_empty());
+}
+
+#[tokio::test]
+async fn stop_endpoints_return_504_on_exit_timeout_and_on_admission_timeout_without_mutation() {
+    use crate::session::MicModePatch;
+    use crate::types::DemandMode;
+
+    let t = TestTransport::new(true);
+    let a = TestAudio::new();
+    let c = Arc::new(
+        SessionCoordinator::new(t.clone(), a.clone(), Duration::from_millis(1500))
+            .with_wire_write_timeout(Duration::from_millis(50))
+            .with_stop_admission_timeout(Duration::from_millis(60)),
+    );
+    let inbound_loop = c.spawn_inbound_loop();
+    let server = bind_and_serve("127.0.0.1:0".parse().unwrap(), c.clone(), TOKEN.into())
+        .await
+        .unwrap();
+    let addr = server.addr;
+
+    // #27: Pre-admission wire_op_lock timeout -> 504 with ZERO mutation (On stays On, no suppression, VM untouched).
+    a.set_consumers(1);
+    c.set_mic_mode(MicModePatch { demand_mode: Some(DemandMode::On), ..Default::default() }).await;
+    let start_task = tokio::spawn(async move { post_raw_body(addr, "/v1/virtual-mic/start", b"{}").await });
+    let sid = t.wait_frame(PR, 1).await.json.unwrap()["sid"].as_str().unwrap().to_string();
+    let _ = t.tx.send(inbound(PR, 2, Some(json!({"sid": sid, "code": 1})), None));
+    assert_eq!(start_task.await.unwrap().0, 200);
+    t.clear();
+
+    let wire_guard = c.hold_wire_ops().await;
+    for path in ["/v1/virtual-mic/stop", "/v1/prompts/stop"] {
+        let (st, body) = post_raw_body(addr, path, b"{}").await;
+        assert_eq!(st, 504, "{path} must return 504 on admission timeout");
+        assert!(body["error"].is_string());
+    }
+    assert_eq!(c.mic_mode_status()["demandMode"], "on", "pre-admission 504 must NOT downgrade On->Auto");
+    assert_eq!(c.virtual_mic_status()["running"], json!(true), "pre-admission 504 must NOT stop VM");
+    assert!(t.frames().is_empty());
+    drop(wire_guard);
+
+    // #26: Remote 0x17 type=3 exit write timeout -> HTTP 504 WITH exact 14-key frozen stopped body!
+    let gate = t.gate_protocol(PR);
+    let (st, body) = post_raw_body(addr, "/v1/virtual-mic/stop", b"{}").await;
+    assert_eq!(st, 504, "remote exit timeout must return HTTP 504, not 200");
+    assert_eq!(keys(&body), expected_set(POST_VM_KEYS));
+    assert_eq!(body["running"], json!(false));
+    assert!(body["error"].is_string());
+    t.clear_gate();
+    gate.add_permits(4);
+
+    // Idempotent second stop while already idle returns HTTP 200.
+    let (st, idle_body) = post_raw_body(addr, "/v1/virtual-mic/stop", b"{}").await;
+    assert_eq!((st, idle_body["running"].clone()), (200, json!(false)));
+
+    // Same 504 on /v1/prompts/stop when remote exit times out.
+    t.clear();
+    let p_task = tokio::spawn(async move {
+        post_raw_body(addr, "/v1/prompts/start", br#"{"microphone_enabled":true}"#).await
+    });
+    let psid = t.wait_frame(PR, 1).await.json.unwrap()["sid"].as_str().unwrap().to_string();
+    let _ = t.tx.send(inbound(PR, 2, Some(json!({"sid": psid, "code": 1})), None));
+    assert_eq!(p_task.await.unwrap().0, 200);
+    let gate2 = t.gate_protocol(PR);
+    let (st, pbody) = post_raw_body(addr, "/v1/prompts/stop", b"{}").await;
+    assert_eq!(st, 504, "/v1/prompts/stop remote exit timeout must return 504");
+    assert_eq!(keys(&pbody), expected_set(POST_VM_KEYS));
+    assert_eq!(pbody["running"], json!(false));
+    t.clear_gate();
+    gate2.add_permits(4);
+
+    // Stopping while BLE is already disconnected (503) preserves idempotent HTTP 200!
+    t.clear();
+    let s3 = tokio::spawn(async move { post_raw_body(addr, "/v1/virtual-mic/start", b"{}").await });
+    let sid3 = t.wait_frame(PR, 1).await.json.unwrap()["sid"].as_str().unwrap().to_string();
+    let _ = t.tx.send(inbound(PR, 2, Some(json!({"sid": sid3, "code": 1})), None));
+    assert_eq!(s3.await.unwrap().0, 200);
+    t.set_ready(false);
+    let (st, disc_body) = post_raw_body(addr, "/v1/virtual-mic/stop", b"{}").await;
+    assert_eq!((st, disc_body["running"].clone()), (200, json!(false)));
+    inbound_loop.abort();
 }

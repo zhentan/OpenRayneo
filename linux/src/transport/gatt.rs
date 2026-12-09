@@ -39,6 +39,35 @@ async fn retire_bounded(
     let _ = tokio::time::timeout_at(caller_deadline, done.wait_for(|&d| d)).await;
 }
 
+/// Ensures EVERY post-acquisition error path (PairInfo, device events, StartNotify,
+/// handshake) schedules provisional `DeviceRetirement` before returning `Err`.
+async fn run_post_gatt_guarded<T, F, Fut>(
+    probe: Arc<dyn DisconnectProbe>,
+    retire_provisional: &(dyn Fn(DeviceRetirement) -> watch::Receiver<bool> + Send + Sync),
+    caller_deadline: tokio::time::Instant,
+    f: F,
+) -> Result<T, BridgeError>
+where
+    F: FnOnce(Arc<std::sync::Mutex<Option<Arc<dyn FrameSink>>>>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, BridgeError>>,
+{
+    let link_slot: Arc<std::sync::Mutex<Option<Arc<dyn FrameSink>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    match f(link_slot.clone()).await {
+        Ok(val) => Ok(val),
+        Err(err) => {
+            let sink = link_slot.lock().unwrap().take();
+            retire_bounded(
+                retire_provisional,
+                caller_deadline,
+                DeviceRetirement::for_provisional(sink, Some(probe), None),
+            )
+            .await;
+            Err(err)
+        }
+    }
+}
+
 /// RayNeo manufacturer company IDs seen in advertisements.
 pub const RAYNEO_COMPANY_IDS: [u16; 2] = [0x5716, 0x1657];
 /// ATT MTU assumed when BlueZ does not report one (`240B` chunks).
@@ -87,43 +116,21 @@ async fn is_rayneo(device: &Device, mac_filter: Option<&str>) -> bool {
         return device.address().to_string().eq_ignore_ascii_case(mac);
     }
     let name = device.name().await.ok().flatten().unwrap_or_default();
-    let has_service = device
-        .uuids()
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|u| u.contains(&uuid(BLE_SERVICE_UUID)));
-    let has_mfg = device
-        .manufacturer_data()
-        .await
-        .ok()
-        .flatten()
+    let has_service = device.uuids().await.ok().flatten().is_some_and(|u| u.contains(&uuid(BLE_SERVICE_UUID)));
+    let has_mfg = device.manufacturer_data().await.ok().flatten()
         .is_some_and(|m| RAYNEO_COMPANY_IDS.iter().any(|id| m.contains_key(id)));
     name.to_ascii_lowercase().contains("rayneo io") || has_service || has_mfg
 }
 
-pub(crate) async fn locate_device(
-    adapter: &bluer::Adapter,
-    config: &BleTransportConfig,
-) -> Result<Device, BridgeError> {
+pub(crate) async fn locate_device(adapter: &bluer::Adapter, config: &BleTransportConfig) -> Result<Device, BridgeError> {
     let mac_filter = config.mac_filter.as_deref().map(str::trim);
     if let Some(mac) = mac_filter {
-        let addr: Address = mac
-            .parse()
-            .map_err(|_| BridgeError::bad_request(format!("Invalid --mac {mac}")))?;
-        if adapter
-            .device_addresses()
-            .await
-            .map_err(bt_err("BlueZ device list"))?
-            .contains(&addr)
-        {
+        let addr: Address = mac.parse().map_err(|_| BridgeError::bad_request(format!("Invalid --mac {mac}")))?;
+        if adapter.device_addresses().await.map_err(bt_err("BlueZ device list"))?.contains(&addr) {
             return adapter.device(addr).map_err(bt_err("BlueZ device"));
         }
     }
-    let events = adapter
-        .discover_devices_with_changes()
-        .await
-        .map_err(bt_err("BLE scan failed"))?;
+    let events = adapter.discover_devices_with_changes().await.map_err(bt_err("BLE scan failed"))?;
     tokio::pin!(events);
     let scan = async {
         while let Some(event) = events.next().await {
@@ -230,7 +237,17 @@ pub(crate) async fn ensure_gatt(
             retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), Some((kick_cancel, kick_done_rx)))).await;
             return Err(BridgeError::service_unavailable("Recovery suspended"));
         }
-        res = &mut kick_handle => res.map_err(|err| BridgeError::internal(format!("LE kick task failed: {err}")))??,
+        res = &mut kick_handle => match res {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(err)) => {
+                retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
+                return Err(err);
+            }
+            Err(err) => {
+                retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
+                return Err(BridgeError::internal(format!("LE kick task failed: {err}")));
+            }
+        },
     };
     tracing::info!(?outcome, %local, "LE L2CAP ATT kick done; waiting for ServicesResolved");
     phase("resolvingServices");
@@ -457,104 +474,66 @@ pub(crate) async fn establish(
     )
     .await?;
 
-    phase("readingPairInfo");
-    let raw_pair = match chars.pair_info.read().await.map_err(bt_err("PairInfo read failed")) {
-        Ok(b) => b,
-        Err(err) => {
-            retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
-            return Err(err);
-        }
-    };
-    let info = match PairInfo::parse(&raw_pair) {
-        Ok(info) => info,
-        Err(err) => {
-            retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
-            return Err(err);
-        }
-    };
-    let (local_device_id, identity_source) = if info.has_bound_device_id() {
-        (info.bound_device_id, "deviceBoundIdentity".to_string())
-    } else {
-        (
-            local_addr.0,
-            format!("hostBluetoothAddress({})", adapter.name()),
-        )
-    };
-    let chunk_size = chunk_size_from_bluer_mtu(chars.send.mtu().await);
-    let link = Arc::new(GattLink::new(device.clone(), chars.send, chunk_size));
-    let ble = BleDiagnostics {
-        phase: "authenticating".into(),
-        ready: false,
-        ble_address: Some(device.address().to_string()),
-        classic_address: Some(info.classic_mac_string()),
-        identity_source: Some(identity_source),
-        reported_bond_state: Some(info.bond_state),
-        last_sent_pair_value: Some(pair_value),
-        write_chunk_size: chunk_size,
-        last_received_pairing_command: None,
-        last_error: None,
-    };
-    let mut processor = BleProtocolProcessor::new(BleAuthContext {
-        local_device_id,
-        classic_mac: info.classic_mac,
-        hostname: local_hostname(),
-        platform_tag: config.platform_tag,
-        vendor: config.vendor.clone(),
-        pair_value,
-    });
+    let probe: Arc<dyn DisconnectProbe> = Arc::new(device.clone());
+    run_post_gatt_guarded(probe.clone(), retire_provisional, caller_deadline, |link_slot| async move {
+        phase("readingPairInfo");
+        let raw_pair = chars.pair_info.read().await.map_err(bt_err("PairInfo read failed"))?;
+        let info = PairInfo::parse(&raw_pair)?;
+        let (local_device_id, identity_source) = if info.has_bound_device_id() {
+            (info.bound_device_id, "deviceBoundIdentity".to_string())
+        } else {
+            (local_addr.0, format!("hostBluetoothAddress({})", adapter.name()))
+        };
+        let chunk_size = chunk_size_from_bluer_mtu(chars.send.mtu().await);
+        let link = Arc::new(GattLink::new(device.clone(), chars.send, chunk_size));
+        *link_slot.lock().unwrap() = Some(link.clone());
+        let mut ble = BleDiagnostics {
+            phase: "authenticating".into(), ready: false,
+            ble_address: Some(device.address().to_string()),
+            classic_address: Some(info.classic_mac_string()),
+            identity_source: Some(identity_source),
+            reported_bond_state: Some(info.bond_state),
+            last_sent_pair_value: Some(pair_value),
+            write_chunk_size: chunk_size,
+            last_received_pairing_command: None, last_error: None,
+        };
+        let mut processor = BleProtocolProcessor::new(BleAuthContext {
+            local_device_id, classic_mac: info.classic_mac, hostname: local_hostname(),
+            platform_tag: config.platform_tag, vendor: config.vendor.clone(), pair_value,
+        });
 
-    phase("authenticating");
-    let link_down = device_down_stream(
-        device
-            .events()
-            .await
-            .map_err(bt_err("BlueZ device events"))?,
-    );
-    let mut notify: ByteStream = Box::pin(
-        chars
-            .recv
-            .notify()
-            .await
-            .map_err(bt_err("StartNotify failed"))?,
-    );
-    let mut early_inbound = Vec::new();
-    let handshake = async {
-        link.write_frame(&processor.start_auth(rand::random())?)
-            .await?;
-        while let Some(chunk) = notify.next().await {
-            let out = processor.feed(&chunk);
-            for frame in &out.writes {
-                link.write_frame(frame).await?;
+        phase("authenticating");
+        let link_down = device_down_stream(device.events().await.map_err(bt_err("BlueZ device events"))?);
+        let mut notify: ByteStream = Box::pin(chars.recv.notify().await.map_err(bt_err("StartNotify failed"))?);
+        let mut early_inbound = Vec::new();
+        let handshake = async {
+            link.write_frame(&processor.start_auth(rand::random())?).await?;
+            while let Some(chunk) = notify.next().await {
+                let out = processor.feed(&chunk);
+                for frame in &out.writes { link.write_frame(frame).await?; }
+                early_inbound.extend(out.inbound);
+                if let Some(verdict) = out.auth { return verdict; }
             }
-            early_inbound.extend(out.inbound);
-            if let Some(verdict) = out.auth {
-                return verdict;
-            }
+            Err(BridgeError::service_unavailable("BLE notify stream closed during authentication"))
+        };
+        let timeout = Duration::from_secs(config.connect_timeout_secs);
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(abort) => return Err(BridgeError::service_unavailable("Recovery suspended")),
+            res = tokio::time::timeout(timeout, handshake) => match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Err(BridgeError::gateway_timeout(format!(
+                    "Timed out after {}s waiting for cmd=17/cmd=25 auth response",
+                    config.connect_timeout_secs
+                ))),
+            },
         }
-        Err(BridgeError::service_unavailable(
-            "BLE notify stream closed during authentication",
-        ))
-    };
-    let timeout = Duration::from_secs(config.connect_timeout_secs);
-    let result = tokio::select! {
-        biased;
-        _ = wait_cancelled(abort) => Err(BridgeError::service_unavailable("Recovery suspended")),
-        res = tokio::time::timeout(timeout, handshake) => match res {
-            Ok(result) => result,
-            Err(_) => Err(BridgeError::gateway_timeout(format!(
-                "Timed out after {}s waiting for cmd=17/cmd=25 auth response",
-                config.connect_timeout_secs
-            ))),
-        },
-    };
-    if let Err(err) = result {
-        retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(Some(link), Some(Arc::new(device)), None)).await;
-        return Err(err);
-    }
-    let mut ble = ble;
-    ble.last_received_pairing_command = processor.last_pairing_command();
-    ble.phase = "authenticated".into();
-    Ok(Established { link, probe: Some(Arc::new(device)), processor, notify, link_down, early_inbound, ble })
+        ble.last_received_pairing_command = processor.last_pairing_command();
+        ble.phase = "authenticated".into();
+        Ok(Established { link, probe: Some(probe), processor, notify, link_down, early_inbound, ble })
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -578,5 +557,29 @@ mod tests {
         let missing = bluer::Error { kind: bluer::ErrorKind::NotFound, message: "MTU".into() };
         assert_eq!(chunk_size_from_bluer_mtu(Err(missing)), 240);
         assert_eq!(chunk_frame(&vec![0u8; 514], chunk_size_from_bluer_mtu(Ok(512))).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn post_gatt_errors_always_trigger_provisional_retirement() {
+        use std::sync::atomic::AtomicU32;
+        struct CountProbe(AtomicU32);
+        #[async_trait]
+        impl DisconnectProbe for CountProbe {
+            async fn disconnect_and_check(&self) -> Result<bool, bluer::Error> {
+                self.0.fetch_add(1, Ordering::SeqCst); Ok(false)
+            }
+        }
+        let probe = Arc::new(CountProbe(AtomicU32::new(0)));
+        let retire = |r: DeviceRetirement| {
+            let (tx, rx) = watch::channel(false);
+            tokio::spawn(async move { r.release().await; let _ = tx.send(true); });
+            rx
+        };
+        let dl = tokio::time::Instant::now() + Duration::from_secs(1);
+        let err = run_post_gatt_guarded::<(), _, _>(probe.clone(), &retire, dl, |slot| async move {
+            *slot.lock().unwrap() = Some(Arc::new(crate::transport::tests::RecordingSink::default()));
+            Err(BridgeError::service_unavailable("StartNotify failed"))
+        }).await.unwrap_err();
+        assert_eq!((err.status, probe.0.load(Ordering::SeqCst)), (503, 1));
     }
 }

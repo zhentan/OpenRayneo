@@ -10,7 +10,7 @@ use super::coordinator::SessionCoordinator;
 use super::mic_demand::{check_submit_pre_audio, PeerState, StartOrigin, StopReason, VmOutcome};
 use super::{stopped_vm_json_from_devices, AcceptResult, Inner, SessionState, VirtualMicData};
 use crate::protocol::messages::build_prompt_start_frame;
-use crate::types::{next_receive_order, AudioMode, BridgeError, ConsumerSnapshot};
+use crate::types::{next_receive_order, AudioMode, BridgeError, ConsumerSnapshot, DemandMode};
 use serde_json::Value;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -444,23 +444,49 @@ impl SessionCoordinator {
         &self, inner: &mut Inner, sid: &str, res_id: u64, owner_id: Option<u64>, send_err: Option<BridgeError>,
     ) {
         if let Some(owner) = owner_id { self.release_audio(inner, owner); }
-        if inner.state == SessionState::Stopping
-            && inner.vm.sid.as_deref() == Some(sid)
-            && inner.vm.reservation_id == res_id
-        {
+        if inner.state == SessionState::Stopping && inner.vm.sid.as_deref() == Some(sid) && inner.vm.reservation_id == res_id {
+            let http_status = if send_err.as_ref().is_some_and(|e| e.status == 504) { 504 } else { 200 };
             if let Some(err) = send_err { inner.vm.error = Some(err.message); }
             if inner.vm.wire_submitted { inner.had_prior_0x17_on_generation = true; }
-            inner.finalize_vm_idle(self.audio.status(), &self.audio.devices());
+            inner.finalize_vm_idle_with_code(self.audio.status(), &self.audio.devices(), http_status);
         }
     }
 
-    /// Idempotent explicit HTTP `0x17` stop (`POST /v1/virtual-mic/stop` & `/v1/prompts/stop`).
+    async fn lock_wire_for_http_stop(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, BridgeError> {
+        let deadline = tokio::time::Instant::now() + self.stop_admission_timeout;
+        tokio::time::timeout_at(deadline, self.wire_op_lock.lock())
+            .await
+            .map_err(|_| BridgeError::gateway_timeout("timed out waiting for stop admission"))
+    }
+
+    /// Bounded explicit HTTP `0x17` stop (`POST /v1/virtual-mic/stop`).
+    pub async fn stop_virtual_mic_http(&self) -> Result<(u16, Value), BridgeError> {
+        let _wire_guard = self.lock_wire_for_http_stop().await?;
+        Ok(self.stop_virtual_mic_locked(StopFilter::default(), StopReason::ExplicitHttp).await)
+    }
+
+    /// Bounded explicit HTTP prompt/virtual-mic stop (`POST /v1/prompts/stop`).
+    pub async fn stop_prompts_http(&self) -> Result<(u16, Value), BridgeError> {
+        let _wire_guard = self.lock_wire_for_http_stop().await?;
+        let (alert_closed, alert_err) = self.close_prompt_alert_locked(None, None, false).await;
+        let (mut status, mut body) =
+            self.stop_virtual_mic_locked(StopFilter::default(), StopReason::ExplicitHttp).await;
+        if alert_closed {
+            if let Some(err) = alert_err.filter(|e| e.status == 504) {
+                status = 504;
+                if body["error"].is_null() { body["error"] = serde_json::json!(err.message); }
+            }
+        }
+        Ok((status, body))
+    }
+
+    /// Idempotent explicit `0x17` stop helper returning the JSON body.
     pub async fn stop_virtual_mic(&self) -> Value {
-        self.stop_virtual_mic_with_reason(StopReason::ExplicitHttp).await
+        self.stop_virtual_mic_http().await.map_or_else(|e| serde_json::json!({ "error": e.message }), |(_, b)| b)
     }
 
     pub(super) async fn stop_virtual_mic_with_reason(&self, reason: StopReason) -> Value {
-        self.stop_virtual_mic_inner(StopFilter::default(), reason).await
+        self.stop_virtual_mic_inner(StopFilter::default(), reason).await.1
     }
 
     pub(super) async fn stop_virtual_mic_targeted(
@@ -470,11 +496,15 @@ impl SessionCoordinator {
             sid: Some(sid), res_id: Some(res_id), owner: None,
             own_rev: Some(ownership_rev), demand_only, from_timer: false,
         };
-        self.stop_virtual_mic_inner(filter, reason).await
+        self.stop_virtual_mic_inner(filter, reason).await.1
     }
 
-    async fn stop_virtual_mic_inner(&self, f: StopFilter<'_>, reason: StopReason) -> Value {
+    async fn stop_virtual_mic_inner(&self, f: StopFilter<'_>, reason: StopReason) -> (u16, Value) {
         let _wire_guard = self.wire_op_lock.lock().await;
+        self.stop_virtual_mic_locked(f, reason).await
+    }
+
+    async fn stop_virtual_mic_locked(&self, f: StopFilter<'_>, reason: StopReason) -> (u16, Value) {
         let snap = self.audio.consumer_snapshot();
         let (stop_target, result_slot, fallback_json) = {
             let mut inner = self.lock();
@@ -482,9 +512,20 @@ impl SessionCoordinator {
                 inner.apply_user_dismissal_downgrade(snap);
                 if inner.replacement_token.is_some() { inner.replacement_cancelled = true; }
             }
+            let reason_ok = match reason {
+                StopReason::DemandGrace(gc) => {
+                    !inner.shutting_down && inner.mic_config.demand_mode == DemandMode::Auto
+                        && inner.config_rev == gc.config_rev && inner.grace_gen == gc.grace_gen
+                        && inner.vm.audio_owner_id == gc.owner_id && inner.vm.demand_owned
+                        && snap.count == 0 && snap.epoch == gc.epoch && snap.zero_crossings == gc.zero_crossings
+                }
+                StopReason::DemandOff => inner.mic_config.demand_mode == DemandMode::Off,
+                _ => true,
+            };
             match inner.state.clone() {
                 SessionState::VirtualMic(sid)
-                    if f.sid.is_none_or(|e| e == sid)
+                    if reason_ok
+                        && f.sid.is_none_or(|e| e == sid)
                         && f.res_id.is_none_or(|r| inner.vm.reservation_id == r)
                         && f.owner.is_none_or(|o| inner.session_audio == Some(o))
                         && f.own_rev.is_none_or(|rev| inner.vm.ownership_rev == rev)
@@ -514,15 +555,26 @@ impl SessionCoordinator {
                 }
             }
         };
+        let mut exit_timeout_msg = None;
         if let Some((sid, res_id, owner_id, conn_gen)) = stop_target {
             let send_err = self.send_prompt_exit_for_gen(conn_gen, &sid).await.err();
+            if let Some(err) = send_err.as_ref().filter(|e| e.status == 504) {
+                exit_timeout_msg = Some(err.message.clone());
+            }
             self.finish_virtual_mic_stop(&mut self.lock(), &sid, res_id, owner_id, send_err);
         }
         self.demand_notify.notify_one();
         if let Some(slot) = result_slot {
-            if let Some(frozen) = slot.lock().expect("vm stop slot lock").clone() { return frozen; }
+            let mut guard = slot.lock().expect("vm stop slot lock");
+            if let Some((ref mut status, ref mut frozen)) = *guard {
+                if let Some(msg) = exit_timeout_msg {
+                    *status = 504;
+                    if frozen["error"].is_null() { frozen["error"] = serde_json::json!(msg); }
+                }
+                return (*status, frozen.clone());
+            }
         }
-        fallback_json.unwrap_or_else(|| stopped_vm_json_from_devices(&self.audio.devices()))
+        (200, fallback_json.unwrap_or_else(|| stopped_vm_json_from_devices(&self.audio.devices())))
     }
 
     /// Exact 18-key `GET /v1/virtual-mic` snapshot.

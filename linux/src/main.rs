@@ -8,7 +8,7 @@ use clap::Parser;
 use openrayneo_linux::audio::PipeWireAudioEngine;
 use openrayneo_linux::http::auth::load_or_create_token;
 use openrayneo_linux::http::server::bind_and_serve;
-use openrayneo_linux::session::SessionCoordinator;
+use openrayneo_linux::session::{SessionCoordinator, SHUTDOWN_BUDGET};
 use openrayneo_linux::transport::BleTransport;
 use openrayneo_linux::types::{
     AudioEngine, BleTransportConfig, BridgeError, DemandMode, GlassesTransport, MicModeConfig,
@@ -115,8 +115,10 @@ async fn run(cli: Cli) -> Result<(), BridgeError> {
         Err(err) => return Err(err),
     };
     if *shutdown_rx.borrow() {
-        transport.begin_shutdown();
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
+        transport.begin_shutdown_admission();
         audio.begin_shutdown();
+        transport.finish_shutdown(deadline).await;
         return Ok(());
     }
 
@@ -142,14 +144,21 @@ async fn run(cli: Cli) -> Result<(), BridgeError> {
 
     let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
     tracing::info!("shutting down");
-    transport.begin_shutdown();
+    let shutdown_deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
+    transport.begin_shutdown_admission();
     audio.begin_shutdown();
-    coordinator.shutdown().await;
+    coordinator.shutdown_with_deadline(shutdown_deadline).await;
+    transport.finish_shutdown(shutdown_deadline).await;
     let _ = server.shutdown.send(());
-    match tokio::time::timeout(Duration::from_secs(1), server.task).await {
-        Ok(Ok(result)) => result?,
-        Ok(Err(err)) => tracing::warn!("HTTP server task ended abnormally: {err}"),
-        Err(_) => tracing::warn!("HTTP server task timed out during shutdown"),
+    let server_budget = shutdown_deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(Duration::from_secs(1));
+    if !server_budget.is_zero() {
+        match tokio::time::timeout(server_budget, server.task).await {
+            Ok(Ok(result)) => result?,
+            Ok(Err(err)) => tracing::warn!("HTTP server task ended abnormally: {err}"),
+            Err(_) => tracing::warn!("HTTP server task timed out during shutdown"),
+        }
     }
     demand.abort();
     inbound.abort();
