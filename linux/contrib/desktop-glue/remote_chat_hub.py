@@ -239,7 +239,8 @@ class RemoteChatHub:
     def unsubscribe(self, q: queue.Queue[dict[str, Any] | None]) -> None:
         with self._lock: self._subscribers.discard(q)
     def active_reservation_ref(self) -> tuple[str | None, int]:
-        with self._lock: return (self._reservation.token, self._reservation.gen) if self._reservation is not None else (None, self._res_gen)
+        with self._lock:
+            return (None, -1) if (self._closing or ((res := self._reservation) is not None and res.kind == "control")) else ((res.token, res.gen) if res is not None else (None, self._res_gen))
     def reserve_voice_capture(self) -> tuple[str | None, str | None, str | None, int]:
         with self._lock:
             if self._closing: return None, "closing", None, self._res_gen
@@ -266,7 +267,7 @@ class RemoteChatHub:
                 res = self._alloc_reservation_locked(next_kind)
                 if next_kind == "voice": self._broadcast_state_locked(full=False)
                 return res.token
-            if expected_token is None or self._reservation.token != expected_token or self._pending_handoff is not None: return None
+            if expected_token is None or self._reservation.kind == "control" or self._reservation.token != expected_token or self._pending_handoff is not None: return None
             next_tok = f"{self._server_id}-ho-{self._res_gen + 1}-{secrets.token_hex(3)}"
             handoff = _PendingHandoff(expected_token, next_tok, next_kind, threading.Event())
             self._pending_handoff, target_thread = handoff, self._reservation.thread
@@ -349,8 +350,8 @@ class RemoteChatHub:
             turn.status, turn.error, turn.finished_at = final_status, error, float(self._now_fn())
             self._active_turn, self._state, self._turns = None, "idle", [*self._turns, turn][-MAX_HISTORY_TURNS:]
             if release_token is not None: self._release_reservation_locked(release_token, emit_idle_state=False)
-            turn_dict = turn.to_dict(); self._push_event_locked("turn_end", {"turn": turn_dict, "busy": self._reservation is not None})
-            if release_token is not None and self._reservation is None: self._broadcast_state_locked(full=False)
+            elif self._reservation is not None: self._reservation.turn_id = None
+            turn_dict = turn.to_dict(); self._push_event_locked("turn_end", {"turn": turn_dict}); self._broadcast_state_locked(full=False)
             return turn_dict
     def _run_text_turn(self, res_token: str, turn_id: str, prompt: str, cancel_ev: threading.Event) -> None:
         state_owner, reply, status, err_msg, last_act = object(), "", "done", "", [None]

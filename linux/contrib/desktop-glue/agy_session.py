@@ -520,13 +520,11 @@ class AgySession:
                 elif (act := format_tool_status(upd)) is not None:
                     epoch += 1
                     if act.step_index < 0:
-                        ak = (act.tool_name, act.is_subagent)
-                        if act.is_active:
-                            anon_seq -= 1; anon_active.setdefault(ak, []).append(anon_seq); aid = anon_seq
-                        elif anon_active.get(ak):
-                            aid = anon_active[ak].pop(0)
-                        else:
+                        ak = (_first_str(upd, ("tool_call_id", "call_id", "id")), "subagent" if act.is_subagent else act.tool_name, act.is_subagent)
+                        aid = anon_active.get(ak) if act.is_active else anon_active.pop(ak, None)
+                        if aid is None:
                             anon_seq -= 1; aid = anon_seq
+                            if act.is_active: anon_active[ak] = aid
                         act = replace(act, step_index=aid)
                     with self._proc_lock:
                         if act.is_active:

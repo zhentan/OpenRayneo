@@ -307,7 +307,7 @@ class RemoteStateTracker:
                  claim_if_live: bool = True) -> None:
         self.path, self.pid = state_file_path(env=env, explicit=path), (os.getpid() if pid is None else int(pid))
         self.owner_token = owner_token or uuid.uuid4().hex
-        self._now_fn, self._displaced, self._closed = now_fn, False, False
+        self._now_fn, self._displaced, self._closed, self._cleaned = now_fn, False, False, False
         ident = identity_fn(self.pid)
         self.boot_id, self.start_ticks = (ident[0], ident[1]) if ident is not None else ("", None)
         self._current = RemoteState(
@@ -355,14 +355,15 @@ class RemoteStateTracker:
 
     def close(self, *, timeout_s: float | None = None) -> bool:
         """Remove the state file only if this tracker still owns it."""
-        was_inactive = self._closed or self._displaced
         self._closed = True
-        if was_inactive:
+        if self._cleaned or self._displaced:
             return False
         try:
-            return clear_remote_state(self.path, pid=self.pid, owner_token=self.owner_token, timeout_s=timeout_s)
+            removed = clear_remote_state(self.path, pid=self.pid, owner_token=self.owner_token, timeout_s=timeout_s)
         except (OSError, TimeoutError):
             return False
+        self._cleaned = True
+        return removed
 
     def __enter__(self) -> RemoteStateTracker: return self
     def __exit__(self, *_exc: object) -> None: self.close()

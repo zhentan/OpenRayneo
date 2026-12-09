@@ -8,7 +8,7 @@ import argparse, errno, hmac, inspect, ipaddress, json, math, os, queue, secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Mapping
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
 from agy_session import AGY_MODES
 
 DEFAULT_UI_HOST, DEFAULT_UI_PORT, MAX_BODY_BYTES, DEFAULT_SSE_KEEPALIVE_S = "127.0.0.1", 8766, 262_144, 15.0
@@ -175,8 +175,10 @@ class _CompanionUIHandler(BaseHTTPRequestHandler):
     def _dispatch(self) -> None:
         if not self._check_authority(): return self._send_err(403, "forbidden", "invalid Host or Origin")
         if self.server.closing: return self._send_err(*_CLOSING)
-        path, has_q, _ = self.path.partition("?")
+        path, has_q, query = self.path.partition("?")
         path, has_f, _ = path.partition("#")
+        if has_q and any(k.lower() == "token" for k, _ in parse_qsl(query.split("#", 1)[0], keep_blank_values=True)):
+            return self._send_err(401, "unauthorized", "query-string token is not allowed", {"WWW-Authenticate": "Bearer"})
         if (path == "/api" or path.startswith("/api/")) and not self._check_bearer():
             return self._send_err(401, "unauthorized", "missing or invalid bearer token", {"WWW-Authenticate": "Bearer"})
         if has_q or has_f: return self._send_err(400, "invalid_request", "query parameters are not allowed")

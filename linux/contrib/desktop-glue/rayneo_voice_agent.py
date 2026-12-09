@@ -292,9 +292,9 @@ class VoiceAgent:
 
     def _post_error(
         self, wake_id: str, msg: str, query: str, cancel_event: threading.Event, suppressed: threading.Event | None = None,
-    ) -> None:
+    ) -> PostOutcome:
         cap = min(self.max_reply_chars, MAX_REPLY_CHARS)
-        self._post_reply_outcome(wake_id, clip_reply(f"Error: {msg}", cap), clip_reply(query, cap), cancel_event, suppressed=suppressed)
+        return self._post_reply_outcome(wake_id, clip_reply(f"Error: {msg}", cap), clip_reply(query, cap), cancel_event, suppressed=suppressed)
 
     def _build_prompt(self, transcript: str, history_snapshot: list[tuple[str, str]]) -> str:
         if getattr(self.responder, "manages_history", False):
@@ -412,22 +412,23 @@ class VoiceAgent:
         if should_post_cancel:
             if sink is not None: sink.finish(status="cancelled")
             post_crown_cancelled(self, wake_id, transcript, has_emitted=sender.has_emitted, suppressed=suppressed, log_fn=_log, reason="crown click"); return
-        if cancel_event.is_set():
+        def _finish_cancelled() -> None:
             if sink is not None: sink.finish(status="cancelled")
             if browser_cancel_ev is not None and browser_cancel_ev.is_set() and not suppressed.is_set() and not self._shutdown_event.is_set():
                 if sender.has_emitted:
                     post_crown_cancelled(self, wake_id, transcript, has_emitted=True, suppressed=suppressed, log_fn=_log, reason="browser cancel")
                 else: self._exit_native(wake_id)
+        if cancel_event.is_set(): _finish_cancelled(); return
+        err_msg = (str(resp_err) or type(resp_err).__name__) if resp_err is not None else ("" if (raw_answer or "").strip() else "agent returned an empty reply")
+        if err_msg:
+            if resp_err is not None: _log(f"agent failed for {wake_id}: {resp_err}")
+            if self._post_error(wake_id, err_msg, transcript, cancel_event, suppressed=suppressed) == "rejected" and cancel_event.is_set():
+                _finish_cancelled(); return
+            if sink is not None: sink.finish(status="error", error=err_msg)
             return
-        if resp_err is not None:
-            msg = str(resp_err) or type(resp_err).__name__
-            if sink is not None: sink.finish(status="error", error=msg)
-            _log(f"agent failed for {wake_id}: {resp_err}"); self._post_error(wake_id, msg, transcript, cancel_event, suppressed=suppressed); return
-        if not (raw_answer or "").strip():
-            if sink is not None: sink.finish(status="error", error="agent returned an empty reply")
-            self._post_error(wake_id, "agent returned an empty reply", transcript, cancel_event, suppressed=suppressed); return
-        if sink is not None: sink.finish(reply=raw_answer, status="done")
         answer, posted_ok = sender.send_final(raw_answer)
+        if not posted_ok and cancel_event.is_set(): _finish_cancelled(); return
+        if sink is not None: sink.finish(reply=raw_answer, status="done")
         if posted_ok:
             self.last_reply = answer; _log(f"replied ({len(answer)} chars)")
             with self._lock:

@@ -186,7 +186,7 @@
         subagents: [], busy: false, activeSource: null, activeTargetId: null, activeTurn: null, turns: [],
       };
       const turnEls = new Map();
-      let connGen = 0, activeAbort = null, reconnectTimer = null, backoffMs = 500, stickToBottom = true, sending = false;
+      let connGen = 0, activeAbort = null, reconnectTimer = null, backoffMs = 500, stickToBottom = true, sending = false, draftGen = 0;
 
       const mk = (tag, cls, text, attrs) => {
         const n = document.createElement(tag);
@@ -433,8 +433,8 @@
           const idx = app.turns.findIndex((t) => t.id === doneTurn.id);
           if (idx >= 0) app.turns[idx] = doneTurn; else app.turns.push(doneTurn);
           if (app.turns.length > MAX_TURNS) app.turns = app.turns.slice(-MAX_TURNS);
-          if (data.busy === true) { app.busy = true; app.activeTool = ""; app.subagents = []; }
-          else { clearIdle(); if (app.connected) app.state = "idle"; }
+          app.activeTool = ""; app.subagents = []; app.activeTargetId = null;
+          if (app.connected) app.state = "idle";
           renderHeader(); upsertTurnDom(doneTurn);
         } else if (eventName === "reset") {
           app.turns = []; app.activeTurn = null; app.conversationId = ""; clearIdle();
@@ -496,17 +496,17 @@
       }
       async function sendMessage() {
         if (sending || app.busy) return;
-        const content = composer.value; if (!content.trim()) return;
+        const content = composer.value, gen = draftGen; if (!content.trim()) return;
         sending = true; renderHeader();
         const res = await apiPost("/api/message", { content });
         sending = false;
-        if (res.ok) { if (composer.value === content) { composer.value = ""; syncComposerSize(); } showNotice(""); stickToBottom = true; }
+        if (res.ok) { if (draftGen === gen && composer.value === content) { composer.value = ""; syncComposerSize(); } showNotice(""); stickToBottom = true; }
         else if (res.status === 409) showNotice((res.data && res.data.message) || "Agent is busy (voice turn active). Draft kept.");
         else if (res.status !== 401) showNotice((res.data && res.data.message) || "Failed to send (" + res.status + ").");
         renderHeader();
       }
       timeline.addEventListener("scroll", () => { stickToBottom = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 48; });
-      composer.addEventListener("input", syncComposerSize);
+      composer.addEventListener("input", () => { draftGen += 1; syncComposerSize(); });
       composer.addEventListener("keydown", (e) => { if (!e.isComposing && e.keyCode !== 229 && e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!app.busy) composerForm.requestSubmit(); } });
       composerForm.addEventListener("submit", (e) => { e.preventDefault(); sendMessage(); });
       sendBtn.addEventListener("click", async () => {

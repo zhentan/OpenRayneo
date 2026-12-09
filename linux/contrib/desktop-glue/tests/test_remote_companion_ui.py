@@ -214,9 +214,7 @@ class StartupModesAndPortCollisionTests(unittest.TestCase):
         stop, ready, rc_box, logs = threading.Event(), threading.Event(), [], []
         def _t():
             with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(va, "_log", side_effect=logs.append):
-                rc_box.append(va.run_voice_agent_cli(
-                    argv, recorder_factory=lambda: (lambda _s: _PCM), transcriber_factory=lambda: (lambda _p: ""), stop_event=stop, on_ready=ready.set,
-                ))
+                rc_box.append(va.run_voice_agent_cli(argv, recorder_factory=lambda: (lambda _s: _PCM), transcriber_factory=lambda: (lambda _p: ""), stop_event=stop, on_ready=ready.set))
         t = threading.Thread(target=_t, daemon=True); t.start()
         self.assertTrue(ready.wait(5.0), f"CLI not ready: {logs}"); return t, stop, rc_box, logs
 
@@ -224,40 +222,29 @@ class StartupModesAndPortCollisionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root, ws = Path(tmp), Path(tmp) / "ws"; ws.mkdir()
             bridge = _make_voice_bridge("w-mode"); self.addCleanup(bridge.close); env = _isolated_env(root)
-            t, stop, rc_box, logs = self._run_cli(["--base-url", bridge.url, "--no-preload", "--poll-interval-s", "0.02",
-                                                   "--cwd", str(ws), "--state-file", str(root / "s1.json"), "--ui-port", "0"], env)
+            t, stop, rc_box, logs = self._run_cli(["--base-url", bridge.url, "--no-preload", "--poll-interval-s", "0.02", "--cwd", str(ws), "--state-file", str(root / "s1.json"), "--ui-port", "0"], env)
             try:
-                u = urlsplit(next(ln for ln in logs if "companion UI ready:" in ln).split("companion UI ready:", 1)[1].strip())
-                tok = unquote(u.fragment.split("=", 1)[1])
+                u = urlsplit(next(ln for ln in logs if "companion UI ready:" in ln).split("companion UI ready:", 1)[1].strip()); tok = unquote(u.fragment.split("=", 1)[1])
                 self.assertEqual(_raw_http(u.hostname, u.port, "GET", "/")[0], 200)
-                st, _, b = _raw_http(u.hostname, u.port, "GET", "/api/state", {"Authorization": f"Bearer {tok}"})
-                self.assertEqual((st, json.loads(b)["state"]), (200, "idle"))
+                st, _, b = _raw_http(u.hostname, u.port, "GET", "/api/state", {"Authorization": f"Bearer {tok}"}); self.assertEqual((st, json.loads(b)["state"]), (200, "idle"))
             finally: stop.set(); t.join(4.0)
             self.assertEqual(rc_box, [0])
-
             for extra in (["--no-ui", "--cwd", str(ws), "--state-file", str(root / "s2.json")], ["--backend", "oneshot", "--preset", "agy"]):
                 t2, stop2, rc2, logs2 = self._run_cli(["--base-url", bridge.url, "--no-preload", "--poll-interval-s", "0.02", *extra], env)
                 stop2.set(); t2.join(4.0); self.assertEqual(rc2, [0]); self.assertFalse(any("companion UI ready:" in ln for ln in logs2), extra)
-
             state_path = root / "remote.json"
             sock_a = socket.socket(socket.AF_INET, socket.SOCK_STREAM); sock_a.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock_a.bind(("127.0.0.1", 0)); sock_a.listen(5); busy_port = sock_a.getsockname()[1]; self.addCleanup(sock_a.close)
             tr_a = rs.RemoteStateTracker(path=state_path, cwd=str(ws), mode="accept-edits", conversation_id="cid-a"); self.addCleanup(tr_a.close)
             owner_a = rs.read_remote_state(state_path).owner_token
-
             with mock.patch.object(ui, "DEFAULT_UI_PORT", busy_port):
-                tb, stop_b, rc_b, logs_b = self._run_cli(["--base-url", bridge.url, "--no-preload", "--poll-interval-s", "0.02",
-                                                          "--cwd", str(ws), "--state-file", str(state_path)], env)
-                self.assertTrue(any("already in use" in ln for ln in logs_b))
-                self.assertEqual(rs.read_remote_state(state_path).owner_token, owner_a)
+                tb, stop_b, rc_b, logs_b = self._run_cli(["--base-url", bridge.url, "--no-preload", "--poll-interval-s", "0.02", "--cwd", str(ws), "--state-file", str(state_path)], env)
+                self.assertTrue(any("already in use" in ln for ln in logs_b)); self.assertEqual(rs.read_remote_state(state_path).owner_token, owner_a)
                 stop_b.set(); tb.join(4.0); self.assertEqual(rc_b, [0])
             self.assertTrue(tr_a.update("thinking", active_tool="grep"))
             self.assertEqual((rs.read_remote_state(state_path).owner_token, rs.read_remote_state(state_path).active_tool), (owner_a, "grep"))
-
-            with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit) as ctx:
-                    va.run_voice_agent_cli(["--base-url", bridge.url, "--no-preload", "--cwd", str(ws), "--state-file", str(state_path), "--ui-port", str(busy_port)],
-                                           recorder_factory=lambda: (lambda _s: _PCM), transcriber_factory=lambda: (lambda _p: ""))
+            with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                va.run_voice_agent_cli(["--base-url", bridge.url, "--no-preload", "--cwd", str(ws), "--state-file", str(state_path), "--ui-port", str(busy_port)], recorder_factory=lambda: (lambda _s: _PCM), transcriber_factory=lambda: (lambda _p: ""))
                 self.assertEqual(ctx.exception.code, 2)
             self.assertEqual((rs.read_remote_state(state_path).owner_token, rs.read_remote_state(state_path).active_tool), (owner_a, "grep"))
             self.assertTrue(tr_a.update("idle", active_tool=""))
@@ -559,19 +546,12 @@ class FormattingModeResetHydrationAndStagingTests(unittest.TestCase):
                 cwd=str(root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             lines, ready_url = [], []
-            def _drain_err():
-                for ln in proc.stderr:
-                    lines.append(ln.rstrip())
-                    if "companion UI ready:" in ln: ready_url.append(ln.split("companion UI ready:", 1)[1].strip())
-            dt = threading.Thread(target=_drain_err, daemon=True); dt.start()
+            dt = threading.Thread(target=lambda: [lines.append(ln.rstrip()) or ("companion UI ready:" in ln and ready_url.append(ln.split("companion UI ready:", 1)[1].strip())) for ln in proc.stderr], daemon=True); dt.start()
             try:
-                self.assertTrue(_wait_for(lambda: bool(ready_url) or proc.poll() is not None, 8.0), "\n".join(lines))
-                self.assertIsNone(proc.poll(), "\n".join(lines))
+                self.assertTrue(_wait_for(lambda: bool(ready_url) or proc.poll() is not None, 8.0), "\n".join(lines)); self.assertIsNone(proc.poll(), "\n".join(lines))
                 u = urlsplit(ready_url[0]); dec = unquote(u.fragment.split("=", 1)[1]); self.assertEqual(dec, tok)
-                si, hi, bi = _raw_http(u.hostname, u.port, "GET", "/")
-                ss, _, bs = _raw_http(u.hostname, u.port, "GET", "/api/state", {"Authorization": f"Bearer {dec}"})
-                self.assertEqual((si, hi.get("x-frame-options"), ss, json.loads(bs)["state"]), (200, "DENY", 200, "idle"))
-                self.assertNotIn("__CSP_NONCE__", bi.decode("utf-8"))
+                si, hi, bi = _raw_http(u.hostname, u.port, "GET", "/"); ss, _, bs = _raw_http(u.hostname, u.port, "GET", "/api/state", {"Authorization": f"Bearer {dec}"})
+                self.assertEqual((si, hi.get("x-frame-options"), ss, json.loads(bs)["state"]), (200, "DENY", 200, "idle")); self.assertNotIn("__CSP_NONCE__", bi.decode("utf-8"))
             finally:
                 proc.send_signal(signal.SIGTERM)
                 try: rc = proc.wait(timeout=5.0)
@@ -579,22 +559,37 @@ class FormattingModeResetHydrationAndStagingTests(unittest.TestCase):
                 dt.join(timeout=2.0); proc.stdout.close(); proc.stderr.close()
             self.assertEqual(rc, 0, "\n".join(lines))
 
-    def test_audit_r1_hardening_regressions(self):
+    def test_audit_r1_and_arbiter_hardening_regressions(self):
         self.assertEqual(ui.validate_loopback_host("localhost"), "127.0.0.1")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); tf = root / "tok.txt"; tf.write_text("file-tok-99\n", encoding="utf-8"); tf.chmod(0o600)
             p = va.build_parser(env={}); a = p.parse_args(["--ui-token-file", str(tf)]); ui.validate_ui_args(p, a, "agy-stream"); self.assertEqual(a.ui_token, "file-tok-99")
-            plan = {"turns": [{"events": [_ev_init("cid-u"), {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "grep", "status": "running"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "read", "status": "running"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "grep", "status": "error"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "read", "status": "done"}}, _ev_res("ok")]}]}
-            with _wired_stack(root, plan, "r1") as (_, _, _, _, hub, srv, _):
-                auth = {"Authorization": f"Bearer {srv.token}"}; self.assertEqual((hub.active_reservation_ref()[0], hub.snapshot()["busy"]), (None, False))
+            plan = {"turns": [
+                {"events": [_ev_init("cid-u"), {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "grep", "status": "running"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "grep", "status": "running"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "read", "status": "running"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "grep", "status": "error"}}, {"event": "step_update", "step_update": {"step_type": "tool_call", "tool_name": "read", "status": "done"}}, _ev_res("ok")]},
+                {"events": [_ev_delta(1, "part"), _ev_res("part full")]},
+            ]}
+            with _wired_stack(root, plan, "r1", transcripts=["voice stop race"]) as (_, _, cli, ag, hub, srv, _):
+                auth = {"Authorization": f"Bearer {srv.token}"}; q, _ = hub.subscribe()
+                self.assertEqual((hub.active_reservation_ref()[0], hub.snapshot()["busy"]), (None, False))
+                self.assertEqual(_raw_http("127.0.0.1", srv.port, "GET", f"/api/state?token={srv.token}", auth)[0], 401)
                 self.assertEqual(_raw_http("127.0.0.1", srv.port, "GET", "/api/state?x=1", auth)[0], 400)
                 self.assertEqual(_raw_http("127.0.0.1", srv.port, "POST", "/api/message", {**auth, "Content-Type": "application/json"}, b'{"content":"\\ud800"}')[0], 400)
                 st_m, _, dm = _req(srv, "POST", "/api/message", {"content": "ok"}); self.assertEqual(st_m, 202); self.assertTrue(dm["turn_id"].startswith(hub.snapshot()["server_id"] + "-t-"))
                 self.assertTrue(_wait_idle(hub, 1)); self.assertEqual([(t["tool_name"], t["state"]) for t in hub.snapshot()["turns"][-1]["tools"]], [("grep", "error"), ("read", "done")])
+                evs = _drain(q); te_i = next(i for i, e in enumerate(evs) if e["event"] == "turn_end")
+                self.assertEqual(set(evs[te_i]["data"].keys()), {"rev", "turn"}); self.assertEqual((evs[te_i + 1]["event"], evs[te_i + 1]["data"]["busy"]), ("state", False))
+                with hub._lock: ctok = hub._acquire_control_locked()
+                self.assertEqual(hub.active_reservation_ref(), (None, -1)); self.assertIsNone(hub.claim_overlay_handoff(ctok, 0)); hub.release_reservation(ctok)
+                orig_sf = va.AppendStreamSender.send_final
+                def _race_sf(s_self, raw): hub.cancel(target_id=hub.snapshot()["active_target_id"]); return orig_sf(s_self, raw)
+                with mock.patch.object(va.AppendStreamSender, "send_final", _race_sf):
+                    self.assertTrue(ag.start_turn(event(1, "wake", "w-s5", rc=1))); self.assertTrue(_wait_idle(hub, 2, ag))
+                self.assertEqual(hub.snapshot()["turns"][-1]["status"], "cancelled"); self.assertTrue(any(c[0] == "post_native_reply" and "Cancelled." in str(c[2]) and c[4] for c in cli.calls))
+                hub.unsubscribe(q)
             fifo_dir = root / "brain" / "cid-fifo" / ".system_generated" / "logs"; fifo_dir.mkdir(parents=True); os.mkfifo(fifo_dir / "transcript.jsonl")
             t0 = time.monotonic(); self.assertEqual(hub_mod.hydrate_transcript("cid-fifo", brain_root=root / "brain"), []); self.assertLess(time.monotonic() - t0, 1.0)
             sp = root / "r.json"; tr1 = rs.RemoteStateTracker(path=sp, cwd=str(root)); tr2 = rs.RemoteStateTracker(path=sp, cwd=str(root), claim_if_live=False)
             self.assertTrue(tr2.displaced); self.assertEqual(rs.read_remote_state(sp).owner_token, tr1.owner_token); tr2.close(); self.assertIsNotNone(rs.read_remote_state(sp))
             with rs._file_lock(sp): t1 = time.monotonic(); self.assertFalse(tr1.close(timeout_s=0.05)); self.assertLess(time.monotonic() - t1, 0.5)
-            tr1.close()
+            self.assertTrue(tr1.close()); self.assertFalse(sp.exists())
 if __name__ == "__main__": unittest.main()
