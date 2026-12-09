@@ -279,7 +279,19 @@ fn cap_sid(msg: &RemoteMessage) -> Option<&str> {
 
 fn is_cap_terminal_close(msg: &RemoteMessage) -> bool {
     msg.protocol_id == PROTO_CAPTIONS && msg.message_type == Some(CAPTIONS_TYPE_EXIT)
-        && matches!(msg.json.as_ref().and_then(|j| j.get("reason_code")).and_then(|v| v.as_i64()), Some(1..=7 | 10 | 11 | 14))
+        && matches!(msg.json.as_ref().and_then(|j| j.get("reason_code")).and_then(|v| v.as_i64()), None | Some(1..=7 | 10 | 11 | 14))
+}
+
+fn open_caption_sids(log: &[RemoteMessage]) -> Vec<Option<String>> {
+    let mut open: Vec<Option<String>> = Vec::new();
+    for m in log.iter().filter(|m| m.protocol_id == PROTO_CAPTIONS) {
+        if is_cap_terminal_close(m) {
+            if let Some(s) = cap_sid(m) { open.retain(|o| o.as_deref() != Some(s)); }
+        } else if !open.iter().any(|o| o.as_deref() == cap_sid(m)) {
+            open.push(cap_sid(m).map(str::to_string));
+        }
+    }
+    open
 }
 
 fn record_captions_replay(log: &mut Vec<RemoteMessage>, msg: &RemoteMessage) {
@@ -292,25 +304,21 @@ fn record_captions_replay(log: &mut Vec<RemoteMessage>, msg: &RemoteMessage) {
         Some(CAPTIONS_TYPE_AUDIO) => true,
         Some(CAPTIONS_TYPE_EXIT) => {
             let r = msg.json.as_ref().and_then(|j| j.get("reason_code")).and_then(|v| v.as_i64());
-            if matches!(r, Some(8 | 9 | 12 | 13)) { true }
-            else if matches!(r, Some(1..=7 | 10 | 11 | 14)) {
+            if matches!(r, Some(8 | 9 | 17)) { true }
+            else if matches!(r, None | Some(1..=7 | 10 | 11 | 14)) {
                 let Some(close_sid) = sid else { return; };
-                let closed: Vec<String> = log.iter().filter(|m| is_cap_terminal_close(m))
-                    .filter_map(|m| cap_sid(m).filter(|&s| s != close_sid).map(str::to_string)).collect();
-                log.retain(|m| m.protocol_id != PROTO_CAPTIONS || !cap_sid(m).is_some_and(|s| closed.iter().any(|c| c == s)));
+                let open = open_caption_sids(log);
+                if !open.iter().any(|o| o.as_deref() == Some(close_sid)) { return; }
+                let still_open = |s: &str| s == close_sid || open.iter().any(|o| o.as_deref() == Some(s));
+                log.retain(|m| m.protocol_id != PROTO_CAPTIONS || cap_sid(m).is_none_or(still_open));
                 let mut e = msg.clone(); e.audio_data = None; log.push(e); return;
             } else { return; }
         }
         _ => return,
     };
     if !is_positive { return; }
-    let mut open_sids: Vec<Option<String>> = Vec::new();
-    for m in log.iter().filter(|m| m.protocol_id == PROTO_CAPTIONS) {
-        if is_cap_terminal_close(m) {
-            if let Some(s) = cap_sid(m) { open_sids.retain(|o| o.as_deref() != Some(s)); }
-        } else if !open_sids.iter().any(|o| o.as_deref() == cap_sid(m)) { open_sids.push(cap_sid(m).map(str::to_string)); }
-    }
-    if open_sids.iter().any(Option::is_none) || open_sids.len() >= 2 || open_sids.iter().any(|o| o.as_deref() == sid) { return; }
+    let open = open_caption_sids(log);
+    if open.iter().any(Option::is_none) || open.len() >= 2 || open.iter().any(|o| o.as_deref() == sid) { return; }
     let mut e = msg.clone(); e.audio_data = None;
     if msg.message_type == Some(CAPTIONS_TYPE_AUDIO) { e.raw_payload.clear(); }
     log.push(e);

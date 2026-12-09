@@ -332,7 +332,7 @@ final class RFCOMMTransport: NSObject {
             if !recoveryCondition.wait(until: visDeadline) { break }
         }
         recoveryCondition.unlock()
-        doneLock.lock(); let done = completedInWindow && finished && Date() < visDeadline; let err = writeErr; doneLock.unlock()
+        doneLock.lock(); let done = completedInWindow && finished && Date() < deadline; let err = writeErr; doneLock.unlock()
         if !done {
             let msg = "Initial visibility send timed out or recovery cancelled"
             _ = writer.timeoutAction(for: tracked); _ = writer.markRetired()

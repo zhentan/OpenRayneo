@@ -112,9 +112,10 @@ final class DisplayController {
         } else if target.protocolID == 0x17 { throw BridgeError(status: 503, message: "Display session cannot be preempted while offline") }
         lock.lock()
         if let current = session, current.operationID == target.opID { lastSession = sessionInfo(current, active: false); lastSession["phase"] = "closed"; session = nil }
-        if promptReconciliationPending?.sid == target.sid { promptReconciliationPending = nil }
+        let clearedRecon = promptReconciliationPending?.sid == target.sid
+        if clearedRecon { promptReconciliationPending = nil }
         lock.unlock()
-        reconciliationChangedHandler?()
+        if clearedRecon { reconciliationChangedHandler?() }
     }
 
     func startSpeechDisplay(
@@ -456,14 +457,16 @@ final class DisplayController {
             defer { lock.unlock() }
             guard DispatchTime.now() < deadline else { throw BridgeError(status: 504, message: "Prompt stop timed out before admission") }
             if (speechReserved && !forSpeech) || lifeLogObservationID != nil {
+                if speechReserved && !forSpeech, let clientOpID, requestedSID == nil {
+                    arbitrator.recordCancelledClientOperation(clientOpID, scope: "virtualMic"); arbitrator.recordCancelledClientOperation(clientOpID, scope: "assistant")
+                }
                 throw BridgeError(status: 409, message: "Stop the audio session before controlling its display session")
             }
             guard let current = session, current.protocolID == 0x17 else {
                 if session == nil, let clientOpID, requestedSID == nil {
                     arbitrator.recordCancelledClientOperation(clientOpID, scope: "promptText")
                     if arbitrator.currentOwner != .promptText {
-                        arbitrator.recordCancelledClientOperation(clientOpID, scope: "virtualMic")
-                        arbitrator.recordCancelledClientOperation(clientOpID, scope: "assistant")
+                        arbitrator.recordCancelledClientOperation(clientOpID, scope: "virtualMic"); arbitrator.recordCancelledClientOperation(clientOpID, scope: "assistant")
                     }
                 }
                 throw BridgeError(status: 409, message: "No matching text display session")
@@ -499,22 +502,22 @@ final class DisplayController {
 
     private func lockBefore(_ deadline: DispatchTime?) -> Bool {
         guard let deadline else { lock.lock(); return true }
-        let now = DispatchTime.now()
-        guard now < deadline else { return false }
+        let now = DispatchTime.now(); guard now < deadline else { return false }
         return lock.lock(before: Date().addingTimeInterval(Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000))
     }
 
     private func markPromptReconciliationPending(generation: Int, sid: String, opID: UUID? = nil, deadline: DispatchTime? = nil) {
         if lockBefore(deadline) {
-            if session?.id == sid && (opID == nil || session?.operationID == opID) { promptReconciliationPending = (generation, sid) }
-            lock.unlock(); reconciliationChangedHandler?(); return
+            let changed = session?.id == sid && (opID == nil || session?.operationID == opID)
+            if changed { promptReconciliationPending = (generation, sid) }
+            lock.unlock(); if changed { reconciliationChangedHandler?() }; return
         }
         speechUpdateLock.lock(); promptReconciliationFlag = true; speechUpdateLock.unlock(); reconciliationChangedHandler?()
         wireQueue.async { [weak self] in
             guard let self else { return }; self.lock.lock()
-            if self.transport.currentConnectionGeneration == generation && self.session?.id == sid && (opID == nil || self.session?.operationID == opID) { self.promptReconciliationPending = (generation, sid) }
-            else { self.speechUpdateLock.lock(); self.promptReconciliationFlag = self.promptReconciliationPending != nil; self.speechUpdateLock.unlock() }
-            self.lock.unlock(); self.reconciliationChangedHandler?()
+            let set = self.transport.currentConnectionGeneration == generation && self.session?.id == sid && (opID == nil || self.session?.operationID == opID)
+            if set { self.promptReconciliationPending = (generation, sid) } else { self.speechUpdateLock.lock(); self.promptReconciliationFlag = self.promptReconciliationPending != nil; self.speechUpdateLock.unlock() }
+            self.lock.unlock(); if set { self.reconciliationChangedHandler?() }
         }
     }
 
@@ -522,11 +525,10 @@ final class DisplayController {
     private func clearPromptSessionAfterStop(opID: UUID, sid: String, forSpeech: Bool, deadline: DispatchTime? = nil) -> Bool {
         guard lockBefore(deadline) else { return false }
         if let current = session, current.operationID == opID {
-            lastSession = sessionInfo(current, active: false); lastSession["phase"] = "closed"; session = nil
-            if !forSpeech { arbitrator.release(exact: .promptText) }
+            lastSession = sessionInfo(current, active: false); lastSession["phase"] = "closed"; session = nil; if !forSpeech { arbitrator.release(exact: .promptText) }
         }
-        if promptReconciliationPending?.sid == sid { promptReconciliationPending = nil }
-        lock.unlock(); reconciliationChangedHandler?(); return true
+        let clearedRecon = promptReconciliationPending?.sid == sid; if clearedRecon { promptReconciliationPending = nil }
+        lock.unlock(); if clearedRecon { reconciliationChangedHandler?() }; return true
     }
 
     private func clearSessionIfMatching(opID: UUID, generation: Int, forSpeech: Bool) {

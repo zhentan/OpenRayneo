@@ -209,12 +209,12 @@ impl GlassesTransport for FakeTransport {
     }
 
     fn detach_generation_now(&self, expected_gen: u64) -> bool {
-        let matches = {
-            let state = self.state.lock().unwrap();
-            state.diag.data_channel_ready && state.diag.connection_generation == expected_gen
-        };
-        if matches {
-            self.emit_connection_lost("Data channel interrupted for recovery");
+        let mut state = self.state.lock().unwrap();
+        if state.diag.data_channel_ready && state.diag.connection_generation == expected_gen {
+            let reason = "Data channel interrupted for recovery".to_string();
+            mark_lost(&mut state.diag, &reason);
+            state.handshake.clear();
+            let _ = self.tx.send(InboundEvent::ConnectionLost { generation: expected_gen, reason });
         }
         true
     }
