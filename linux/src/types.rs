@@ -408,6 +408,11 @@ pub trait GlassesTransport: Send + Sync {
             self.interrupt_data_channel().await;
         }
     }
+    /// Synchronously detaches and poisons `expected_gen` (spawning background cleanup)
+    /// without waiting for disconnect completion; returns `true` if detached synchronously.
+    fn detach_generation_now(&self, _expected_gen: u64) -> bool {
+        false
+    }
     /// Retires the active link (if any) after inbound broadcast lag and returns its generation.
     async fn retire_active_for_lag(&self) -> Option<u64> {
         let diag = self.diagnostics();

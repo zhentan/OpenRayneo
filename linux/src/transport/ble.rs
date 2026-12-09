@@ -13,6 +13,9 @@ use crate::protocol::tlv::{
     parse_pairing_command, verify_auth_response, CMD_AUTH_RESPONSE, CMD_DEVICE_INFO,
     TLV_ECDH_PUBLIC_KEY,
 };
+use crate::protocol::captions::{
+    CAPTIONS_TYPE_AUDIO, CAPTIONS_TYPE_EXIT, CAPTIONS_TYPE_LAYOUT_RESULT, CAPTIONS_TYPE_START_RESULT,
+};
 use crate::protocol::{
     PROTO_CAPABILITIES, PROTO_CAPTIONS, PROTO_NATIVE_ASSISTANT, PROTO_PAIRING, PROTO_PROMPT,
 };
@@ -270,42 +273,68 @@ pub trait FrameSink: Send + Sync {
 pub type ByteStream = Pin<Box<dyn Stream<Item = Vec<u8>> + Send>>;
 pub type ReasonStream = Pin<Box<dyn Stream<Item = String> + Send>>;
 
+fn cap_sid(msg: &RemoteMessage) -> Option<&str> {
+    msg.json.as_ref().and_then(|j| j.get("sid")).and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+}
+
+fn is_cap_terminal_close(msg: &RemoteMessage) -> bool {
+    msg.protocol_id == PROTO_CAPTIONS && msg.message_type == Some(CAPTIONS_TYPE_EXIT)
+        && matches!(msg.json.as_ref().and_then(|j| j.get("reason_code")).and_then(|v| v.as_i64()), Some(1..=7 | 10 | 11 | 14))
+}
+
+fn record_captions_replay(log: &mut Vec<RemoteMessage>, msg: &RemoteMessage) {
+    let sid = cap_sid(msg);
+    let code = msg.json.as_ref().and_then(|j| j.get("code")).and_then(|v| v.as_i64());
+    let is_positive = match msg.message_type {
+        Some(CAPTIONS_TYPE_START_RESULT) => code == Some(1),
+        Some(CAPTIONS_TYPE_LAYOUT_RESULT) => code == Some(1)
+            && msg.json.as_ref().and_then(|j| j.get("effective_config")).and_then(|c| c.get("is_display")).and_then(|v| v.as_bool()) == Some(true),
+        Some(CAPTIONS_TYPE_AUDIO) => true,
+        Some(CAPTIONS_TYPE_EXIT) => {
+            let r = msg.json.as_ref().and_then(|j| j.get("reason_code")).and_then(|v| v.as_i64());
+            if matches!(r, Some(8 | 9 | 12 | 13)) { true }
+            else if matches!(r, Some(1..=7 | 10 | 11 | 14)) {
+                let Some(close_sid) = sid else { return; };
+                let closed: Vec<String> = log.iter().filter(|m| is_cap_terminal_close(m))
+                    .filter_map(|m| cap_sid(m).filter(|&s| s != close_sid).map(str::to_string)).collect();
+                log.retain(|m| m.protocol_id != PROTO_CAPTIONS || !cap_sid(m).is_some_and(|s| closed.iter().any(|c| c == s)));
+                let mut e = msg.clone(); e.audio_data = None; log.push(e); return;
+            } else { return; }
+        }
+        _ => return,
+    };
+    if !is_positive { return; }
+    let mut open_sids: Vec<Option<String>> = Vec::new();
+    for m in log.iter().filter(|m| m.protocol_id == PROTO_CAPTIONS) {
+        if is_cap_terminal_close(m) {
+            if let Some(s) = cap_sid(m) { open_sids.retain(|o| o.as_deref() != Some(s)); }
+        } else if !open_sids.iter().any(|o| o.as_deref() == cap_sid(m)) { open_sids.push(cap_sid(m).map(str::to_string)); }
+    }
+    if open_sids.iter().any(Option::is_none) || open_sids.len() >= 2 || open_sids.iter().any(|o| o.as_deref() == sid) { return; }
+    let mut e = msg.clone(); e.audio_data = None;
+    if msg.message_type == Some(CAPTIONS_TYPE_AUDIO) { e.raw_payload.clear(); }
+    log.push(e);
+}
+
 /// Records non-ACK peer/control frames into a link's replay log so late or
 /// post-lag `subscribe_inbound_synced()` callers observe post-install state.
 pub(crate) fn record_replay_control(log: &mut Vec<RemoteMessage>, msg: &RemoteMessage) {
-    if msg.is_ack {
+    if msg.is_ack { return; }
+    if msg.protocol_id == PROTO_CAPTIONS {
+        record_captions_replay(log, msg);
         return;
     }
-    let (proto, limit, mut entry) = match (msg.protocol_id, msg.message_type) {
-        (PROTO_CAPTIONS, Some(2 | 3 | 6)) => (PROTO_CAPTIONS, 16usize, msg.clone()),
-        (PROTO_CAPTIONS, Some(4)) => {
-            let sid = msg.json.as_ref().and_then(|j| j.get("sid")).and_then(|v| v.as_str());
-            let dup = log.iter().rev().find(|m| m.protocol_id == PROTO_CAPTIONS).is_some_and(|m| {
-                m.message_type == Some(4)
-                    && m.json.as_ref().and_then(|j| j.get("sid")).and_then(|v| v.as_str()) == sid
-            });
-            if dup { return; }
-            let mut m = msg.clone();
-            m.audio_data = None;
-            m.raw_payload.clear();
-            (PROTO_CAPTIONS, 16usize, m)
-        }
-        (PROTO_PROMPT, Some(3 | 11)) => (PROTO_PROMPT, 16usize, msg.clone()),
-        (PROTO_NATIVE_ASSISTANT, Some(1 | 8 | 11)) => (PROTO_NATIVE_ASSISTANT, 8usize, msg.clone()),
+    let (proto, limit) = match (msg.protocol_id, msg.message_type) {
+        (PROTO_PROMPT, Some(3 | 11)) => (PROTO_PROMPT, 16usize),
+        (PROTO_NATIVE_ASSISTANT, Some(1 | 8 | 11)) => (PROTO_NATIVE_ASSISTANT, 8usize),
         _ => return,
     };
+    let mut entry = msg.clone();
     entry.audio_data = None;
     log.push(entry);
     let mut excess = log.iter().filter(|m| m.protocol_id == proto).count().saturating_sub(limit);
     if excess > 0 {
-        log.retain(|m| {
-            if excess > 0 && m.protocol_id == proto {
-                excess -= 1;
-                false
-            } else {
-                true
-            }
-        });
+        log.retain(|m| if excess > 0 && m.protocol_id == proto { excess -= 1; false } else { true });
     }
 }
 

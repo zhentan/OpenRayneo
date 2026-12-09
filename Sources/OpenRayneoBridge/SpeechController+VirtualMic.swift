@@ -189,7 +189,7 @@ extension SpeechController {
             queue.sync {
                 if pendingStartOperation === pending { pendingStartOperation = nil }
                 if stoppingDisplay, let op = activeStopOperation, op.sessionID == pending.id { pending.setHandoffStopOp(op) }
-                else if !running || sessionID != pending.id { pending.setTerminalResponse(status()) }
+                else if pending.handoffStopOp == nil, (!running || sessionID != pending.id) { pending.setTerminalResponse(status()) }
                 pending.completion.leave()
             }
         }
@@ -280,6 +280,10 @@ extension SpeechController {
             guard let self else { admission.complete(.failure(BridgeError(status: 503, message: "Speech controller unavailable"))); return }
             admission.complete(Result {
                 if let pending = self.pendingStartOperation {
+                    if let clientOpID, pending.ownerKind == .virtualMic, pending.demandOwned, pending.clientOperationID == nil,
+                       (requestedSID == nil || requestedSID == pending.assignedSID), self.aliasMatches(path: path, kind: .virtualMic) {
+                        self.arbitrator.recordCancelledClientOperation(clientOpID, scope: "virtualMic")
+                    }
                     try self.verifyStopTarget(kind: pending.ownerKind, targetOpID: pending.clientOperationID, targetSID: pending.assignedSID, path: path, clientOpID: clientOpID, requestedSID: requestedSID)
                     if let clientOpID { self.arbitrator.recordCancelledClientOperation(clientOpID, scope: pending.ownerKind.cancellationScope) }
                     if pending.ownerKind == .virtualMic { self.recordExplicitVMStop(at: mach_absolute_time()) }
@@ -305,10 +309,7 @@ extension SpeechController {
                     return self.activeStopOperation.map { .waitStop($0) } ?? .alreadyIdle(self.status())
                 }
                 if path == "/v1/prompts/stop" { return .fallthroughToTextPrompt }
-                if let clientOpID {
-                    let scope = path == "/v1/virtual-mic/stop" ? "virtualMic" : path == "/v1/assistant-audio/stop" ? "assistant" : "asrOrRecording"
-                    self.arbitrator.recordCancelledClientOperation(clientOpID, scope: scope)
-                }
+                if let clientOpID { self.arbitrator.recordCancelledClientOperation(clientOpID, scope: path == "/v1/virtual-mic/stop" ? "virtualMic" : path == "/v1/assistant-audio/stop" ? "assistant" : "asrOrRecording") }
                 if path == "/v1/virtual-mic/stop", clientOpID == nil { self.recordExplicitVMStop(at: mach_absolute_time()) }
                 return .alreadyIdle(self.status())
             })

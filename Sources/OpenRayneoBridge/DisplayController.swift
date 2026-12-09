@@ -461,7 +461,10 @@ final class DisplayController {
             guard let current = session, current.protocolID == 0x17 else {
                 if session == nil, let clientOpID, requestedSID == nil {
                     arbitrator.recordCancelledClientOperation(clientOpID, scope: "promptText")
-                    if arbitrator.currentOwner == .idle { arbitrator.recordCancelledClientOperation(clientOpID, scope: "virtualMic") }
+                    if arbitrator.currentOwner != .promptText {
+                        arbitrator.recordCancelledClientOperation(clientOpID, scope: "virtualMic")
+                        arbitrator.recordCancelledClientOperation(clientOpID, scope: "assistant")
+                    }
                 }
                 throw BridgeError(status: 409, message: "No matching text display session")
             }
@@ -472,23 +475,17 @@ final class DisplayController {
             target = (current.operationID, current.id, connectionOnline, transport.currentWriter())
         }
         if target.online, let writer = target.writer {
-            let now1 = DispatchTime.now()
-            let remNs = deadline.uptimeNanoseconds > now1.uptimeNanoseconds ? deadline.uptimeNanoseconds - now1.uptimeNanoseconds : 0
+            let now1 = DispatchTime.now(), remNs = deadline.uptimeNanoseconds > now1.uptimeNanoseconds ? deadline.uptimeNanoseconds - now1.uptimeNanoseconds : 0
             guard remNs > 0 else {
-                markPromptReconciliationPending(generation: writer.generation, sid: target.sid, deadline: deadline)
+                markPromptReconciliationPending(generation: writer.generation, sid: target.sid, opID: target.opID, deadline: deadline)
                 throw BridgeError(status: 504, message: "Prompt stop timed out before exit send")
             }
             let exitState = ExitOpState(timeout: min(4.0, Double(remNs) / 1_000_000_000)), exitWait = min(deadline, now1 + .seconds(4))
-            let frame = try makeDisplayFrame(0x17, type: 3, body: ["sid": target.sid, "reason_code": 2, "text": ""])
-            let done = DispatchSemaphore(value: 0)
+            let frame = try makeDisplayFrame(0x17, type: 3, body: ["sid": target.sid, "reason_code": 2, "text": ""]), done = DispatchSemaphore(value: 0)
             var sendErr: Error?
-            wireQueue.async { [weak self] in
-                defer { done.signal() }
-                guard let self else { return }
-                do { try self.transport.send(frame, on: writer, exitState: exitState) } catch { sendErr = error }
-            }
+            wireQueue.async { [weak self] in defer { done.signal() }; guard let self else { return }; do { try self.transport.send(frame, on: writer, exitState: exitState) } catch { sendErr = error } }
             if done.wait(timeout: exitWait) == .timedOut {
-                if !handleExpiredExit(exitState: exitState, writer: writer, sid: target.sid, markPending: true, deadline: deadline) {
+                if !handleExpiredExit(exitState: exitState, writer: writer, sid: target.sid, markPending: true, opID: target.opID, deadline: deadline) {
                     throw BridgeError(status: 504, message: "Prompt stop timed out; session clears if wire write finishes")
                 }
             } else if let sendErr { throw sendErr }
@@ -507,10 +504,18 @@ final class DisplayController {
         return lock.lock(before: Date().addingTimeInterval(Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000))
     }
 
-    private func markPromptReconciliationPending(generation: Int, sid: String, deadline: DispatchTime? = nil) {
-        if lockBefore(deadline) { promptReconciliationPending = (generation, sid); lock.unlock(); reconciliationChangedHandler?(); return }
+    private func markPromptReconciliationPending(generation: Int, sid: String, opID: UUID? = nil, deadline: DispatchTime? = nil) {
+        if lockBefore(deadline) {
+            if session?.id == sid && (opID == nil || session?.operationID == opID) { promptReconciliationPending = (generation, sid) }
+            lock.unlock(); reconciliationChangedHandler?(); return
+        }
         speechUpdateLock.lock(); promptReconciliationFlag = true; speechUpdateLock.unlock(); reconciliationChangedHandler?()
-        wireQueue.async { [weak self] in guard let self else { return }; self.lock.lock(); if self.transport.currentConnectionGeneration == generation { self.promptReconciliationPending = (generation, sid) } else { self.speechUpdateLock.lock(); self.promptReconciliationFlag = self.promptReconciliationPending != nil; self.speechUpdateLock.unlock() }; self.lock.unlock(); self.reconciliationChangedHandler?() }
+        wireQueue.async { [weak self] in
+            guard let self else { return }; self.lock.lock()
+            if self.transport.currentConnectionGeneration == generation && self.session?.id == sid && (opID == nil || self.session?.operationID == opID) { self.promptReconciliationPending = (generation, sid) }
+            else { self.speechUpdateLock.lock(); self.promptReconciliationFlag = self.promptReconciliationPending != nil; self.speechUpdateLock.unlock() }
+            self.lock.unlock(); self.reconciliationChangedHandler?()
+        }
     }
 
     @discardableResult
@@ -525,32 +530,26 @@ final class DisplayController {
     }
 
     private func clearSessionIfMatching(opID: UUID, generation: Int, forSpeech: Bool) {
-        lock.lock()
-        if session?.operationID == opID && session?.writerGeneration == generation { session = nil; if !forSpeech { arbitrator.release(exact: .promptText) } }
-        lock.unlock()
+        lock.lock(); if session?.operationID == opID && session?.writerGeneration == generation { session = nil; if !forSpeech { arbitrator.release(exact: .promptText) } }; lock.unlock()
     }
 
     @discardableResult
     func sendBoundedExit(protocolID: UInt8, sid: String, reasonCode: Int, on writer: RFCOMMChannelWriter, markPendingOnTimeout: Bool) -> Bool {
         guard let frame = try? makeDisplayFrame(protocolID, type: 3, body: ["sid": sid, "reason_code": reasonCode, "text": ""]) else { return false }
-        let exitState = ExitOpState(timeout: 4.0)
-        let done = DispatchSemaphore(value: 0); var succeeded = false
-        wireQueue.async { [weak self] in
-            defer { done.signal() }; guard let self else { return }
-            do { try self.transport.send(frame, on: writer, exitState: exitState); succeeded = true } catch { succeeded = false }
-        }
+        let exitState = ExitOpState(timeout: 4.0), done = DispatchSemaphore(value: 0); var succeeded = false
+        wireQueue.async { [weak self] in defer { done.signal() }; guard let self else { return }; do { try self.transport.send(frame, on: writer, exitState: exitState); succeeded = true } catch { succeeded = false } }
         if done.wait(timeout: .now() + 4.0) == .timedOut { return handleExpiredExit(exitState: exitState, writer: writer, sid: sid, markPending: markPendingOnTimeout) }
         return succeeded
     }
 
-    private func handleExpiredExit(exitState: ExitOpState, writer: RFCOMMChannelWriter, sid: String, markPending: Bool, deadline: DispatchTime? = nil) -> Bool {
+    private func handleExpiredExit(exitState: ExitOpState, writer: RFCOMMChannelWriter, sid: String, markPending: Bool, opID: UUID? = nil, deadline: DispatchTime? = nil) -> Bool {
         switch writer.timeoutAction(for: exitState) {
         case .completedNeedsExit: return true
         case .retiredWedged(didRetire: true): transport.finalizeRetiredWriter(writer, reason: "Prompt exit write timed out")
         case .abortedNotSent(retiredBlocker: true): transport.finalizeRetiredWriter(writer, reason: "Prompt exit blocked by stalled write")
         default: break
         }
-        if markPending { markPromptReconciliationPending(generation: writer.generation, sid: sid, deadline: deadline) }
+        if markPending { markPromptReconciliationPending(generation: writer.generation, sid: sid, opID: opID, deadline: deadline) }
         return false
     }
 

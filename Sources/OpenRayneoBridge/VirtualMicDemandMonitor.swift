@@ -18,6 +18,7 @@ struct VirtualMicModePatch {
 struct DemandStartRequest {
     let isAuto: Bool; let expectedGeneration: Int; let expectedConfigRev: UInt64
     let expectedEpoch: UInt64; let expectedZeroCrossings: UInt64; let preemptCaptions: Bool
+    let expectedReconciliationRev: UInt64
 }
 
 struct DemandRuntimeState {
@@ -54,7 +55,7 @@ final class VirtualMicDemandMonitor {
     private var sourceMode: VirtualMicSourceMode = .wearer
     private var startDebounceMs = 250, stopGraceMs = 3_000
     private var preemptCaptions = true
-    private var configRev: UInt64 = 0
+    private var configRev: UInt64 = 0, reconciliationRev: UInt64 = 0
 
     private var currentBindingGen: UInt64 = 0
     private var bindingQueue = DispatchQueue(label: "openrayneo.hal-read.0")
@@ -194,7 +195,8 @@ final class VirtualMicDemandMonitor {
     func isDemandEligibleNow(request: DemandStartRequest) -> Bool {
         guard !callbacks.isPromptReconciliationPending() else { return false }
         stateLock.lock(); defer { stateLock.unlock() }
-        guard !stopped, pendingDismissal == nil, configRev == request.expectedConfigRev else { return false }
+        guard !stopped, pendingDismissal == nil, configRev == request.expectedConfigRev,
+              reconciliationRev == request.expectedReconciliationRev else { return false }
         if let until = cooldownUntil, Date() < until { return false }
         if request.isAuto {
             guard demandMode == .auto else { return false }
@@ -219,7 +221,7 @@ final class VirtualMicDemandMonitor {
     }
 
     func notifyRuntimeStateChanged() { scheduleEvaluation() }
-    func notifyReconciliationChanged() { stateLock.lock(); clearDebounceLocked(); stateLock.unlock(); scheduleEvaluation() }
+    func notifyReconciliationChanged() { stateLock.lock(); reconciliationRev &+= 1; clearDebounceLocked(); stateLock.unlock(); scheduleEvaluation() }
 
     func clearCooldownAndEvaluate() {
         stateLock.lock(); cooldownUntil = nil; cooldownWork?.cancel(); cooldownWork = nil; stateLock.unlock()
@@ -433,7 +435,7 @@ final class VirtualMicDemandMonitor {
         let rt = callbacks.runtimeState()
         stateLock.lock()
         guard !stopped else { stateLock.unlock(); return }
-        let mode = demandMode, cfgRev = configRev, debounceMs = startDebounceMs
+        let mode = demandMode, cfgRev = configRev, reconRev = reconciliationRev, debounceMs = startDebounceMs
         let graceMs = stopGraceMs, preempt = preemptCaptions, pending = pendingDismissal != nil
         let snap = currentSnapshotLocked(), suppressed = isSuppressedLocked(snap), now = Date()
         if let until = cooldownUntil, now < until {
@@ -462,14 +464,14 @@ final class VirtualMicDemandMonitor {
             stateLock.unlock()
             guard canAttempt else { return }
             launchDemandStart(DemandStartRequest(isAuto: false, expectedGeneration: rt.generation, expectedConfigRev: cfgRev,
-                expectedEpoch: snap.epoch, expectedZeroCrossings: snap.zeroCrossings, preemptCaptions: preempt))
+                expectedEpoch: snap.epoch, expectedZeroCrossings: snap.zeroCrossings, preemptCaptions: preempt, expectedReconciliationRev: reconRev))
         case .auto:
             if snap.activeConsumers > 0 && !suppressed && !pending {
                 clearGraceLocked()
                 if rt.reconciliationPending || !rt.linkReady || rt.vmRunning { clearDebounceLocked(); stateLock.unlock(); return }
                 guard !startInFlight else { stateLock.unlock(); return }
                 let req = DemandStartRequest(isAuto: true, expectedGeneration: rt.generation, expectedConfigRev: cfgRev,
-                    expectedEpoch: snap.epoch, expectedZeroCrossings: snap.zeroCrossings, preemptCaptions: preempt)
+                    expectedEpoch: snap.epoch, expectedZeroCrossings: snap.zeroCrossings, preemptCaptions: preempt, expectedReconciliationRev: reconRev)
                 if debounceMs == 0 { clearDebounceLocked(); stateLock.unlock(); launchDemandStart(req); return }
                 let target = DebounceTarget(epoch: snap.epoch, zeroCrossings: snap.zeroCrossings, configRev: cfgRev, generation: rt.generation)
                 if debounceWork != nil {

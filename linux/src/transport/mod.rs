@@ -516,6 +516,11 @@ impl GlassesTransport for BleTransport {
         self.interrupt_inner(Some(expected_gen)).await;
     }
 
+    fn detach_generation_now(&self, expected_gen: u64) -> bool {
+        let _ = self.inner.retire_active_link(Some(expected_gen), "Data channel interrupted for recovery", true);
+        true
+    }
+
     async fn retire_active_for_lag(&self) -> Option<u64> {
         let active_gen = self.inner.active.lock().unwrap().as_ref().map(|a| a.generation)?;
         self.interrupt_inner(Some(active_gen)).await;
@@ -523,16 +528,8 @@ impl GlassesTransport for BleTransport {
     }
 
     fn begin_shutdown_admission(&self) { self.inner.begin_shutdown_admission(); }
-
-    async fn finish_shutdown(&self, deadline: tokio::time::Instant) {
-        self.inner.finish_shutdown(deadline).await;
-    }
-
-    async fn suspend_recovery(&self) {
-        self.inner.supervisor.lock().unwrap().suspend();
-        self.inner.cancel.notify_waiters();
-    }
-
+    async fn finish_shutdown(&self, deadline: tokio::time::Instant) { self.inner.finish_shutdown(deadline).await; }
+    async fn suspend_recovery(&self) { self.inner.supervisor.lock().unwrap().suspend(); self.inner.cancel.notify_waiters(); }
     fn diagnostics(&self) -> TransportDiagnostics { self.inner.snapshot() }
 }
 

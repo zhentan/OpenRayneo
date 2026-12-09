@@ -208,6 +208,17 @@ impl GlassesTransport for FakeTransport {
         self.emit_connection_lost("Data channel interrupted for recovery");
     }
 
+    fn detach_generation_now(&self, expected_gen: u64) -> bool {
+        let matches = {
+            let state = self.state.lock().unwrap();
+            state.diag.data_channel_ready && state.diag.connection_generation == expected_gen
+        };
+        if matches {
+            self.emit_connection_lost("Data channel interrupted for recovery");
+        }
+        true
+    }
+
     async fn suspend_recovery(&self) {
         self.state.lock().unwrap().diag.recovery_suspended = true;
     }

@@ -313,13 +313,7 @@ final class NativeAssistantController {
                 return (p, u, w)
             }
             if watchdogOwns {
-                queue.sync {
-                    op.feed.append("end", round: op.wakeID); op.feed.finish()
-                    guard self.activeStartOp === op, self.capturingGeneration == writer.generation else { return }
-                    self.activeStartOp = nil; self.decoder = nil
-                    self.failure = (startupError as? BridgeError)?.message ?? startupError.localizedDescription
-                    if self.feed === op.feed { self.feed = nil }
-                }
+                queue.sync { op.feed.append("end", round: op.wakeID); op.feed.finish() }
                 throw startupError
             }
 
@@ -421,7 +415,12 @@ final class NativeAssistantController {
                 throw BridgeError(status: 409, message: "原生助手音频轮次已变化。")
             }
             let op = activeStartOp
-            if let op { activeStartOp = nil; op.watchdogWork?.cancel(); op.watchdogWork = nil }
+            if let op {
+                if op.writer.withStateLock({ _ in op.watchdogHandling }) {
+                    throw BridgeError(status: 504, message: "Native assistant stop command timed out")
+                }
+                activeStartOp = nil; op.watchdogWork?.cancel(); op.watchdogWork = nil
+            }
             let activeOrUncertain = capturing || uncertain
             return (op, activeOrUncertain, op?.writer ?? transport.currentWriter(), captureID, op?.opID ?? capturingOpID)
         }
@@ -440,7 +439,7 @@ final class NativeAssistantController {
                 queue.sync {
                     op.feed.append("end", round: op.wakeID); op.feed.finish()
                     if self.feed === op.feed { self.feed = nil }
-                    if !self.capturing { self.decoder = nil }
+                    if !self.capturing, self.activeStartOp == nil, self.captureID == op.wakeID { self.decoder = nil }
                 }
                 throw BridgeError(status: 504, message: "Native assistant stop command timed out")
             }
@@ -455,7 +454,7 @@ final class NativeAssistantController {
                     queue.sync {
                         op.feed.append("end", round: op.wakeID); op.feed.finish()
                         if self.feed === op.feed { self.feed = nil }
-                        if !self.capturing { self.decoder = nil }
+                        if !self.capturing, self.activeStartOp == nil, self.captureID == op.wakeID { self.decoder = nil }
                         if writer.isRetired { self.arbitrator.release(exact: expected) }
                         else if self.arbitrator.transition(from: expected, to: .nativeAssistantUncertain(generation: op.writer.generation)) {
                             self.uncertain = true; self.capturingGeneration = op.writer.generation
@@ -469,7 +468,7 @@ final class NativeAssistantController {
             if let op = matchedOp {
                 op.feed.append("end", round: op.wakeID); op.feed.finish()
                 if feed === op.feed { feed = nil }
-                if !capturing { decoder = nil }
+                if !capturing, activeStartOp == nil, captureID == op.wakeID { decoder = nil }
                 arbitrator.release(exact: .nativeAssistantStarting(op.opID, generation: op.writer.generation))
             }
             if captureID == targetCaptureID, (capturingOpID == nil || capturingOpID == targetOpID) {

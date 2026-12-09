@@ -802,6 +802,7 @@ final class SpeechController {
         let stopOp = SpeechStopOperation(sessionID: sessionID, ownerKind: ownerKind, sid: sid, clientOperationID: activeClientOperationID)
         stopOp.completion.enter()
         activeStopOperation = stopOp
+        if pendingStartOperation?.id == sessionID { pendingStartOperation?.setHandoffStopOp(stopOp) }
         stopCompletion = stopOp.completion
         displays.invalidateSpeechUpdates(expectedSID: sid)
         if assistantCapturing {

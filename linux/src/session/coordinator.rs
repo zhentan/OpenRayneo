@@ -241,8 +241,10 @@ impl SessionCoordinator {
             return res;
         }
         if let Some(dl) = deadline {
-            let t = Arc::clone(&self.transport);
-            let _ = tokio::time::timeout_at(dl, tokio::spawn(async move { t.interrupt_data_channel_if_generation(expected_gen).await })).await;
+            if !self.transport.detach_generation_now(expected_gen) {
+                let t = Arc::clone(&self.transport);
+                let _ = tokio::time::timeout_at(dl, tokio::spawn(async move { t.interrupt_data_channel_if_generation(expected_gen).await })).await;
+            }
         } else {
             self.transport.interrupt_data_channel_if_generation(expected_gen).await;
         }

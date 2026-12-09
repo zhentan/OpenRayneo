@@ -303,7 +303,7 @@ async fn stop_write_timeout_does_not_block_past_deadline_on_stalled_retirement()
     let bt = Arc::new(BleTransport::new(BleTransportConfig::default()));
     bt.suspend_recovery().await;
     let _feed = install_fake_link(&bt, Arc::new(StallOnWriteSink));
-    let coord = SessionCoordinator::new(bt, Arc::new(FakeAudioEngine::new()), Duration::from_millis(500))
+    let coord = SessionCoordinator::new(bt.clone(), Arc::new(FakeAudioEngine::new()), Duration::from_millis(500))
         .with_wire_write_timeout(Duration::from_millis(60))
         .with_stop_admission_timeout(Duration::from_millis(60));
     let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
@@ -312,4 +312,48 @@ async fn stop_write_timeout_does_not_block_past_deadline_on_stalled_retirement()
     let elapsed = started.elapsed();
     assert_eq!(err.status, 504);
     assert!(elapsed < Duration::from_millis(300), "stalled retirement added extra wait past deadline: {elapsed:?}");
+    assert!(!bt.is_generation_live(1), "timed-out generation must be detached synchronously before 504 returns");
+}
+
+/// Regression #10 (type=8 layout) & non-eviction: a type=8 layout with
+/// `code=1 && effective_config.is_display=true` survives `subscribe_inbound_synced`,
+/// and 20 subsequent rejected starts (`code=0`) never evict an active caption.
+#[tokio::test]
+async fn captions_layout_type8_and_rejected_starts_preserve_active_replay() {
+    let bt = Arc::new(BleTransport::new(BleTransportConfig::default()));
+    bt.suspend_recovery().await;
+    let sink = Arc::new(RecordingSink::default());
+    let feed = install_fake_link(&bt, sink.clone());
+    let mut probe_rx = bt.subscribe_inbound();
+
+    let layout = build_display_frame(
+        PROTO_CAPTIONS, 1, 8, &json!({ "sid": "cap-layout-1", "code": 1, "effective_config": { "is_display": true } }),
+    ).unwrap();
+    feed.send(layout).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), probe_rx.recv()).await.unwrap().unwrap();
+
+    // Flood 20 rejected caption starts (code=0): none may evict `cap-layout-1`.
+    for seq in 2..22u16 {
+        let rej = build_display_frame(PROTO_CAPTIONS, seq, 2, &json!({ "sid": format!("rej-{seq}"), "code": 0 })).unwrap();
+        feed.send(rej).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), probe_rx.recv()).await.unwrap().unwrap();
+    }
+    let (_diag, hs, _rx) = bt.subscribe_inbound_synced();
+    assert!(hs.iter().any(|m| m.protocol_id == PROTO_CAPTIONS && m.message_type == Some(8)),
+        "type=8 active layout must remain in replay after rejected starts");
+
+    let c = Arc::new(
+        SessionCoordinator::new(bt.clone(), Arc::new(FakeAudioEngine::new()), Duration::from_millis(500))
+            .with_mic_config(MicModeConfig { demand_mode: DemandMode::On, start_debounce_ms: 0, preempt_captions: false, ..MicModeConfig::default() })
+            .with_peer_reconcile_grace(Duration::from_millis(30)),
+    );
+    let inb = c.spawn_inbound_loop();
+    let dem = c.spawn_mic_demand_loop();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!sink.frames.lock().unwrap().iter().any(|f| {
+        decode_data_frame(f).is_some_and(|m| m.protocol_id == PROTO_PROMPT && m.message_type == Some(PROMPT_TYPE_START))
+    }), "replayed type=8 layout must keep demand blocked");
+    c.shutdown().await;
+    let _ = dem.await;
+    inb.abort();
 }
