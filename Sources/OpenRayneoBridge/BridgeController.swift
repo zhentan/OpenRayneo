@@ -241,14 +241,14 @@ final class BridgeController {
         // Validate playback settings BEFORE acquiring arbitrator ownership so invalid input never strands `.teleprompter`.
         let savedSettings = try JSONDecoder().decode(TeleprompterPlaybackSettings.self, from: JSONSerialization.data(withJSONObject: settings))
 
-        _ = try arbitrator.acquire(.teleprompter, clientOperationID: clientOperationID, allowCurrent: { $0 == .idle || $0 == .teleprompter })
+        _ = try arbitrator.acquire(.teleprompter, clientOperationID: clientOperationID, allowCurrent: { $0 == .idle || $0 == .teleprompter }, allowPeerBusy: "teleprompter")
         var started = false
         var sentToGlasses = false
         defer {
             if !started {
                 teleprompterFollow.stop()
                 if sentToGlasses, transport.isConnected { try? sendTeleprompter(type: 6, action: 1, body: ["action": 1, "did": documentID]) }
-                if activeDocumentID == nil { arbitrator.release(exact: .teleprompter) }
+                if activeDocumentID == nil { arbitrator.release(exact: .teleprompter); arbitrator.setPeerBusy("teleprompter", active: false) }
             }
         }
         if activeDocumentID != nil { try controlTeleprompter("stop", releaseArbitrator: false) }
@@ -316,7 +316,7 @@ final class BridgeController {
             teleprompterFollow.stop()
             try sendTeleprompter(type: 6, action: 1, body: ["action": 1, "did": documentID])
             activeDocumentID = nil; pendingDocumentID = nil; activeTeleprompterClientOperationID = nil
-            if releaseArbitrator { arbitrator.release(exact: .teleprompter) }
+            if releaseArbitrator { arbitrator.release(exact: .teleprompter); arbitrator.setPeerBusy("teleprompter", active: false) }
         default:
             throw BridgeError(status: 404, message: "Unknown teleprompter action")
         }

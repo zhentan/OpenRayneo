@@ -868,11 +868,6 @@ final class SpeechController {
         }
     }
 
-    func stoppedSnapshot(sid: String?) -> [String: Any] {
-        ["running": false, "audioState": "stopped", "source": "glasses", "stopping": false,
-         "sid": sid as Any? ?? NSNull(), "virtualMicrophone": NSNull(), "virtualMicrophones": [], "error": NSNull()]
-    }
-
     func connectionReady(generation _: Int) { demandMonitor?.clearCooldownAndEvaluate() }
     func connectionLost(generation _: Int) { demandMonitor?.notifyRuntimeStateChanged() }
 

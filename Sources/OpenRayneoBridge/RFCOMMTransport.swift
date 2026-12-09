@@ -17,6 +17,7 @@ final class RFCOMMTransport: NSObject {
     var recoverySuspended = false
     var recoveryRunning = false
     var recoveryCycle = 0
+    var recoveryDeadline = Date.distantPast
     var activeRecoveryEpoch = 0
     var demandEpoch = 0
     var everConnected = false
@@ -305,7 +306,7 @@ final class RFCOMMTransport: NSObject {
         )
     }
 
-    func sendInitialVisibility(on writer: RFCOMMChannelWriter) throws {
+    func sendInitialVisibility(on writer: RFCOMMChannelWriter, cycle: Int, epoch: Int, deadline: Date) throws {
         visibilityStateLock.lock()
         let fg = appForeground
         let alreadySent = visibilitySentGeneration == writer.generation && visibilitySentForeground == fg
@@ -313,20 +314,43 @@ final class RFCOMMTransport: NSObject {
         guard !alreadySent else { return }
         let frame = try ProtocolCodec.appVisibilityFrame(sequence: nextVisibilitySequence(), foreground: fg)
         visibilityStateLock.lock(); visibilityAttemptAt = Date(); visibilityStateLock.unlock()
-        do {
-            try writer.write(frame)
-            visibilityStateLock.lock()
-            visibilitySentForeground = fg; visibilitySentGeneration = writer.generation
-            visibilitySentAt = Date(); visibilityError = nil
-            visibilityStateLock.unlock()
+        let tracked = TrackedWriteState(), doneLock = NSLock()
+        var finished = false, writeErr: Error?
+        let visDeadline = min(deadline, Date().addingTimeInterval(8))
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var err: Error?
+            do { try writer.write(frame, tracked: tracked) } catch { err = error }
+            doneLock.lock(); writeErr = err; finished = true; doneLock.unlock()
+            self?.recoveryCondition.lock(); self?.recoveryCondition.broadcast(); self?.recoveryCondition.unlock()
+        }
+        recoveryCondition.lock()
+        while connectionDesired, !recoverySuspended, recoveryCycle == cycle, demandEpoch == epoch {
+            doneLock.lock(); let done = finished; doneLock.unlock()
+            if done { break }
+            if !recoveryCondition.wait(until: visDeadline) { break }
+        }
+        recoveryCondition.unlock()
+        doneLock.lock(); let done = finished; let err = writeErr; doneLock.unlock()
+        if !done {
+            let msg = "Initial visibility send timed out or recovery cancelled"
+            _ = writer.timeoutAction(for: tracked); _ = writer.markRetired()
+            visibilityStateLock.lock(); visibilityError = msg; visibilityStateLock.unlock()
             refreshVisibilitySnapshot()
-        } catch {
-            let msg = (error as? BridgeError)?.message ?? error.localizedDescription
+            recoveryCondition.lock(); recoveryCondition.broadcast(); recoveryCondition.unlock()
+            throw BridgeError(status: 504, message: msg)
+        }
+        if let err {
+            let msg = (err as? BridgeError)?.message ?? err.localizedDescription
             visibilityStateLock.lock(); visibilityError = msg; visibilityStateLock.unlock()
             refreshVisibilitySnapshot()
             retireWriter(writer, reason: "Initial visibility send failed: \(msg)")
-            throw error
+            throw err
         }
+        visibilityStateLock.lock()
+        visibilitySentForeground = fg; visibilitySentGeneration = writer.generation
+        visibilitySentAt = Date(); visibilityError = nil
+        visibilityStateLock.unlock()
+        refreshVisibilitySnapshot()
     }
 
     var displayEvents: [[String: Any]] {

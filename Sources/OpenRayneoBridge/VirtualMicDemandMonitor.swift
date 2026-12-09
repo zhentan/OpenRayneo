@@ -39,8 +39,9 @@ final class VirtualMicDemandMonitor {
 
     struct Callbacks {
         let runtimeState: () -> DemandRuntimeState
+        let isPromptReconciliationPending: () -> Bool
         let startDemand: (DemandStartRequest) -> Bool
-        let stopDemand: (_ sid: String, _ sessionID: UUID, _ ownershipRev: UInt64, _ demandOnly: Bool) -> Void
+        let stopDemand: (_ sid: String, _ sessionID: UUID, _ ownershipRev: UInt64, _ demandOnly: Bool, _ shouldStop: @escaping () -> Bool) -> Void
     }
 
     private let stateLock = NSLock()
@@ -57,7 +58,7 @@ final class VirtualMicDemandMonitor {
 
     private var currentBindingGen: UInt64 = 0
     private var bindingQueue = DispatchQueue(label: "openrayneo.hal-read.0")
-    private var boundDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var boundDeviceID = AudioDeviceID(kAudioObjectUnknown), bindingInFlightDeviceID: AudioDeviceID?
     private var isV4Driver = false, degraded = false
     private var consecutiveHungRetries = 0
 
@@ -90,12 +91,8 @@ final class VirtualMicDemandMonitor {
     var currentDemandMode: VirtualMicDemandMode { stateLock.lock(); defer { stateLock.unlock() }; return demandMode }
 
     func start() {
-        stateLock.lock()
-        guard !started, !stopped else { stateLock.unlock(); return }
-        started = true
-        stateLock.unlock()
-        installSystemDeviceListListener()
-        rebind(isWatchdogRetry: false)
+        stateLock.lock(); guard !started, !stopped else { stateLock.unlock(); return }; started = true; stateLock.unlock()
+        installSystemDeviceListListener(); rebind(isWatchdogRetry: false)
     }
 
     private func clearDebounceLocked() { debounceGen += 1; debounceWork?.cancel(); debounceWork = nil; debounceTarget = nil }
@@ -104,7 +101,7 @@ final class VirtualMicDemandMonitor {
     func stop() {
         stateLock.lock()
         guard !stopped else { stateLock.unlock(); return }
-        stopped = true; currentBindingGen += 1; clearDebounceLocked(); clearGraceLocked()
+        stopped = true; currentBindingGen += 1; bindingInFlightDeviceID = nil; clearDebounceLocked(); clearGraceLocked()
         cooldownWork?.cancel(); cooldownWork = nil
         let sysListener = systemDevicesListener; systemDevicesListener = nil
         let devID = listenedDeviceID; listenedDeviceID = AudioDeviceID(kAudioObjectUnknown)
@@ -131,27 +128,19 @@ final class VirtualMicDemandMonitor {
             if case .null = value { throw BridgeError(status: 400, message: "\(key) cannot be null") }
         }
         if let v = dict["demandMode"] {
-            guard case .string(let s) = v, let m = VirtualMicDemandMode(rawValue: s) else {
-                throw BridgeError(status: 400, message: "demandMode must be auto, off, or on")
-            }
+            guard case .string(let s) = v, let m = VirtualMicDemandMode(rawValue: s) else { throw BridgeError(status: 400, message: "demandMode must be auto, off, or on") }
             patch.demandMode = m
         }
         if let v = dict["sourceMode"] {
-            guard case .string(let s) = v, let src = VirtualMicSourceMode(rawValue: s) else {
-                throw BridgeError(status: 400, message: "sourceMode must be wearer, ambient, or mix")
-            }
+            guard case .string(let s) = v, let src = VirtualMicSourceMode(rawValue: s) else { throw BridgeError(status: 400, message: "sourceMode must be wearer, ambient, or mix") }
             patch.sourceMode = src
         }
         if let v = dict["startDebounceMs"] {
-            guard case .integer(let ms) = v, (0...5_000).contains(ms) else {
-                throw BridgeError(status: 400, message: "startDebounceMs must be an integer between 0 and 5000")
-            }
+            guard case .integer(let ms) = v, (0...5_000).contains(ms) else { throw BridgeError(status: 400, message: "startDebounceMs must be an integer between 0 and 5000") }
             patch.startDebounceMs = ms
         }
         if let v = dict["stopGraceMs"] {
-            guard case .integer(let ms) = v, (0...30_000).contains(ms) else {
-                throw BridgeError(status: 400, message: "stopGraceMs must be an integer between 0 and 30000")
-            }
+            guard case .integer(let ms) = v, (0...30_000).contains(ms) else { throw BridgeError(status: 400, message: "stopGraceMs must be an integer between 0 and 30000") }
             patch.stopGraceMs = ms
         }
         if let v = dict["preemptCaptions"] {
@@ -180,7 +169,7 @@ final class VirtualMicDemandMonitor {
         if shouldStopDemandOwned {
             let rt = callbacks.runtimeState()
             if rt.vmRunning, rt.vmDemandOwned, let sid = rt.vmSID, let sidUUID = rt.vmSessionID {
-                callbacks.stopDemand(sid, sidUUID, rt.vmOwnershipRev, true)
+                callbacks.stopDemand(sid, sidUUID, rt.vmOwnershipRev, true, { [weak self] in self?.currentDemandMode == .off })
             }
         }
         scheduleEvaluation()
@@ -189,30 +178,21 @@ final class VirtualMicDemandMonitor {
 
     func modeStatus() -> [String: Any] {
         let rt = callbacks.runtimeState()
-        stateLock.lock()
+        stateLock.lock(); defer { stateLock.unlock() }
         let snap = currentSnapshotLocked()
-        let result: [String: Any] = [
-            "demandMode": demandMode.rawValue, "sourceMode": sourceMode.rawValue,
-            "startDebounceMs": startDebounceMs, "stopGraceMs": stopGraceMs,
-            "preemptCaptions": preemptCaptions, "activeConsumers": snap.activeConsumers,
-            "demandOwned": rt.vmRunning && rt.vmDemandOwned, "running": rt.vmRunning
-        ]
-        stateLock.unlock()
-        return result
+        return ["demandMode": demandMode.rawValue, "sourceMode": sourceMode.rawValue,
+            "startDebounceMs": startDebounceMs, "stopGraceMs": stopGraceMs, "preemptCaptions": preemptCaptions,
+            "activeConsumers": snap.activeConsumers, "demandOwned": rt.vmRunning && rt.vmDemandOwned, "running": rt.vmRunning]
     }
 
     func virtualMicAdditiveFields(running: Bool, demandOwned: Bool) -> [String: Any] {
-        stateLock.lock()
-        let snap = currentSnapshotLocked()
-        let result: [String: Any] = [
-            "demandMode": demandMode.rawValue, "sourceMode": sourceMode.rawValue,
-            "activeConsumers": snap.activeConsumers, "demandOwned": running && demandOwned
-        ]
-        stateLock.unlock()
-        return result
+        stateLock.lock(); defer { stateLock.unlock() }
+        return ["demandMode": demandMode.rawValue, "sourceMode": sourceMode.rawValue,
+            "activeConsumers": currentSnapshotLocked().activeConsumers, "demandOwned": running && demandOwned]
     }
 
     func isDemandEligibleNow(request: DemandStartRequest) -> Bool {
+        guard !callbacks.isPromptReconciliationPending() else { return false }
         stateLock.lock(); defer { stateLock.unlock() }
         guard !stopped, pendingDismissal == nil, configRev == request.expectedConfigRev else { return false }
         if let until = cooldownUntil, Date() < until { return false }
@@ -261,10 +241,7 @@ final class VirtualMicDemandMonitor {
 
     private func isSuppressedLocked(_ snap: VirtualMicConsumerSnapshot) -> Bool {
         guard let sup = suppressedAt else { return false }
-        if snap.activeConsumers == 0 || snap.epoch != sup.epoch || snap.zeroCrossings > sup.zeroCrossings {
-            suppressedAt = nil
-            return false
-        }
+        if snap.activeConsumers == 0 || snap.epoch != sup.epoch || snap.zeroCrossings > sup.zeroCrossings { suppressedAt = nil; return false }
         return true
     }
 
@@ -273,19 +250,16 @@ final class VirtualMicDemandMonitor {
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self else { return }
             let primary = VirtualMicrophone.resolvePrimaryDeviceID() ?? AudioDeviceID(kAudioObjectUnknown)
-            self.stateLock.lock(); let changed = primary != self.boundDeviceID; self.stateLock.unlock()
-            if changed { self.rebind(isWatchdogRetry: false) }
+            self.stateLock.lock()
+            let coalesce = self.bindingInFlightDeviceID == primary || (self.bindingInFlightDeviceID == nil && primary == self.boundDeviceID)
+            self.stateLock.unlock()
+            if !coalesce { self.rebind(isWatchdogRetry: false, targetDeviceID: primary) }
         }
         stateLock.lock(); systemDevicesListener = block; stateLock.unlock()
         _ = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, halNotifyQueue, block)
     }
 
-    private func removeDeviceListeners(
-        deviceID: AudioDeviceID,
-        stateBlock: AudioObjectPropertyListenerBlock?,
-        stateAddress: AudioObjectPropertyAddress?,
-        aliveBlock: AudioObjectPropertyListenerBlock?
-    ) {
+    private func removeDeviceListeners(deviceID: AudioDeviceID, stateBlock: AudioObjectPropertyListenerBlock?, stateAddress: AudioObjectPropertyAddress?, aliveBlock: AudioObjectPropertyListenerBlock?) {
         guard deviceID != AudioDeviceID(kAudioObjectUnknown) else { return }
         if let stateBlock, var addr = stateAddress { _ = AudioObjectRemovePropertyListenerBlock(deviceID, &addr, halNotifyQueue, stateBlock) }
         if let aliveBlock {
@@ -294,9 +268,13 @@ final class VirtualMicDemandMonitor {
         }
     }
 
-    func rebind(isWatchdogRetry: Bool) {
+    func rebind(isWatchdogRetry: Bool, targetDeviceID: AudioDeviceID? = nil) {
         stateLock.lock()
         guard !stopped else { stateLock.unlock(); return }
+        if !isWatchdogRetry, let target = targetDeviceID,
+           bindingInFlightDeviceID == target || (bindingInFlightDeviceID == nil && boundDeviceID == target) {
+            stateLock.unlock(); return
+        }
         if isWatchdogRetry {
             guard consecutiveHungRetries < Self.maxHungRebindRetries else { degraded = true; stateLock.unlock(); return }
             consecutiveHungRetries += 1
@@ -310,25 +288,36 @@ final class VirtualMicDemandMonitor {
 
         currentBindingGen += 1; let gen = currentBindingGen
         let queue = DispatchQueue(label: "openrayneo.hal-read.\(gen)")
+        let prevBound = boundDeviceID
         bindingQueue = queue; boundDeviceID = AudioDeviceID(kAudioObjectUnknown)
+        if let targetDeviceID { bindingInFlightDeviceID = targetDeviceID }
+        else if isWatchdogRetry { if bindingInFlightDeviceID == nil, prevBound != AudioDeviceID(kAudioObjectUnknown) { bindingInFlightDeviceID = prevBound } }
+        else { bindingInFlightDeviceID = nil }
         isV4Driver = false; hasV4Snapshot = false
         legacyEpoch = gen; lastAppliedLegacyReadStartTicks = 0; legacyRunningClients = 0; legacyZeroCrossings = 0
         let pendingAtAlloc = pendingDismissal
         stateLock.unlock()
 
-        // Arm settlement watchdog IMMEDIATELY on gen allocation so any hang inside HAL remove/resolve/add still retries.
         if let pendingAtAlloc { armSettlementWatchdog(pendingID: pendingAtAlloc.id, bindingGen: gen) }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.removeDeviceListeners(deviceID: oldDevID, stateBlock: oldStateBlock, stateAddress: oldStateAddr, aliveBlock: oldAliveBlock)
         }
         queue.async { [weak self] in
             guard let self else { return }
-            let primaryID = VirtualMicrophone.resolvePrimaryDeviceID() ?? AudioDeviceID(kAudioObjectUnknown)
+            let primaryID = targetDeviceID ?? VirtualMicrophone.resolvePrimaryDeviceID() ?? AudioDeviceID(kAudioObjectUnknown)
+            self.stateLock.lock()
+            guard !self.stopped, self.currentBindingGen == gen else { self.stateLock.unlock(); return }
+            self.bindingInFlightDeviceID = primaryID
+            self.stateLock.unlock()
             var orcsAddr = Self.globalAddr(Self.orcsSelector)
             let supportsV4 = primaryID != AudioDeviceID(kAudioObjectUnknown) && AudioObjectHasProperty(primaryID, &orcsAddr)
             var stateAddr = Self.globalAddr(supportsV4 ? Self.orcsSelector : kAudioDevicePropertyDeviceIsRunningSomewhere)
             let stateBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.dispatchRead(bindingGen: gen, pendingID: nil) }
-            let aliveBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.rebind(isWatchdogRetry: false) }
+            let aliveBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                guard let self else { return }
+                self.stateLock.lock(); let cur = self.currentBindingGen == gen; self.stateLock.unlock()
+                if cur { self.rebind(isWatchdogRetry: false) }
+            }
             if primaryID != AudioDeviceID(kAudioObjectUnknown) {
                 _ = AudioObjectAddPropertyListenerBlock(primaryID, &stateAddr, self.halNotifyQueue, stateBlock)
                 var aliveAddr = Self.globalAddr(kAudioDevicePropertyDeviceIsAlive)
@@ -340,7 +329,7 @@ final class VirtualMicDemandMonitor {
                 self.removeDeviceListeners(deviceID: primaryID, stateBlock: stateBlock, stateAddress: stateAddr, aliveBlock: aliveBlock)
                 return
             }
-            self.boundDeviceID = primaryID; self.isV4Driver = supportsV4
+            self.boundDeviceID = primaryID; self.bindingInFlightDeviceID = nil; self.isV4Driver = supportsV4
             if primaryID != AudioDeviceID(kAudioObjectUnknown) {
                 self.listenedDeviceID = primaryID; self.deviceStateListener = stateBlock
                 self.deviceStateListenerAddress = stateAddr; self.deviceAliveListener = aliveBlock
@@ -357,9 +346,7 @@ final class VirtualMicDemandMonitor {
         }
     }
 
-    private func performSettlingRead(forPendingID pendingID: UUID, bindingGen: UInt64) {
-        dispatchRead(bindingGen: bindingGen, pendingID: pendingID)
-    }
+    private func performSettlingRead(forPendingID pendingID: UUID, bindingGen: UInt64) { dispatchRead(bindingGen: bindingGen, pendingID: pendingID) }
 
     private func armSettlementWatchdog(pendingID: UUID, bindingGen: UInt64) {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.settlementWatchdogSeconds) { [weak self] in
@@ -467,7 +454,7 @@ final class VirtualMicDemandMonitor {
         case .off:
             clearDebounceLocked(); clearGraceLocked(); stateLock.unlock()
             if rt.vmRunning, rt.vmDemandOwned, let sid = rt.vmSID, let sidUUID = rt.vmSessionID {
-                callbacks.stopDemand(sid, sidUUID, rt.vmOwnershipRev, true)
+                callbacks.stopDemand(sid, sidUUID, rt.vmOwnershipRev, true, { [weak self] in self?.currentDemandMode == .off })
             }
         case .on:
             clearGraceLocked(); clearDebounceLocked()
@@ -479,7 +466,8 @@ final class VirtualMicDemandMonitor {
         case .auto:
             if snap.activeConsumers > 0 && !suppressed && !pending {
                 clearGraceLocked()
-                guard !startInFlight, !rt.vmRunning, rt.linkReady, !rt.reconciliationPending else { stateLock.unlock(); return }
+                if rt.reconciliationPending || !rt.linkReady || rt.vmRunning { clearDebounceLocked(); stateLock.unlock(); return }
+                guard !startInFlight else { stateLock.unlock(); return }
                 let req = DemandStartRequest(isAuto: true, expectedGeneration: rt.generation, expectedConfigRev: cfgRev,
                     expectedEpoch: snap.epoch, expectedZeroCrossings: snap.zeroCrossings, preemptCaptions: preempt)
                 if debounceMs == 0 { clearDebounceLocked(); stateLock.unlock(); launchDemandStart(req); return }
@@ -505,7 +493,11 @@ final class VirtualMicDemandMonitor {
                 guard snap.activeConsumers == 0, rt.vmRunning, rt.vmDemandOwned,
                       let sid = rt.vmSID, let sidUUID = rt.vmSessionID else { clearGraceLocked(); stateLock.unlock(); return }
                 let capturedRev = rt.vmOwnershipRev
-                if graceMs == 0 { clearGraceLocked(); stateLock.unlock(); callbacks.stopDemand(sid, sidUUID, capturedRev, true); return }
+                if graceMs == 0 {
+                    clearGraceLocked(); stateLock.unlock()
+                    let recheck: () -> Bool = { [weak self] in self?.canStopAutoGrace(cfgRev: cfgRev, epoch: snap.epoch, zeroCrossings: snap.zeroCrossings) ?? false }
+                    callbacks.stopDemand(sid, sidUUID, capturedRev, true, recheck); return
+                }
                 let target = GraceTarget(sid: sid, rev: capturedRev, epoch: snap.epoch, zeroCrossings: snap.zeroCrossings, configRev: cfgRev)
                 if graceWork != nil {
                     if graceTarget == target { stateLock.unlock(); return }
@@ -515,19 +507,25 @@ final class VirtualMicDemandMonitor {
                 let work = DispatchWorkItem { [weak self] in
                     guard let self else { return }
                     self.stateLock.lock()
-                    let cur = self.currentSnapshotLocked()
-                    let ok = !self.stopped && self.demandMode == .auto && self.graceGen == capturedGrace
-                        && self.configRev == cfgRev && cur.activeConsumers == 0
-                        && cur.epoch == snap.epoch && cur.zeroCrossings == snap.zeroCrossings
                     if self.graceGen == capturedGrace { self.graceWork = nil; self.graceTarget = nil }
                     self.stateLock.unlock()
-                    if ok { self.callbacks.stopDemand(sid, sidUUID, capturedRev, true) }
+                    let recheck: () -> Bool = { [weak self] in
+                        self?.canStopAutoGrace(cfgRev: cfgRev, epoch: snap.epoch, zeroCrossings: snap.zeroCrossings, graceGen: capturedGrace) ?? false
+                    }
+                    if recheck() { self.callbacks.stopDemand(sid, sidUUID, capturedRev, true, recheck) }
                 }
                 graceWork = work; graceTarget = target
                 evalQueue.asyncAfter(deadline: .now() + .milliseconds(graceMs), execute: work)
                 stateLock.unlock()
             }
         }
+    }
+
+    private func canStopAutoGrace(cfgRev: UInt64, epoch: UInt64, zeroCrossings: UInt64, graceGen expected: UInt64? = nil) -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        let cur = currentSnapshotLocked()
+        return !stopped && demandMode == .auto && configRev == cfgRev && (expected == nil || graceGen == expected)
+            && cur.activeConsumers == 0 && cur.epoch == epoch && cur.zeroCrossings == zeroCrossings
     }
 
     private func launchDemandStart(_ req: DemandStartRequest) {
@@ -542,15 +540,13 @@ final class VirtualMicDemandMonitor {
 
     private func setFailureCooldown() {
         stateLock.lock()
-        cooldownUntil = Date().addingTimeInterval(Self.failureCooldownSeconds)
-        cooldownWork?.cancel()
+        cooldownUntil = Date().addingTimeInterval(Self.failureCooldownSeconds); cooldownWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.stateLock.lock(); self.cooldownWork = nil; self.stateLock.unlock()
             self.scheduleEvaluation()
         }
-        cooldownWork = work
-        evalQueue.asyncAfter(deadline: .now() + Self.failureCooldownSeconds, execute: work)
+        cooldownWork = work; evalQueue.asyncAfter(deadline: .now() + Self.failureCooldownSeconds, execute: work)
         stateLock.unlock()
     }
 }

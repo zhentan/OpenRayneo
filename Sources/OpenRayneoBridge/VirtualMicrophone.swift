@@ -50,39 +50,47 @@ final class PendingSpeechStart {
     let id = UUID(), ownerKind: StopOwnerKind, demandOwned: Bool, clientOperationID: String?
     let completion = DispatchGroup()
     private let stateLock = NSLock()
-    private var cancelledFlag = false, storedSID: String?, storedEarlyClose: EarlySpeechClose?, storedStopTimeoutError: BridgeError?
+    private var cancelledFlag = false, storedSID: String?, storedEarlyClose: EarlySpeechClose?, storedStopTimeoutError: BridgeError?, storedTerminalResponse: [String: Any]?
     var isCancelled: Bool { stateLock.lock(); defer { stateLock.unlock() }; return cancelledFlag }
     var assignedSID: String? { stateLock.lock(); defer { stateLock.unlock() }; return storedSID }
     var earlyClosed: EarlySpeechClose? { stateLock.lock(); defer { stateLock.unlock() }; return storedEarlyClose }
     var stopTimeoutError: BridgeError? { stateLock.lock(); defer { stateLock.unlock() }; return storedStopTimeoutError }
+    var terminalResponse: [String: Any]? { stateLock.lock(); defer { stateLock.unlock() }; return storedTerminalResponse }
     func markCancelled() { stateLock.lock(); cancelledFlag = true; stateLock.unlock() }
     func setAssignedSID(_ sid: String) { stateLock.lock(); storedSID = sid; stateLock.unlock() }
     func recordEarlyClose(phase: String, reason: Int, eventTicks: UInt64) {
         stateLock.lock(); if storedEarlyClose == nil { storedEarlyClose = EarlySpeechClose(phase: phase, reason: reason, eventTicks: eventTicks) }; stateLock.unlock()
     }
     func setStopTimeoutError(_ err: BridgeError) { stateLock.lock(); storedStopTimeoutError = err; stateLock.unlock() }
+    func setTerminalResponse(_ response: [String: Any]) { stateLock.lock(); storedTerminalResponse = response; stateLock.unlock() }
     init(ownerKind: StopOwnerKind, demandOwned: Bool, clientOperationID: String?) {
         self.ownerKind = ownerKind; self.demandOwned = demandOwned; self.clientOperationID = clientOperationID
     }
 }
 
 final class PendingStopRequest<T> {
+    let deadline: DispatchTime
     let done = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var admitted = false, timedOut = false, result: Result<T, Error>?
-    func tryClaimAdmission() -> Bool { lock.lock(); defer { lock.unlock() }; guard !timedOut else { return false }; admitted = true; return true }
+    init(deadline: DispatchTime) { self.deadline = deadline }
+    func tryClaimAdmission() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !timedOut, DispatchTime.now() < deadline else { timedOut = true; return false }
+        admitted = true; return true
+    }
     func complete(_ value: Result<T, Error>) { lock.lock(); result = value; lock.unlock(); done.signal() }
-    func wait(until deadline: DispatchTime) throws -> T {
+    func wait() throws -> T {
         if done.wait(timeout: deadline) == .timedOut {
             lock.lock()
-            if !admitted { timedOut = true; lock.unlock(); throw BridgeError(status: 504, message: "Stop request timed out before admission") }
+            let res = result
+            if !admitted { timedOut = true }
             lock.unlock()
-            _ = done.wait(timeout: .now() + .seconds(2))
-            lock.lock(); let res = result; lock.unlock()
-            guard let res else { throw BridgeError(status: 504, message: "Stop request timed out") }
-            return try res.get()
+            if let res { return try res.get() }
+            throw BridgeError(status: 504, message: "Stop request timed out")
         }
-        lock.lock(); let res = result!; lock.unlock()
+        lock.lock(); let res = result; lock.unlock()
+        guard let res else { throw BridgeError(status: 504, message: "Stop request timed out") }
         return try res.get()
     }
 }

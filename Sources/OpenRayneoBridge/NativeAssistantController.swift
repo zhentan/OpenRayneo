@@ -265,7 +265,6 @@ final class NativeAssistantController {
                 return true
             }
             guard admitted2 else {
-                _ = sendBoundedStopRC2(on: writer)
                 throw BridgeError(status: 409, message: "原生助手启动在第一步后被取消。")
             }
 
@@ -430,10 +429,28 @@ final class NativeAssistantController {
         }
         if sendStop, let writer = writerToUse, writer.isUsable {
             if !sendBoundedStopRC2(on: writer) {
+                if let op = matchedOp {
+                    let expected = SessionOwner.nativeAssistantStarting(op.opID, generation: op.writer.generation)
+                    queue.sync {
+                        op.feed.append("end", round: op.wakeID); op.feed.finish()
+                        if self.feed === op.feed { self.feed = nil }
+                        if !self.capturing { self.decoder = nil }
+                        if writer.isRetired { self.arbitrator.release(exact: expected) }
+                        else if self.arbitrator.transition(from: expected, to: .nativeAssistantUncertain(generation: op.writer.generation)) {
+                            self.uncertain = true; self.capturingGeneration = op.writer.generation
+                        }
+                    }
+                }
                 throw BridgeError(status: 504, message: "Native assistant stop command timed out")
             }
         }
         return (200, queue.sync {
+            if let op = matchedOp {
+                op.feed.append("end", round: op.wakeID); op.feed.finish()
+                if feed === op.feed { feed = nil }
+                if !capturing { decoder = nil }
+                arbitrator.release(exact: .nativeAssistantStarting(op.opID, generation: op.writer.generation))
+            }
             if captureID == targetCaptureID, (capturingOpID == nil || capturingOpID == targetOpID) {
                 finishCapture()
             }
@@ -455,9 +472,29 @@ final class NativeAssistantController {
         op.feed.append("end", round: op.wakeID); op.feed.finish()
         if feed === op.feed { feed = nil }
         decoder = nil
-        arbitrator.release(exact: .nativeAssistantStarting(op.opID, generation: op.writer.generation))
+        let expectedOwner = SessionOwner.nativeAssistantStarting(op.opID, generation: op.writer.generation)
         if sendStopIfNeeded, (prior == .firstSent || prior == .writingSecond || prior == .writingFirst), op.writer.isUsable {
-            wireQueue.async { [weak self] in _ = self?.sendBoundedStopRC2(on: op.writer) }
+            retainOwnerUntilBoundedStop(owner: expectedOwner, writer: op.writer)
+        } else {
+            arbitrator.release(exact: expectedOwner)
+        }
+    }
+
+    private func retainOwnerUntilBoundedStop(owner: SessionOwner, writer: RFCOMMChannelWriter) {
+        let gen = writer.generation
+        wireQueue.async { [weak self] in
+            guard let self else { return }
+            let ok = self.sendBoundedStopRC2(on: writer)
+            if ok || writer.isRetired {
+                self.arbitrator.release(exact: owner)
+            } else {
+                self.queue.async { [weak self] in
+                    guard let self else { return }
+                    if self.arbitrator.transition(from: owner, to: .nativeAssistantUncertain(generation: gen)) {
+                        self.uncertain = true; self.capturingGeneration = gen
+                    }
+                }
+            }
         }
     }
 
@@ -505,24 +542,31 @@ final class NativeAssistantController {
         guard capturing else { return }
         failure = message
         if let id = captureID { feed?.append("gap", round: id) }
-        if let writer = transport.currentWriter() {
-            wireQueue.async { [weak self] in _ = self?.sendBoundedStopRC2(on: writer) }
+        if let writer = transport.currentWriter(), let opID = capturingOpID, let gen = capturingGeneration, writer.generation == gen {
+            stopWork?.cancel(); stopWork = nil
+            if let id = captureID { diagnosticRecording.finish(captureID: id, reason: "capture_error", incomplete: true); feed?.append("end", round: id); feed?.finish() }
+            capturing = false; decoder = nil; capturingOpID = nil; activeClientOperationID = nil
+            retainOwnerUntilBoundedStop(owner: .nativeAssistantCapturing(opID, generation: gen), writer: writer)
+            return
         }
         finishCapture(reason: "capture_error", incomplete: true)
     }
 
     private func finishCapture(reason: String = "capture_end", incomplete: Bool = false, releaseGeneration: Int? = nil) {
         stopWork?.cancel(); stopWork = nil
+        let wasActiveOrUncertain = capturing || uncertain
         if capturing, let id = captureID { diagnosticRecording.finish(captureID: id, reason: reason, incomplete: incomplete) }
         if capturing, let id = captureID { feed?.append("end", round: id); feed?.finish() }
         let gen = releaseGeneration ?? capturingGeneration
         let opID = capturingOpID
         capturing = false; uncertain = false; decoder = nil; capturingOpID = nil; activeClientOperationID = nil
+        guard wasActiveOrUncertain || releaseGeneration != nil else { return }
+        capturingGeneration = nil
         arbitrator.release { owner in
             switch owner {
-            case .nativeAssistantCapturing(let id, let g): return id == opID || (gen != nil && g == gen)
+            case .nativeAssistantCapturing(let id, let g): return (opID != nil && id == opID) || (releaseGeneration != nil && g == releaseGeneration)
             case .nativeAssistantUncertain(let g): return gen == nil || g == gen
-            case .nativeAssistantStarting(let id, let g): return id == opID || (gen != nil && g == gen)
+            case .nativeAssistantStarting(_, let g): return releaseGeneration != nil && g == releaseGeneration
             default: return false
             }
         }

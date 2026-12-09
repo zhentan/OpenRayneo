@@ -14,10 +14,14 @@ final class NativeRecordingController {
     private var sequence: UInt16 = 0x8000
     private var captures: [String: NativeRecordingCapture] = [:]
     private var selectedUUID: String?
+    private var localArbitratorOwned = false
     private var activeUUID: String? {
         didSet {
-            if activeUUID != nil { arbitrator?.transitionIfMatching({ $0 != .nativeRecording }, to: .nativeRecording) }
-            else if oldValue != nil { arbitrator?.release(exact: .nativeRecording) }
+            if activeUUID != nil { if !localArbitratorOwned { arbitrator?.setPeerBusy("nativeRecording", active: true) } }
+            else if oldValue != nil {
+                if localArbitratorOwned { localArbitratorOwned = false; arbitrator?.release(exact: .nativeRecording) }
+                arbitrator?.setPeerBusy("nativeRecording", active: false)
+            }
         }
     }
     private var offlineItems: [[String: Any]] = []
@@ -76,12 +80,9 @@ final class NativeRecordingController {
                     capture.entry.origin = "live"
                     capture.establishLiveStart(observedAt: Date(), requestedByMac: true)
                     capture.entry.state = "starting"; try capture.save(force: true)
-                    activeUUID = newUUID; selectedUUID = newUUID; requestedMode = mode
+                    localArbitratorOwned = true; activeUUID = newUUID; selectedUUID = newUUID; requestedMode = mode
                 }
-            } catch {
-                arbitrator?.release(exact: .nativeRecording)
-                throw error
-            }
+            } catch { arbitrator?.release(exact: .nativeRecording); throw error }
             do { try send(type: 1, body: ["uuid": newUUID, "sid": newSID, "type": 1, "mode": mode, "action": 1]) }
             catch {
                 queue.sync { self.error = error.localizedDescription; captures[newUUID]?.entry.state = "failed"; activeUUID = nil }

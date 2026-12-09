@@ -69,7 +69,7 @@ extension BridgeController {
         case 5: teleprompterPaused = false; teleprompterFollow.setPaused(false)
         case 6:
             teleprompterFollow.stop(); activeDocumentID = nil; pendingDocumentID = nil; activeTeleprompterClientOperationID = nil
-            arbitrator.release(exact: .teleprompter)
+            arbitrator.release(exact: .teleprompter); arbitrator.setPeerBusy("teleprompter", active: false)
         default: break
         }
         if action == 1 {
@@ -86,7 +86,7 @@ extension BridgeController {
         }
         if activeDocumentID == did || pendingDocumentID == did { return }
         teleprompterFollow.stop()
-        if activeDocumentID != nil { arbitrator.release(exact: .teleprompter) }
+        if activeDocumentID != nil { arbitrator.release(exact: .teleprompter); arbitrator.setPeerBusy("teleprompter", active: false) }
         activeDocumentID = nil; pendingDocumentID = did; lastDocumentID = did; activeTeleprompterClientOperationID = nil
         activeDocumentText = document.text; activeTeleprompterSettings = document.settings.wireBody
         teleprompterPageOffset = 0; teleprompterHighlightOffset = 0; teleprompterPaused = false; teleprompterError = nil
@@ -106,8 +106,10 @@ extension BridgeController {
             try sendTeleprompter(type: 3, action: 2, body: ["action": 2, "did": did, "code": 2])
             throw BridgeError(status: 409, message: "眼镜请求播放的稿件与已准备稿件不一致")
         }
+        var acquired = false
         do {
-            _ = try arbitrator.acquire(.teleprompter, allowCurrent: { $0 == .idle || $0 == .teleprompter })
+            _ = try arbitrator.acquire(.teleprompter, allowCurrent: { $0 == .idle || $0 == .teleprompter }, allowPeerBusy: "teleprompter")
+            acquired = true
             if activeTeleprompterSettings["scroll"] as? Int == 1 {
                 try teleprompterFollow.start(did: did, text: activeDocumentText, settings: activeTeleprompterSettings)
                 teleprompterFollow.seek(byteOffset: teleprompterHighlightOffset)
@@ -119,7 +121,8 @@ extension BridgeController {
             try sendTeleprompter(type: 3, action: 2, body: response)
             activeDocumentID = did; pendingDocumentID = nil; activeTeleprompterClientOperationID = nil; teleprompterPaused = false; teleprompterError = nil
         } catch {
-            teleprompterFollow.stop(); arbitrator.release(exact: .teleprompter)
+            teleprompterFollow.stop()
+            if acquired { arbitrator.release(exact: .teleprompter) }
             try? sendTeleprompter(type: 3, action: 2, body: ["action": 2, "did": did, "code": 2])
             throw error
         }
@@ -172,7 +175,8 @@ extension BridgeController {
         cacheFollowPosition()
         if state == 3 {
             teleprompterFollow.stop(); activeDocumentID = nil; pendingDocumentID = nil; activeTeleprompterClientOperationID = nil
-            teleprompterPaused = false; teleprompterError = nil; arbitrator.release(exact: .teleprompter)
+            teleprompterPaused = false; teleprompterError = nil
+            arbitrator.release(exact: .teleprompter); arbitrator.setPeerBusy("teleprompter", active: false)
             return teleprompterStatus
         }
         guard let did = reply["did"] as? String, !did.isEmpty, let document = try teleprompterRepository.load(did: did) else {
@@ -193,8 +197,8 @@ extension BridgeController {
         lastDocumentID = did; activeDocumentText = document.text; activeTeleprompterSettings = restoredSettings
         activeDocumentID = state == 4 ? nil : did; pendingDocumentID = state == 4 ? did : nil
         activeTeleprompterClientOperationID = nil
-        if state == 4 { arbitrator.release(exact: .teleprompter) }
-        else { arbitrator.transitionIfMatching({ $0 != .teleprompter }, to: .teleprompter) }
+        if state == 4 { arbitrator.release(exact: .teleprompter); arbitrator.setPeerBusy("teleprompter", active: false) }
+        else if arbitrator.currentOwner != .teleprompter { arbitrator.setPeerBusy("teleprompter", active: true) }
         teleprompterPaused = state == 2; teleprompterError = nil
         if state != 4, restoredSettings["scroll"] as? Int == 1 {
             do {

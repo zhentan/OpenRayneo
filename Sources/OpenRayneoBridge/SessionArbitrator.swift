@@ -49,23 +49,23 @@ final class SessionArbitrator {
 
     private let arbitratorLock = NSLock()
     private var owner: SessionOwner = .idle
+    private var peerBusy: Set<String> = []
     private var replacementToken: UUID?
     private var replacementCancelled = false
     private var cancelledOperations: [String] = []
     private var changeHandler: (() -> Void)?
 
-    func setChangeHandler(_ handler: (() -> Void)?) {
-        arbitratorLock.lock(); changeHandler = handler; arbitratorLock.unlock()
-    }
+    func setChangeHandler(_ handler: (() -> Void)?) { arbitratorLock.lock(); changeHandler = handler; arbitratorLock.unlock() }
+    var currentOwner: SessionOwner { arbitratorLock.lock(); defer { arbitratorLock.unlock() }; return owner }
+    var hasActiveReplacement: Bool { arbitratorLock.lock(); defer { arbitratorLock.unlock() }; return replacementToken != nil }
 
-    var currentOwner: SessionOwner {
-        arbitratorLock.lock(); defer { arbitratorLock.unlock() }
-        return owner
-    }
-
-    var hasActiveReplacement: Bool {
-        arbitratorLock.lock(); defer { arbitratorLock.unlock() }
-        return replacementToken != nil
+    func setPeerBusy(_ activity: String, active: Bool) {
+        var notify: (() -> Void)?
+        arbitratorLock.lock()
+        let changed = active ? peerBusy.insert(activity).inserted : (peerBusy.remove(activity) != nil)
+        if changed { notify = changeHandler }
+        arbitratorLock.unlock()
+        notify?()
     }
 
     func recordCancelledClientOperation(_ clientOperationID: String) {
@@ -91,7 +91,8 @@ final class SessionArbitrator {
         _ next: SessionOwner,
         clientOperationID: String? = nil,
         replacementToken requiredToken: UUID? = nil,
-        allowCurrent: (SessionOwner) -> Bool = { $0 == .idle }
+        allowCurrent: (SessionOwner) -> Bool = { $0 == .idle },
+        allowPeerBusy: String? = nil
     ) throws -> SessionOwner {
         var notify: (() -> Void)?
         arbitratorLock.lock()
@@ -108,6 +109,10 @@ final class SessionArbitrator {
             arbitratorLock.unlock()
             throw BridgeError(status: 409, message: "A virtual microphone replacement is already in progress")
         }
+        if let blocking = peerBusy.first(where: { $0 != allowPeerBusy }) {
+            arbitratorLock.unlock()
+            throw BridgeError(status: 409, message: blocking == "nativeRecording" ? "Native recording is active" : "Stop the teleprompter session first")
+        }
         guard allowCurrent(owner) else {
             let current = owner
             arbitratorLock.unlock()
@@ -115,6 +120,7 @@ final class SessionArbitrator {
         }
         let prior = owner
         owner = next
+        if let allowPeerBusy { peerBusy.remove(allowPeerBusy) }
         notify = changeHandler
         arbitratorLock.unlock()
         notify?()
@@ -144,27 +150,18 @@ final class SessionArbitrator {
         notify?()
     }
 
-    func release(ifMatching predicate: (SessionOwner) -> Bool) {
-        transitionIfMatching(predicate, to: .idle)
-    }
-
-    func release(exact expected: SessionOwner) {
-        _ = transition(from: expected, to: .idle)
-    }
+    func release(ifMatching predicate: (SessionOwner) -> Bool) { transitionIfMatching(predicate, to: .idle) }
+    func release(exact expected: SessionOwner) { _ = transition(from: expected, to: .idle) }
 
     func beginReplacementReservation() -> UUID? {
         arbitratorLock.lock(); defer { arbitratorLock.unlock() }
         guard replacementToken == nil else { return nil }
-        let token = UUID()
-        replacementToken = token
-        replacementCancelled = false
+        let token = UUID(); replacementToken = token; replacementCancelled = false
         return token
     }
 
     func cancelActiveReplacement() {
-        arbitratorLock.lock()
-        if replacementToken != nil { replacementCancelled = true }
-        arbitratorLock.unlock()
+        arbitratorLock.lock(); if replacementToken != nil { replacementCancelled = true }; arbitratorLock.unlock()
     }
 
     func isReplacementValid(_ token: UUID) -> Bool {

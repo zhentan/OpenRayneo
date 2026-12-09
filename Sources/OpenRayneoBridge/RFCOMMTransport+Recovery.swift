@@ -54,8 +54,11 @@ extension RFCOMMTransport {
         if isConnected, isBLEReady { return }
         guard let (cycle, epoch) = requested else { throw BridgeError(status: 503, message: "Connection recovery is suspended") }
         recoveryCondition.lock(); defer { recoveryCondition.unlock() }
+        let waitDeadline = recoveryDeadline
         while recoveryRunning, recoveryCycle == cycle, demandEpoch == epoch {
-            recoveryCondition.wait()
+            if !recoveryCondition.wait(until: waitDeadline) {
+                throw BridgeError(status: 504, message: linkError ?? "Connection recovery timed out")
+            }
         }
         guard demandEpoch == epoch, recoveryCycle == cycle, isConnected, isBLEReady else {
             throw BridgeError(status: 503, message: linkError ?? "Connection preparation was cancelled or superseded")
@@ -74,9 +77,9 @@ extension RFCOMMTransport {
         retryWork?.cancel(); retryWork = nil; nextRetryAt = nil
         recoveryCycle += 1; recoveryRunning = true; recoveryAttempt = 0
         recoveryReason = reason; linkPhase = "recovering"; linkError = nil
-        let cycle = recoveryCycle, epoch = demandEpoch
-        activeRecoveryEpoch = epoch
-        recoveryQueue.async { [weak self] in self?.recover(cycle: cycle, epoch: epoch) }
+        let cycle = recoveryCycle, epoch = demandEpoch, deadline = Date().addingTimeInterval(45)
+        recoveryDeadline = deadline; activeRecoveryEpoch = epoch
+        recoveryQueue.async { [weak self] in self?.recover(cycle: cycle, epoch: epoch, deadline: deadline) }
         return (cycle, epoch)
     }
 
@@ -85,8 +88,7 @@ extension RFCOMMTransport {
         return connectionDesired && !recoverySuspended && recoveryCycle == cycle && demandEpoch == epoch
     }
 
-    func recover(cycle: Int, epoch: Int) {
-        let deadline = Date().addingTimeInterval(45)
+    func recover(cycle: Int, epoch: Int, deadline: Date) {
         var failure: String?
         var openedWriter: RFCOMMChannelWriter?
         for attempt in 1...3 {
@@ -245,8 +247,9 @@ extension RFCOMMTransport {
             throw BridgeError(status: 503, message: "RayNeo iO RFCOMM channel \(selected) failed to open: \(openResult)")
         }
         let writer = RFCOMMChannelWriter(channel: openedChannel, generation: generation)
-        do { try sendInitialVisibility(on: writer) }
-        catch { trace("App visibility notification failed: \(visibilityError ?? error.localizedDescription)") }
+        var visFailure: Error?
+        do { try sendInitialVisibility(on: writer, cycle: cycle, epoch: epoch, deadline: deadline) }
+        catch { visFailure = error; trace("App visibility notification failed: \(visibilityError ?? error.localizedDescription)") }
         recoveryCondition.lock()
         let install = connectionDesired && !recoverySuspended && recoveryCycle == cycle && demandEpoch == epoch
             && isBLEReady && !writer.isRetired && openedChannel.isOpen()
@@ -254,7 +257,8 @@ extension RFCOMMTransport {
         recoveryCondition.unlock()
         guard install else {
             _ = writer.markRetired(); closeCandidateChannel(openedChannel, delegate: delegate)
-            throw BridgeError(status: 503, message: "SPP link closed during initial visibility send")
+            recoveryCondition.lock(); recoveryCondition.broadcast(); recoveryCondition.unlock()
+            throw visFailure ?? BridgeError(status: 503, message: "SPP link closed during initial visibility send")
         }
         return writer
     }
