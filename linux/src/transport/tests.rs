@@ -58,7 +58,7 @@ pub(crate) fn test_processor() -> BleProtocolProcessor {
 }
 
 /// An authenticated in-memory link, as `gatt::establish` would return it.
-fn fake_established(sink: Arc<dyn FrameSink>, notify: ByteStream) -> Established {
+pub(super) fn fake_established(sink: Arc<dyn FrameSink>, notify: ByteStream) -> Established {
     Established {
         link: sink,
         probe: None,
@@ -92,7 +92,7 @@ pub(crate) async fn next_event(rx: &mut broadcast::Receiver<InboundEvent>) -> In
         .unwrap()
 }
 
-async fn wait_until(what: &str, cond: impl Fn() -> bool) {
+pub(super) async fn wait_until(what: &str, cond: impl Fn() -> bool) {
     for _ in 0..200 {
         if cond() {
             return;

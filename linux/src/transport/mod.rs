@@ -17,7 +17,7 @@ use self::ble::{mark_lost, mark_ready, run_notify_loop, run_outbound_writer, OUT
 use self::gatt::{bt_err, DeviceRetirement, DisconnectProbe, Established};
 use self::recovery::{drive_recovery, RecoverySupervisor};
 use crate::types::{
-    BleTransportConfig, BridgeError, GlassesTransport, InboundEvent, PreWriteCheck,
+    BleTransportConfig, BridgeError, GlassesTransport, InboundEvent, PreWriteCheck, RemoteMessage,
     TransportDiagnostics,
 };
 use async_trait::async_trait;
@@ -70,6 +70,7 @@ struct ActiveLink {
     writer: JoinHandle<()>,
     probe: Option<Arc<dyn DisconnectProbe>>,
     generation: u64,
+    handshake: Vec<RemoteMessage>,
 }
 
 struct Inner {
@@ -255,7 +256,7 @@ impl Inner {
         };
         let _ = self.tx.send(InboundEvent::LinkReady {
             generation,
-            handshake: est.early_inbound,
+            handshake: est.early_inbound.clone(),
         });
         let (writer_tx, writer_rx) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
         let writer_inner = self.clone();
@@ -274,7 +275,10 @@ impl Inner {
             let reason = run_notify_loop(generation, notify, link_down, processor, reader_writer_tx, reader_tx).await;
             reader_inner.trigger_async_retire(generation, reason);
         });
-        *active = Some(ActiveLink { sink: est.link, writer_tx, reader, writer, probe: est.probe, generation });
+        *active = Some(ActiveLink {
+            sink: est.link, writer_tx, reader, writer, probe: est.probe, generation,
+            handshake: est.early_inbound,
+        });
         supervisor.on_connected();
         drop(active);
         drop(supervisor);
@@ -414,9 +418,13 @@ impl Inner {
             }
             let foreground = established.processor.foreground_frame()?;
             if let Err(err) = established.link.write_frame(&foreground).await {
-                let _ = self.retire_provisional_bounded(established.link, established.probe, caller_deadline).await;
-                self.record_error(&err);
-                return Err(err);
+                let out = self
+                    .retire_provisional_bounded(established.link, established.probe, caller_deadline)
+                    .await
+                    .err()
+                    .unwrap_or(err);
+                self.record_error(&out);
+                return Err(out);
             }
             self.install(established, mode, caller_deadline).await
         })
@@ -486,12 +494,19 @@ impl GlassesTransport for BleTransport {
 
     fn subscribe_inbound(&self) -> broadcast::Receiver<InboundEvent> { self.inner.tx.subscribe() }
 
-    fn subscribe_inbound_synced(&self) -> (TransportDiagnostics, broadcast::Receiver<InboundEvent>) {
+    fn subscribe_inbound_synced(
+        &self,
+    ) -> (TransportDiagnostics, Vec<RemoteMessage>, broadcast::Receiver<InboundEvent>) {
         let supervisor = self.inner.supervisor.lock().unwrap();
-        let _active = self.inner.active.lock().unwrap();
+        let active = self.inner.active.lock().unwrap();
         let mut diag = self.inner.diag.lock().unwrap().clone();
         diag.recovery_suspended = supervisor.is_suspended();
-        (diag, self.inner.tx.subscribe())
+        let handshake = active
+            .as_ref()
+            .filter(|a| diag.data_channel_ready && a.generation == diag.connection_generation)
+            .map(|a| a.handshake.clone())
+            .unwrap_or_default();
+        (diag, handshake, self.inner.tx.subscribe())
     }
 
     async fn interrupt_data_channel(&self) { self.interrupt_inner(None).await; }
@@ -527,12 +542,17 @@ impl BleTransport {
         let picked = self.inner.active.lock().unwrap().as_ref()
             .map(|a| (a.generation, a.sink.clone(), a.sink.is_poisoned()));
         let (generation, sink) = match picked {
+            Some((gen, _, _)) if expected_gen.is_some_and(|e| e != gen) => {
+                return Err(BridgeError::service_unavailable(
+                    "BLE data channel generation changed or is not ready",
+                ));
+            }
             Some((gen, _, true)) => {
                 self.inner.trigger_async_retire(gen, "BLE link poisoned".into());
                 return Err(BridgeError::service_unavailable("BLE link is poisoned"));
             }
-            Some((gen, sink, false)) if expected_gen.is_none_or(|e| e == gen) => (gen, sink),
-            _ => {
+            Some((gen, sink, false)) => (gen, sink),
+            None => {
                 let msg = if expected_gen.is_some() {
                     "BLE data channel generation changed or is not ready"
                 } else {
@@ -571,3 +591,5 @@ impl BleTransport {
 
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod regression_tests;

@@ -34,14 +34,25 @@ async fn retire_bounded(
     retire_provisional: &(dyn Fn(DeviceRetirement) -> watch::Receiver<bool> + Send + Sync),
     caller_deadline: tokio::time::Instant,
     retirement: DeviceRetirement,
-) {
+) -> Result<(), BridgeError> {
     let mut done = retire_provisional(retirement);
-    let _ = tokio::time::timeout_at(caller_deadline, done.wait_for(|&d| d)).await;
+    let completed = tokio::time::timeout_at(caller_deadline, done.wait_for(|&d| d))
+        .await
+        .is_ok_and(|r| r.is_ok());
+    if completed {
+        Ok(())
+    } else {
+        Err(BridgeError::service_unavailable(
+            "BLE provisional link disconnect did not finish within budget",
+        ))
+    }
 }
 
 /// Ensures EVERY post-acquisition error path (PairInfo, device events, StartNotify,
 /// handshake) schedules provisional `DeviceRetirement` before returning `Err`.
-async fn run_post_gatt_guarded<T, F, Fut>(
+/// Returns `503 Service Unavailable` if provisional retirement exhausts `caller_deadline`,
+/// preserving `err` (including `504` auth timeouts) when retirement completes in budget.
+pub(super) async fn run_post_gatt_guarded<T, F, Fut>(
     probe: Arc<dyn DisconnectProbe>,
     retire_provisional: &(dyn Fn(DeviceRetirement) -> watch::Receiver<bool> + Send + Sync),
     caller_deadline: tokio::time::Instant,
@@ -62,7 +73,7 @@ where
                 caller_deadline,
                 DeviceRetirement::for_provisional(sink, Some(probe), None),
             )
-            .await;
+            .await?;
             Err(err)
         }
     }
@@ -234,17 +245,17 @@ pub(crate) async fn ensure_gatt(
         biased;
         _ = wait_cancelled(abort) => {
             kick_cancel.store(true, Ordering::SeqCst);
-            retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), Some((kick_cancel, kick_done_rx)))).await;
+            let _ = retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), Some((kick_cancel, kick_done_rx)))).await;
             return Err(BridgeError::service_unavailable("Recovery suspended"));
         }
         res = &mut kick_handle => match res {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(err)) => {
-                retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
+                retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await?;
                 return Err(err);
             }
             Err(err) => {
-                retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
+                retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await?;
                 return Err(BridgeError::internal(format!("LE kick task failed: {err}")));
             }
         },
@@ -253,7 +264,7 @@ pub(crate) async fn ensure_gatt(
     phase("resolvingServices");
     for _ in 0..50 {
         if abort.is_some_and(|(_, f)| f()) {
-            retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
+            let _ = retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
             return Err(BridgeError::service_unavailable("Recovery suspended"));
         }
         if let Ok(Some(chars)) = find_chars(device).await {
@@ -262,13 +273,13 @@ pub(crate) async fn ensure_gatt(
         tokio::select! {
             biased;
             _ = wait_cancelled(abort) => {
-                retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
+                let _ = retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
                 return Err(BridgeError::service_unavailable("Recovery suspended"));
             }
             _ = tokio::time::sleep(Duration::from_millis(200)) => {}
         }
     }
-    retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
+    let _ = retire_bounded(retire_provisional, caller_deadline, DeviceRetirement::for_provisional(None, Some(Arc::new(device.clone())), None)).await;
     Err(BridgeError::service_unavailable(format!(
         "Missing RayNeo GATT characteristics after LE L2CAP kick ({outcome:?})"
     )))

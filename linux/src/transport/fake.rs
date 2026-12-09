@@ -17,6 +17,7 @@ struct FakeState {
     diag: TransportDiagnostics,
     fail_connect: Option<BridgeError>,
     sent: Vec<Vec<u8>>,
+    handshake: Vec<RemoteMessage>,
 }
 
 /// In-memory `GlassesTransport` with fault injection and frame capture.
@@ -45,6 +46,7 @@ impl FakeTransport {
         let mut state = self.state.lock().unwrap();
         if ready {
             mark_ready(&mut state.diag, BleDiagnostics::default());
+            state.handshake.clear();
             let generation = state.diag.connection_generation;
             let _ = self.tx.send(InboundEvent::LinkReady {
                 generation,
@@ -52,6 +54,7 @@ impl FakeTransport {
             });
         } else {
             mark_lost(&mut state.diag, "disconnected");
+            state.handshake.clear();
             state.diag.last_error = None;
         }
     }
@@ -65,6 +68,7 @@ impl FakeTransport {
         }
         let mut state = self.state.lock().unwrap();
         mark_ready(&mut state.diag, BleDiagnostics::default());
+        state.handshake = handshake.clone();
         let generation = state.diag.connection_generation;
         let _ = self.tx.send(InboundEvent::LinkReady {
             generation,
@@ -104,6 +108,7 @@ impl FakeTransport {
         let mut state = self.state.lock().unwrap();
         let generation = state.diag.connection_generation;
         mark_lost(&mut state.diag, &reason);
+        state.handshake.clear();
         let _ = self.tx.send(InboundEvent::ConnectionLost { generation, reason });
     }
 
@@ -127,6 +132,7 @@ impl GlassesTransport for FakeTransport {
         state.diag.recovery_suspended = false;
         if !state.diag.data_channel_ready {
             mark_ready(&mut state.diag, BleDiagnostics::default());
+            state.handshake.clear();
             let generation = state.diag.connection_generation;
             let _ = self.tx.send(InboundEvent::LinkReady {
                 generation,
@@ -180,9 +186,14 @@ impl GlassesTransport for FakeTransport {
 
     fn subscribe_inbound_synced(
         &self,
-    ) -> (TransportDiagnostics, broadcast::Receiver<InboundEvent>) {
+    ) -> (TransportDiagnostics, Vec<RemoteMessage>, broadcast::Receiver<InboundEvent>) {
         let state = self.state.lock().unwrap();
-        (state.diag.clone(), self.tx.subscribe())
+        let handshake = if state.diag.data_channel_ready {
+            state.handshake.clone()
+        } else {
+            Vec::new()
+        };
+        (state.diag.clone(), handshake, self.tx.subscribe())
     }
 
     async fn interrupt_data_channel(&self) {

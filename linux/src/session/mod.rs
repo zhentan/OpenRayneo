@@ -65,6 +65,9 @@ pub enum SessionState {
 
 pub(super) type AcceptResult = Result<i64, BridgeError>;
 
+#[derive(Default)]
+pub(super) enum StopResultSlot { #[default] Empty, PendingBase(Value), Finalized(u16, Value) }
+
 pub(super) struct VirtualMicData {
     pub(super) sid: Option<String>,
     pub(super) language: String,
@@ -80,7 +83,7 @@ pub(super) struct VirtualMicData {
     pub(super) type2_accept_order: Option<u64>,
     pub(super) audio_owner_id: Option<u64>,
     pub(super) pending: Option<(String, oneshot::Sender<AcceptResult>)>,
-    pub(super) stop_result_slot: Arc<Mutex<Option<(u16, Value)>>>,
+    pub(super) stop_result_slot: Arc<Mutex<StopResultSlot>>,
     pub(super) audio_packets: u64,
     pub(super) last_audio_at: Option<Instant>,
     pub(super) error: Option<String>,
@@ -93,7 +96,7 @@ impl Default for VirtualMicData {
             connection_generation: 0, demand_owned: false, audio_armed: false,
             wire_submitted: false, accepted: false, outcome: VmOutcome::Pending,
             min_receive_order: 0, type2_accept_order: None, audio_owner_id: None, pending: None,
-            stop_result_slot: Arc::new(Mutex::new(None)), audio_packets: 0,
+            stop_result_slot: Arc::new(Mutex::new(StopResultSlot::Empty)), audio_packets: 0,
             last_audio_at: None, error: None,
         }
     }
@@ -167,6 +170,7 @@ pub(super) struct Inner {
     pub(super) replacement_token: Option<u64>,
     pub(super) replacement_cancelled: bool,
     pub(super) last_vm_terminal_json: Option<Value>,
+    pub(super) last_vm_terminal_res_id: u64,
     pub(super) last_foreign_exit_sent: Option<(u64, String)>,
     pub(super) vm: VirtualMicData,
     pub(super) native: NativeData,
@@ -209,22 +213,7 @@ pub(super) fn stopped_vm_json_from_devices(devices: &[VirtualAudioDeviceInfo]) -
     })
 }
 
-/// Freezes the exact 14-key stopped virtual-mic JSON ONCE into BOTH `vm.stop_result_slot`
-/// (paired with its HTTP outcome code) and `inner.last_vm_terminal_json` under `inner`.
-pub(super) fn freeze_vm_terminal_status(
-    inner: &mut Inner,
-    audio: AudioStatus,
-    devices: &[VirtualAudioDeviceInfo],
-) {
-    freeze_vm_terminal_status_with_code(inner, audio, devices, 200);
-}
-
-pub(super) fn freeze_vm_terminal_status_with_code(
-    inner: &mut Inner,
-    mut audio: AudioStatus,
-    devices: &[VirtualAudioDeviceInfo],
-    http_status: u16,
-) {
+fn build_vm_terminal_json(vm: &VirtualMicData, mut audio: AudioStatus, devices: &[VirtualAudioDeviceInfo]) -> Value {
     if audio.channels.is_empty() && !devices.is_empty() {
         audio.channels = stopped_channels_from_devices(devices);
     } else {
@@ -233,24 +222,67 @@ pub(super) fn freeze_vm_terminal_status_with_code(
         }
     }
     let ch_val = serde_json::to_value(&audio.channels).unwrap_or_else(|_| json!([]));
-    let (decoded, errors) = if inner.vm.audio_packets > 0 {
-        (audio.decoded_seconds, audio.decode_errors)
-    } else {
-        (0.0, 0)
-    };
-    let frozen = json!({
+    let (decoded, errors) = if vm.audio_packets > 0 { (audio.decoded_seconds, audio.decode_errors) } else { (0.0, 0) };
+    json!({
         "running": false, "audioState": "stopped", "source": "glasses",
         "engine": "virtual-microphone", "stopping": false, "sid": Value::Null,
-        "audioPackets": inner.vm.audio_packets, "decodedSeconds": decoded,
+        "audioPackets": vm.audio_packets, "decodedSeconds": decoded,
         "decodeErrors": errors, "audioRMS": 0.0, "recording": Value::Null,
         "virtualMicrophone": ch_val.get(0).cloned().unwrap_or(Value::Null),
-        "virtualMicrophones": ch_val, "error": inner.vm.error,
-    });
+        "virtualMicrophones": ch_val, "error": vm.error,
+    })
+}
+
+/// Captures audio counters on link loss while an admitted stop is still in flight,
+/// deferring immutable finalization to the stop's single publish path.
+pub(super) fn capture_vm_stop_base(inner: &mut Inner, audio: AudioStatus, devices: &[VirtualAudioDeviceInfo]) {
     let mut slot = inner.vm.stop_result_slot.lock().expect("vm stop slot lock");
-    if slot.is_none() {
-        *slot = Some((http_status, frozen.clone()));
+    if matches!(*slot, StopResultSlot::Empty) {
+        *slot = StopResultSlot::PendingBase(build_vm_terminal_json(&inner.vm, audio, devices));
     }
-    inner.last_vm_terminal_json = Some(frozen);
+}
+
+/// Freezes the exact 14-key stopped virtual-mic JSON ONCE into BOTH `vm.stop_result_slot`
+/// (paired with its HTTP outcome code) and `inner.last_vm_terminal_json` under `inner`.
+pub(super) fn freeze_vm_terminal_status(inner: &mut Inner, audio: AudioStatus, devices: &[VirtualAudioDeviceInfo]) {
+    freeze_vm_terminal_status_with_code(inner, audio, devices, 200);
+}
+
+pub(super) fn freeze_vm_terminal_status_with_code(
+    inner: &mut Inner, audio: AudioStatus, devices: &[VirtualAudioDeviceInfo], http_status: u16,
+) {
+    let frozen = build_vm_terminal_json(&inner.vm, audio, devices);
+    let (res_id, slot_arc) = (inner.vm.reservation_id, Arc::clone(&inner.vm.stop_result_slot));
+    let mut slot = slot_arc.lock().expect("vm stop slot lock");
+    if matches!(*slot, StopResultSlot::Finalized(..)) { return; }
+    *slot = StopResultSlot::Finalized(http_status, frozen.clone());
+    if res_id >= inner.last_vm_terminal_res_id {
+        inner.last_vm_terminal_json = Some(frozen);
+        inner.last_vm_terminal_res_id = res_id;
+    }
+}
+
+/// Finalizes an admitted stop whose VM was already reset by concurrent link loss,
+/// publishing the exact same immutable terminal body to `slot_arc` and `last_vm_terminal_json`.
+pub(super) fn finalize_vm_stop_after_loss(
+    inner: &mut Inner, slot_arc: &Arc<Mutex<StopResultSlot>>, res_id: u64,
+    devices: &[VirtualAudioDeviceInfo], send_err: Option<&BridgeError>,
+) {
+    let http_status = if send_err.is_some_and(|e| e.status == 504) { 504 } else { 200 };
+    let mut slot = slot_arc.lock().expect("vm stop slot lock");
+    let mut frozen = match std::mem::take(&mut *slot) {
+        StopResultSlot::PendingBase(base) => base,
+        StopResultSlot::Empty => stopped_vm_json_from_devices(devices),
+        StopResultSlot::Finalized(st, body) => { *slot = StopResultSlot::Finalized(st, body); return; }
+    };
+    if let Some(err) = send_err {
+        if frozen["error"].is_null() { frozen["error"] = json!(err.message); }
+    }
+    *slot = StopResultSlot::Finalized(http_status, frozen.clone());
+    if res_id >= inner.last_vm_terminal_res_id {
+        inner.last_vm_terminal_json = Some(frozen);
+        inner.last_vm_terminal_res_id = res_id;
+    }
 }
 
 /// Pure `&mut Inner` reducer for inbound `0x17` frames (`type=2/3/4/11`).

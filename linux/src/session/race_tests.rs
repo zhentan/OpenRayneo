@@ -280,3 +280,197 @@ async fn accept_right_before_stop_never_wedges_in_stopping() {
     let next_sid = start_vm(&c, &t).await;
     assert_eq!(c.state(), SessionState::VirtualMic(next_sid));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demand_grace_stop_samples_consumers_after_acquiring_inner_mutex() {
+    use super::mic_demand::{GraceCheck, StopReason};
+    use crate::types::{DemandMode, MicModeConfig};
+
+    let (c, t, a) = harness(1000);
+    c.lock().mic_config = MicModeConfig {
+        demand_mode: DemandMode::Auto,
+        start_debounce_ms: 0,
+        stop_grace_ms: 20,
+        ..MicModeConfig::default()
+    };
+    a.set_consumers(1);
+    let sid = start_vm(&c, &t).await;
+    let (res_id, own_rev, owner_id, grace_gen, config_rev) = {
+        let mut inner = c.lock();
+        inner.vm.demand_owned = true;
+        (inner.vm.reservation_id, inner.vm.ownership_rev, inner.vm.audio_owner_id, inner.grace_gen, inner.config_rev)
+    };
+    t.clear();
+
+    // Consumer drops to 0; prepare matching GraceCheck.
+    a.set_consumers(0);
+    let snap0 = a.consumer_snapshot();
+    assert_eq!(snap0.count, 0);
+    let gc = GraceCheck {
+        owner_id,
+        grace_gen,
+        config_rev,
+        epoch: snap0.epoch,
+        zero_crossings: snap0.zero_crossings,
+    };
+
+    // Hold `inner` mutex on an OS thread (while `wire_op_lock` is free!) so DemandGrace
+    // acquires `wire_op_lock` and blocks on `self.lock()`. A consumer returning BEFORE `inner`
+    // unlocks MUST cancel teardown!
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn({
+        let c = c.clone();
+        move || {
+            let _guard = c.lock();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }
+    });
+    locked_rx.recv().unwrap();
+    let stop_task = tokio::spawn({
+        let c = c.clone();
+        let sid = sid.clone();
+        async move {
+            c.stop_virtual_mic_targeted(&sid, res_id, own_rev, true, StopReason::DemandGrace(gc))
+                .await
+        }
+    });
+    for _ in 0..200 {
+        if c.wire_op_lock.try_lock().is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(c.wire_op_lock.try_lock().is_err(), "DemandGrace should hold wire_op_lock while waiting on inner");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    a.set_consumers(1);
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+
+    stop_task.await.unwrap();
+    assert_eq!(c.state(), SessionState::VirtualMic(sid));
+    assert!(t.frames().is_empty(), "consumer returning before inner mutex acquired must abort DemandGrace stop");
+    assert_eq!(a.mode(), Some(AudioMode::Dual48k));
+}
+
+#[tokio::test]
+async fn timed_out_stop_with_concurrent_connection_loss_freezes_identical_body_for_idle_retry() {
+    let t = crate::http::test_support::TestTransport::new(true);
+    let c = Arc::new(
+        SessionCoordinator::new(t.clone(), crate::http::test_support::TestAudio::new(), Duration::from_millis(1000))
+            .with_wire_write_timeout(Duration::from_millis(45))
+            .with_stop_admission_timeout(Duration::from_millis(400)),
+    );
+    let sid = start_vm(&c, &t).await;
+    c.handle_inbound(inbound(PR, 4, Some(json!({"sid": sid})), Some(vec![0xfc, 1, 2])));
+    t.clear();
+
+    // Gate outbound 0x17 type=3 so the stop hits wire_write_timeout, and fire ConnectionLost
+    // while the stop is still in `Stopping` (exact BleTransport timeout-retirement interleaving).
+    let gate = t.gate_protocol(PR);
+    let stop_task = tokio::spawn({
+        let c = c.clone();
+        async move { c.stop_virtual_mic_http().await }
+    });
+    t.wait_frame(PR, 3).await;
+    assert_eq!(c.state(), SessionState::Stopping);
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "timeout disconnect".into() });
+    assert_eq!(c.state(), SessionState::Idle);
+
+    let (status1, body1) = stop_task.await.unwrap().unwrap();
+    t.clear_gate();
+    gate.add_permits(2);
+
+    assert_eq!(status1, 504);
+    assert_eq!(body1["running"], json!(false));
+    assert_eq!(body1["audioPackets"], json!(1));
+    assert!(body1["decodedSeconds"].as_f64().unwrap() > 0.0);
+    assert!(body1["error"].as_str().is_some_and(|e| e.contains("timed out")));
+
+    // Idle retry MUST return the exact same frozen terminal JSON (including error & counters)!
+    let (status2, body2) = c.stop_virtual_mic_http().await.unwrap();
+    assert_eq!(status2, 200);
+    assert_eq!(body2, body1, "idle retry after timed-out stop must return identical frozen terminal body");
+}
+
+#[tokio::test]
+async fn http_stop_endpoints_share_single_deadline_across_admission_and_exit_write() {
+    use serde_json::Map;
+
+    let t = crate::http::test_support::TestTransport::new(true);
+    let a = crate::http::test_support::TestAudio::new();
+    // stop_admission_timeout (80ms) << wire_write_timeout (350ms):
+    // spending 55ms waiting on wire_op_lock leaves ~25ms for exit write, NOT a fresh 350ms!
+    let c = Arc::new(
+        SessionCoordinator::new(t.clone(), a, Duration::from_millis(1000))
+            .with_stop_admission_timeout(Duration::from_millis(80))
+            .with_wire_write_timeout(Duration::from_millis(350)),
+    );
+
+    // 1. /v1/virtual-mic/stop: 55ms wire-lock wait + 120ms exit write must 504 near 80ms!
+    start_vm(&c, &t).await;
+    t.clear();
+    let wire_guard = c.hold_wire_ops().await;
+    let exit_gate = t.gate_protocol(PR);
+    let started = std::time::Instant::now();
+    let stop_vm = tokio::spawn({ let c = c.clone(); async move { c.stop_virtual_mic_http().await } });
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    drop(wire_guard);
+    let (st, body) = stop_vm.await.unwrap().unwrap();
+    let elapsed = started.elapsed();
+    t.clear_gate();
+    exit_gate.add_permits(2);
+    assert_eq!(st, 504, "/v1/virtual-mic/stop must not grant a fresh wire budget after admission wait");
+    assert!(body["error"].is_string());
+    assert!(elapsed < Duration::from_millis(160), "exceeded single deadline: {elapsed:?}");
+
+    // 2. /v1/prompts/stop on active VirtualMic: same single deadline!
+    t.clear();
+    start_vm(&c, &t).await;
+    t.clear();
+    let wire_guard = c.hold_wire_ops().await;
+    let exit_gate = t.gate_protocol(PR);
+    let started = std::time::Instant::now();
+    let stop_pr = tokio::spawn({ let c = c.clone(); async move { c.stop_prompts_http().await } });
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    drop(wire_guard);
+    let (st, body) = stop_pr.await.unwrap().unwrap();
+    let elapsed = started.elapsed();
+    t.clear_gate();
+    exit_gate.add_permits(2);
+    assert_eq!(st, 504, "/v1/prompts/stop on VM must not grant a fresh wire budget");
+    assert!(body["error"].is_string());
+    assert!(elapsed < Duration::from_millis(160), "exceeded single deadline: {elapsed:?}");
+
+    // 3. /v1/prompts/stop on active PromptAlert: same single deadline!
+    t.clear();
+    let alert_task = tokio::spawn({
+        let c = c.clone();
+        async move { c.post_prompt_notification("Hi", "Body", Some(5000), &Map::new()).await }
+    });
+    let asid = t.wait_frame(PR, 1).await.json.unwrap()["sid"].as_str().unwrap().to_string();
+    c.handle_inbound(inbound(PR, 2, Some(json!({"sid": asid, "code": 1})), None));
+    alert_task.await.unwrap().unwrap();
+    t.clear();
+    let wire_guard = c.hold_wire_ops().await;
+    let exit_gate = t.gate_protocol(PR);
+    let started = std::time::Instant::now();
+    let stop_alert = tokio::spawn({ let c = c.clone(); async move { c.stop_prompts_http().await } });
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    drop(wire_guard);
+    let (st, body) = stop_alert.await.unwrap().unwrap();
+    let elapsed = started.elapsed();
+    t.clear_gate();
+    exit_gate.add_permits(2);
+    assert_eq!(st, 504, "/v1/prompts/stop on PromptAlert must not grant a fresh wire budget");
+    assert!(body["error"].is_string());
+    assert!(elapsed < Duration::from_millis(160), "exceeded single deadline: {elapsed:?}");
+
+    // 4. Already-expired deadline returns 504 immediately WITHOUT writing a frame!
+    t.clear();
+    let expired = tokio::time::Instant::now() - Duration::from_millis(1);
+    let err = c.send_prompt_exit_for_gen_until(1, "expired-sid", Some(expired)).await.unwrap_err();
+    assert_eq!(err.status, 504);
+    assert!(t.frames().is_empty(), "already-expired deadline must not send an exit frame");
+}

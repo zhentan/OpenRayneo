@@ -394,11 +394,12 @@ pub trait GlassesTransport: Send + Sync {
         diag.data_channel_ready && diag.connection_generation == expected_gen
     }
     fn subscribe_inbound(&self) -> broadcast::Receiver<InboundEvent>;
-    /// Atomically snapshots transport diagnostics and subscribes to inbound events.
+    /// Atomically snapshots transport diagnostics, current generation handshake frames,
+    /// and subscribes to inbound events.
     fn subscribe_inbound_synced(
         &self,
-    ) -> (TransportDiagnostics, broadcast::Receiver<InboundEvent>) {
-        (self.diagnostics(), self.subscribe_inbound())
+    ) -> (TransportDiagnostics, Vec<RemoteMessage>, broadcast::Receiver<InboundEvent>) {
+        (self.diagnostics(), Vec::new(), self.subscribe_inbound())
     }
     async fn interrupt_data_channel(&self);
     /// Interrupts the data channel only while the active link matches `expected_gen`.

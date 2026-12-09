@@ -13,7 +13,10 @@ use super::mic_demand::{
     WIRE_WRITE_TIMEOUT,
 };
 use super::native::apply_native_inbound_locked;
-use super::{apply_prompt_inbound_locked, freeze_vm_terminal_status, Inner, SessionState, CROWN_DISMISS_GRACE};
+use super::{
+    apply_prompt_inbound_locked, capture_vm_stop_base, freeze_vm_terminal_status, Inner,
+    SessionState, CROWN_DISMISS_GRACE,
+};
 use crate::protocol::messages::{
     build_native_assistant_control_frame, build_notification_frame, build_prompt_exit_frame,
     parse_crown_telemetry, CrownTelemetry,
@@ -158,8 +161,8 @@ impl SessionCoordinator {
 
     /// Subscribes atomically via `subscribe_inbound_synced` and drives [`Self::handle_inbound`].
     pub fn spawn_inbound_loop(self: &Arc<Self>) -> JoinHandle<()> {
-        let (diag, mut rx) = self.transport.subscribe_inbound_synced();
-        self.sync_transport_snapshot(diag);
+        let (diag, handshake, mut rx) = self.transport.subscribe_inbound_synced();
+        self.sync_transport_snapshot(diag, handshake);
         let me = Arc::clone(self);
         tokio::spawn(async move {
             loop {
@@ -173,8 +176,8 @@ impl SessionCoordinator {
                         if let Some(t_gen) = transport_gen.filter(|&g| g != coord_gen) {
                             me.connection_lost(t_gen, "inbound broadcast lagged");
                         }
-                        let (diag, new_rx) = me.transport.subscribe_inbound_synced();
-                        me.sync_transport_snapshot(diag);
+                        let (diag, handshake, new_rx) = me.transport.subscribe_inbound_synced();
+                        me.sync_transport_snapshot(diag, handshake);
                         rx = new_rx;
                     }
                     Err(RecvError::Closed) => break,
@@ -183,18 +186,28 @@ impl SessionCoordinator {
         })
     }
 
-    fn sync_transport_snapshot(&self, diag: TransportDiagnostics) {
-        let mut inner = self.lock();
-        if diag.data_channel_ready && diag.connection_generation > inner.coord_generation {
-            inner.coord_generation = diag.connection_generation;
-            inner.coord_ready = true;
-            inner.peer_state = PeerState::Reconciled;
-            inner.peer_captions = PeerCaptionsState::Inactive;
-            inner.had_prior_0x17_on_generation = false;
-            inner.last_foreign_exit_sent = None;
-        } else if !diag.data_channel_ready && inner.coord_ready {
-            inner.coord_ready = false;
-            inner.peer_state = PeerState::Disconnected;
+    fn sync_transport_snapshot(&self, diag: TransportDiagnostics, handshake: Vec<RemoteMessage>) {
+        if !diag.data_channel_ready {
+            let mut inner = self.lock();
+            if inner.coord_ready {
+                inner.coord_ready = false;
+                inner.peer_state = PeerState::Disconnected;
+            }
+            return;
+        }
+        let needs_sync = {
+            let mut inner = self.lock();
+            if inner.shutting_down {
+                false
+            } else {
+                if diag.connection_generation == inner.coord_generation && !handshake.is_empty() {
+                    inner.coord_ready = false;
+                }
+                diag.connection_generation > inner.coord_generation || !inner.coord_ready
+            }
+        };
+        if needs_sync {
+            self.handle_inbound(InboundEvent::LinkReady { generation: diag.connection_generation, handshake });
         }
     }
 
@@ -217,38 +230,48 @@ impl SessionCoordinator {
         }
     }
 
-    /// Bounded send for `wire_op_lock` holders: interrupts active generation on timeout.
-    pub(super) async fn send_bounded(&self, frame: Vec<u8>) -> Result<(), BridgeError> {
-        let conn_gen = self.transport.diagnostics().connection_generation;
-        match tokio::time::timeout(self.wire_write_timeout, self.transport.send_frame(frame)).await
-        {
-            Ok(res) => res,
-            Err(_) => {
-                self.transport.interrupt_data_channel_if_generation(conn_gen).await;
+    async fn run_bounded_write<F: std::future::Future<Output = Result<(), BridgeError>>>(
+        &self, expected_gen: u64, deadline: Option<tokio::time::Instant>, fut: F,
+    ) -> Result<(), BridgeError> {
+        let budget = match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+                (!rem.is_zero()).then(|| rem.min(self.wire_write_timeout))
+            }
+            None => Some(self.wire_write_timeout),
+        };
+        let timed = match budget {
+            Some(b) => tokio::time::timeout(b, fut).await.ok(),
+            None => None,
+        };
+        match timed {
+            Some(res) => res,
+            None => {
+                self.transport.interrupt_data_channel_if_generation(expected_gen).await;
                 Err(BridgeError::gateway_timeout("timed out writing frame to glasses"))
             }
         }
     }
 
+    /// Bounded send for `wire_op_lock` holders: interrupts active generation on timeout.
+    pub(super) async fn send_bounded(&self, frame: Vec<u8>) -> Result<(), BridgeError> {
+        self.send_bounded_until(frame, None).await
+    }
+
+    pub(super) async fn send_bounded_until(&self, frame: Vec<u8>, deadline: Option<tokio::time::Instant>) -> Result<(), BridgeError> {
+        let conn_gen = self.transport.diagnostics().connection_generation;
+        self.run_bounded_write(conn_gen, deadline, self.transport.send_frame(frame)).await
+    }
+
     /// Bounded generation-pinned send executing `pre_write_check` inside the link write lock.
-    pub(super) async fn send_bounded_checked(
-        &self,
-        expected_gen: u64,
-        frame: Vec<u8>,
-        pre_write_check: PreWriteCheck,
+    pub(super) async fn send_bounded_checked(&self, expected_gen: u64, frame: Vec<u8>, pre_write_check: PreWriteCheck) -> Result<(), BridgeError> {
+        self.send_bounded_checked_until(expected_gen, frame, pre_write_check, None).await
+    }
+
+    pub(super) async fn send_bounded_checked_until(
+        &self, expected_gen: u64, frame: Vec<u8>, pre_write_check: PreWriteCheck, deadline: Option<tokio::time::Instant>,
     ) -> Result<(), BridgeError> {
-        match tokio::time::timeout(
-            self.wire_write_timeout,
-            self.transport.send_frame_checked(expected_gen, frame, pre_write_check),
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => {
-                self.transport.interrupt_data_channel_if_generation(expected_gen).await;
-                Err(BridgeError::gateway_timeout("timed out writing frame to glasses"))
-            }
-        }
+        self.run_bounded_write(expected_gen, deadline, self.transport.send_frame_checked(expected_gen, frame, pre_write_check)).await
     }
 
     pub(super) async fn send_native(&self, msg_type: u64, rc: i64) -> Result<(), BridgeError> {
@@ -256,18 +279,14 @@ impl SessionCoordinator {
         self.send_bounded(frame).await
     }
 
-    pub(super) async fn send_prompt_exit(&self, sid: &str) -> Result<(), BridgeError> {
+    pub(super) async fn send_prompt_exit_until(&self, sid: &str, deadline: Option<tokio::time::Instant>) -> Result<(), BridgeError> {
         let frame = build_prompt_exit_frame(self.next_sequence(), sid)?;
-        self.send_bounded(frame).await
+        self.send_bounded_until(frame, deadline).await
     }
 
-    pub(super) async fn send_prompt_exit_for_gen(
-        &self,
-        expected_gen: u64,
-        sid: &str,
-    ) -> Result<(), BridgeError> {
+    pub(super) async fn send_prompt_exit_for_gen_until(&self, expected_gen: u64, sid: &str, deadline: Option<tokio::time::Instant>) -> Result<(), BridgeError> {
         let frame = build_prompt_exit_frame(self.next_sequence(), sid)?;
-        self.send_bounded_checked(expected_gen, frame, Box::new(|| Ok(()))).await
+        self.send_bounded_checked_until(expected_gen, frame, Box::new(|| Ok(())), deadline).await
     }
 
     /// Starts the decoder owned by the session holding `state`; returns its owner epoch.
@@ -514,9 +533,14 @@ impl SessionCoordinator {
                 return;
             }
             let freeze_vm = inner.vm_holds_mic();
+            let stop_in_flight = inner.state == SessionState::Stopping && inner.vm.sid.is_some();
             self.force_stop_audio(&mut inner);
             if freeze_vm {
-                freeze_vm_terminal_status(&mut inner, self.audio.status(), &self.audio.devices());
+                if stop_in_flight {
+                    capture_vm_stop_base(&mut inner, self.audio.status(), &self.audio.devices());
+                } else {
+                    freeze_vm_terminal_status(&mut inner, self.audio.status(), &self.audio.devices());
+                }
             }
             inner.reset_on_connection_lost(reason);
         }

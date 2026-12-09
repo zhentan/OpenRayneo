@@ -399,10 +399,12 @@ impl SessionCoordinator {
             inner.alert.sid = Some(sid.to_string());
             inner.alert.gen
         };
-        let _ = self.send_exit_and_finish(sid, stop_gen).await;
+        let _ = self.send_exit_and_finish(sid, stop_gen, None).await;
     }
 
-    async fn send_exit_and_finish(&self, sid: &str, stop_gen: u64) -> Option<BridgeError> {
+    async fn send_exit_and_finish(
+        &self, sid: &str, stop_gen: u64, deadline: Option<tokio::time::Instant>,
+    ) -> Option<BridgeError> {
         struct PromptStopGuard<'a> { coordinator: &'a SessionCoordinator, sid: &'a str, stop_gen: u64, armed: bool }
         impl Drop for PromptStopGuard<'_> {
             fn drop(&mut self) {
@@ -410,7 +412,7 @@ impl SessionCoordinator {
             }
         }
         let mut guard = PromptStopGuard { coordinator: self, sid, stop_gen, armed: true };
-        let err = self.send_prompt_exit(sid).await.err();
+        let err = self.send_prompt_exit_until(sid, deadline).await.err();
         if let Some(ref e) = err { tracing::warn!("prompt alert exit failed: {e}"); }
         self.finish_prompt_stopping(sid, stop_gen);
         guard.armed = false;
@@ -535,17 +537,18 @@ impl SessionCoordinator {
     pub(super) async fn preempt_prompt_alert_if<F: FnOnce(&Inner) -> bool>(&self, check: F) -> bool {
         let _wire_guard = self.wire_op_lock.lock().await;
         if !check(&self.lock()) { return false; }
-        let _ = self.close_prompt_alert_locked(None, None, false).await;
+        let _ = self.close_prompt_alert_locked(None, None, false, None).await;
         true
     }
 
     async fn close_prompt_alert_inner(&self, expected_sid: Option<&str>, expected_gen: Option<u64>, from_timer: bool) -> bool {
         let _wire_guard = self.wire_op_lock.lock().await;
-        self.close_prompt_alert_locked(expected_sid, expected_gen, from_timer).await.0
+        self.close_prompt_alert_locked(expected_sid, expected_gen, from_timer, None).await.0
     }
 
     pub(super) async fn close_prompt_alert_locked(
         &self, expected_sid: Option<&str>, expected_gen: Option<u64>, from_timer: bool,
+        deadline: Option<tokio::time::Instant>,
     ) -> (bool, Option<BridgeError>) {
         let stop_target = {
             let mut inner = self.lock();
@@ -570,7 +573,7 @@ impl SessionCoordinator {
             }
         };
         let Some((sid, stop_gen)) = stop_target else { return (false, None) };
-        let err = self.send_exit_and_finish(&sid, stop_gen).await;
+        let err = self.send_exit_and_finish(&sid, stop_gen, deadline).await;
         (true, err)
     }
 }

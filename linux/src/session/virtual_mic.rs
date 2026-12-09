@@ -8,11 +8,14 @@
 
 use super::coordinator::SessionCoordinator;
 use super::mic_demand::{check_submit_pre_audio, PeerState, StartOrigin, StopReason, VmOutcome};
-use super::{stopped_vm_json_from_devices, AcceptResult, Inner, SessionState, VirtualMicData};
+use super::{
+    finalize_vm_stop_after_loss, stopped_vm_json_from_devices, AcceptResult, Inner, SessionState,
+    StopResultSlot, VirtualMicData,
+};
 use crate::protocol::messages::build_prompt_start_frame;
 use crate::types::{next_receive_order, AudioMode, BridgeError, ConsumerSnapshot, DemandMode};
 use serde_json::Value;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use tokio::sync::oneshot;
 
@@ -427,21 +430,23 @@ impl SessionCoordinator {
                 inner.finalize_vm_idle(self.audio.status(), &self.audio.devices());
                 None
             } else {
+                let slot = Arc::clone(&inner.vm.stop_result_slot);
                 inner.state = SessionState::Stopping;
-                Some((owner_id.or(inner.vm.audio_owner_id), expected_gen))
+                Some((owner_id.or(inner.vm.audio_owner_id), expected_gen, slot))
             }
         };
-        if let Some((own, exp_gen)) = exit_plan {
-            if let Err(err) = self.send_prompt_exit_for_gen(exp_gen, sid).await {
+        if let Some((own, exp_gen, slot)) = exit_plan {
+            if let Err(err) = self.send_prompt_exit_for_gen_until(exp_gen, sid, None).await {
                 tracing::warn!("prompt cleanup exit failed: {err}");
             }
-            self.finish_virtual_mic_stop(&mut self.lock(), sid, res_id, own, None);
+            self.finish_virtual_mic_stop(&mut self.lock(), sid, res_id, own, &slot, None);
         }
         self.demand_notify.notify_one();
     }
 
     fn finish_virtual_mic_stop(
-        &self, inner: &mut Inner, sid: &str, res_id: u64, owner_id: Option<u64>, send_err: Option<BridgeError>,
+        &self, inner: &mut Inner, sid: &str, res_id: u64, owner_id: Option<u64>,
+        slot: &Arc<Mutex<StopResultSlot>>, send_err: Option<BridgeError>,
     ) {
         if let Some(owner) = owner_id { self.release_audio(inner, owner); }
         if inner.state == SessionState::Stopping && inner.vm.sid.as_deref() == Some(sid) && inner.vm.reservation_id == res_id {
@@ -449,28 +454,37 @@ impl SessionCoordinator {
             if let Some(err) = send_err { inner.vm.error = Some(err.message); }
             if inner.vm.wire_submitted { inner.had_prior_0x17_on_generation = true; }
             inner.finalize_vm_idle_with_code(self.audio.status(), &self.audio.devices(), http_status);
+        } else {
+            finalize_vm_stop_after_loss(inner, slot, res_id, &self.audio.devices(), send_err.as_ref());
         }
     }
 
-    async fn lock_wire_for_http_stop(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, BridgeError> {
-        let deadline = tokio::time::Instant::now() + self.stop_admission_timeout;
-        tokio::time::timeout_at(deadline, self.wire_op_lock.lock())
+    async fn lock_wire_for_http_stop(
+        &self, deadline: tokio::time::Instant,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, BridgeError> {
+        let guard = tokio::time::timeout_at(deadline, self.wire_op_lock.lock())
             .await
-            .map_err(|_| BridgeError::gateway_timeout("timed out waiting for stop admission"))
+            .map_err(|_| BridgeError::gateway_timeout("timed out waiting for stop admission"))?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(BridgeError::gateway_timeout("timed out waiting for stop admission"));
+        }
+        Ok(guard)
     }
 
     /// Bounded explicit HTTP `0x17` stop (`POST /v1/virtual-mic/stop`).
     pub async fn stop_virtual_mic_http(&self) -> Result<(u16, Value), BridgeError> {
-        let _wire_guard = self.lock_wire_for_http_stop().await?;
-        Ok(self.stop_virtual_mic_locked(StopFilter::default(), StopReason::ExplicitHttp).await)
+        let deadline = tokio::time::Instant::now() + self.stop_admission_timeout;
+        let _wire_guard = self.lock_wire_for_http_stop(deadline).await?;
+        Ok(self.stop_virtual_mic_locked(StopFilter::default(), StopReason::ExplicitHttp, Some(deadline)).await)
     }
 
     /// Bounded explicit HTTP prompt/virtual-mic stop (`POST /v1/prompts/stop`).
     pub async fn stop_prompts_http(&self) -> Result<(u16, Value), BridgeError> {
-        let _wire_guard = self.lock_wire_for_http_stop().await?;
-        let (alert_closed, alert_err) = self.close_prompt_alert_locked(None, None, false).await;
+        let deadline = tokio::time::Instant::now() + self.stop_admission_timeout;
+        let _wire_guard = self.lock_wire_for_http_stop(deadline).await?;
+        let (alert_closed, alert_err) = self.close_prompt_alert_locked(None, None, false, Some(deadline)).await;
         let (mut status, mut body) =
-            self.stop_virtual_mic_locked(StopFilter::default(), StopReason::ExplicitHttp).await;
+            self.stop_virtual_mic_locked(StopFilter::default(), StopReason::ExplicitHttp, Some(deadline)).await;
         if alert_closed {
             if let Some(err) = alert_err.filter(|e| e.status == 504) {
                 status = 504;
@@ -501,13 +515,15 @@ impl SessionCoordinator {
 
     async fn stop_virtual_mic_inner(&self, f: StopFilter<'_>, reason: StopReason) -> (u16, Value) {
         let _wire_guard = self.wire_op_lock.lock().await;
-        self.stop_virtual_mic_locked(f, reason).await
+        self.stop_virtual_mic_locked(f, reason, None).await
     }
 
-    async fn stop_virtual_mic_locked(&self, f: StopFilter<'_>, reason: StopReason) -> (u16, Value) {
-        let snap = self.audio.consumer_snapshot();
+    async fn stop_virtual_mic_locked(
+        &self, f: StopFilter<'_>, reason: StopReason, deadline: Option<tokio::time::Instant>,
+    ) -> (u16, Value) {
         let (stop_target, result_slot, fallback_json) = {
             let mut inner = self.lock();
+            let snap = self.audio.consumer_snapshot();
             if reason == StopReason::ExplicitHttp {
                 inner.apply_user_dismissal_downgrade(snap);
                 if inner.replacement_token.is_some() { inner.replacement_cancelled = true; }
@@ -555,23 +571,14 @@ impl SessionCoordinator {
                 }
             }
         };
-        let mut exit_timeout_msg = None;
-        if let Some((sid, res_id, owner_id, conn_gen)) = stop_target {
-            let send_err = self.send_prompt_exit_for_gen(conn_gen, &sid).await.err();
-            if let Some(err) = send_err.as_ref().filter(|e| e.status == 504) {
-                exit_timeout_msg = Some(err.message.clone());
-            }
-            self.finish_virtual_mic_stop(&mut self.lock(), &sid, res_id, owner_id, send_err);
+        if let (Some((sid, res_id, owner_id, conn_gen)), Some(slot)) = (stop_target, result_slot.as_ref()) {
+            let send_err = self.send_prompt_exit_for_gen_until(conn_gen, &sid, deadline).await.err();
+            self.finish_virtual_mic_stop(&mut self.lock(), &sid, res_id, owner_id, slot, send_err);
         }
         self.demand_notify.notify_one();
         if let Some(slot) = result_slot {
-            let mut guard = slot.lock().expect("vm stop slot lock");
-            if let Some((ref mut status, ref mut frozen)) = *guard {
-                if let Some(msg) = exit_timeout_msg {
-                    *status = 504;
-                    if frozen["error"].is_null() { frozen["error"] = serde_json::json!(msg); }
-                }
-                return (*status, frozen.clone());
+            if let StopResultSlot::Finalized(status, ref frozen) = *slot.lock().expect("vm stop slot lock") {
+                return (status, frozen.clone());
             }
         }
         (200, fallback_json.unwrap_or_else(|| stopped_vm_json_from_devices(&self.audio.devices())))
