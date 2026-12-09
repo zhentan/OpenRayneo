@@ -169,7 +169,7 @@ class VoiceAgent:
     def _publish_idle_meta(self, **kwargs) -> bool:
         if self.state_tracker is None: return False
         with self._state_lock:
-            return False if self._state_owner is not None else self.state_tracker.update("idle", active_tool="", subagents=(), **kwargs)
+            return False if self._state_owner is not None else self.state_tracker.update("idle", **{"active_tool": "", "subagents": (), **kwargs})
     def _ensure_idle_state(self, *, force: bool = False) -> None:
         if self.state_tracker is None: return
         with self._state_lock:
