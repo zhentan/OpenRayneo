@@ -9,7 +9,7 @@ use super::{AcceptResult, Inner, PromptAlertData, SessionState};
 use crate::protocol::messages::{
     build_prompt_clear_frame, build_prompt_start_frame, build_prompt_text_frame,
 };
-use crate::types::{now_unix_ms, BridgeError};
+use crate::types::{next_receive_order, now_unix_ms, BridgeError};
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -221,12 +221,13 @@ impl SessionCoordinator {
                     && inner.alert.gen == my_gen;
                 if ok {
                     inner.alert.start_sent = true;
+                    inner.alert.min_receive_order = next_receive_order();
                 }
                 ok
             };
             if !still_ours {
                 StartSendOutcome::Cancelled
-            } else if let Err(err) = self.transport.send_frame(start_frame).await {
+            } else if let Err(err) = self.send_bounded(start_frame).await {
                 self.lock().abort_alert_to_idle(&sid, my_gen, "prompt start send failed");
                 StartSendOutcome::SendFailed(err.message)
             } else {
@@ -347,7 +348,7 @@ impl SessionCoordinator {
                             return Err(err);
                         }
                     };
-                    if let Err(err) = self.transport.send_frame(frame).await {
+                    if let Err(err) = self.send_bounded(frame).await {
                         self.finish_failed_display_locked(&sid, expected_gen).await;
                         DisplaySendOutcome::Fallback(err.message)
                     } else {
@@ -398,41 +399,36 @@ impl SessionCoordinator {
             inner.alert.sid = Some(sid.to_string());
             inner.alert.gen
         };
-        self.send_exit_and_finish(sid, stop_gen).await;
+        let _ = self.send_exit_and_finish(sid, stop_gen, None).await;
     }
 
-    async fn send_exit_and_finish(&self, sid: &str, stop_gen: u64) {
-        struct PromptStopGuard<'a> {
-            coordinator: &'a SessionCoordinator,
-            sid: &'a str,
-            stop_gen: u64,
-            armed: bool,
-        }
+    async fn send_exit_and_finish(
+        &self, sid: &str, stop_gen: u64, deadline: Option<tokio::time::Instant>,
+    ) -> Option<BridgeError> {
+        struct PromptStopGuard<'a> { coordinator: &'a SessionCoordinator, sid: &'a str, stop_gen: u64, armed: bool }
         impl Drop for PromptStopGuard<'_> {
             fn drop(&mut self) {
-                if !self.armed {
-                    return;
-                }
-                self.coordinator.finish_prompt_stopping(self.sid, self.stop_gen);
+                if self.armed { self.coordinator.finish_prompt_stopping(self.sid, self.stop_gen); }
             }
         }
         let mut guard = PromptStopGuard { coordinator: self, sid, stop_gen, armed: true };
-        if let Err(err) = self.send_prompt_exit(sid).await {
-            tracing::warn!("prompt alert exit failed: {err}");
-        }
+        let err = self.send_prompt_exit_until(sid, deadline).await.err();
+        if let Some(ref e) = err { tracing::warn!("prompt alert exit failed: {e}"); }
         self.finish_prompt_stopping(sid, stop_gen);
         guard.armed = false;
+        err
     }
 
     fn finish_prompt_stopping(&self, sid: &str, stop_gen: u64) {
-        let mut inner = self.lock();
-        if inner.state == SessionState::Stopping
-            && inner.alert.sid.as_deref() == Some(sid)
-            && inner.alert.gen == stop_gen
         {
-            inner.state = inner.idle_or_wake();
-            inner.alert.sid = None;
+            let mut inner = self.lock();
+            if inner.state == SessionState::Stopping && inner.alert.sid.as_deref() == Some(sid) && inner.alert.gen == stop_gen {
+                inner.had_prior_0x17_on_generation = true;
+                inner.state = inner.idle_or_wake();
+                inner.alert.sid = None;
+            }
         }
+        self.demand_notify.notify_one();
     }
 
     /// Sends `0x17 type=5` prompt text on an active confirmed `VirtualMic` or `PromptAlert`.
@@ -464,7 +460,7 @@ impl SessionCoordinator {
 
         let frame =
             build_prompt_text_frame(self.next_sequence(), &active_sid, text, translation, is_final)?;
-        self.transport.send_frame(frame).await?;
+        self.send_bounded(frame).await?;
 
         let mut inner = self.lock();
         inner.cancel_clear_timer();
@@ -505,7 +501,7 @@ impl SessionCoordinator {
             }
         }
         if let Ok(frame) = build_prompt_clear_frame(self.next_sequence(), expected_sid) {
-            if let Err(err) = self.transport.send_frame(frame).await {
+            if let Err(err) = self.send_bounded(frame).await {
                 tracing::warn!("scheduled prompt clear failed: {err}");
             }
         }
@@ -522,7 +518,7 @@ impl SessionCoordinator {
         let _wire_guard = self.wire_op_lock.lock().await;
         let active_sid = require_confirmed_sid(&self.lock(), sid)?;
         let frame = build_prompt_clear_frame(self.next_sequence(), &active_sid)?;
-        self.transport.send_frame(frame).await?;
+        self.send_bounded(frame).await?;
         self.lock().cancel_clear_timer();
 
         Ok(json!({
@@ -534,33 +530,39 @@ impl SessionCoordinator {
     }
 
     /// Closes an active `PromptAlert` cleanly under `wire_op_lock`. Returns `true` if closed.
-    pub async fn stop_prompt_alert(&self) -> bool {
-        self.close_prompt_alert_inner(None, None, false).await
-    }
+    pub async fn stop_prompt_alert(&self) -> bool { self.close_prompt_alert_inner(None, None, false).await }
 
-    pub(super) async fn preempt_prompt_alert(&self) {
-        let _ = self.close_prompt_alert_inner(None, None, false).await;
-    }
+    pub(super) async fn preempt_prompt_alert(&self) { let _ = self.close_prompt_alert_inner(None, None, false).await; }
 
-    async fn close_prompt_alert_inner(
-        &self,
-        expected_sid: Option<&str>,
-        expected_gen: Option<u64>,
-        from_timer: bool,
-    ) -> bool {
+    pub(super) async fn preempt_prompt_alert_if<F: FnOnce(&Inner) -> bool>(&self, check: F) -> bool {
         let _wire_guard = self.wire_op_lock.lock().await;
+        if !check(&self.lock()) { return false; }
+        let _ = self.close_prompt_alert_locked(None, None, false, None).await;
+        true
+    }
+
+    async fn close_prompt_alert_inner(&self, expected_sid: Option<&str>, expected_gen: Option<u64>, from_timer: bool) -> bool {
+        let _wire_guard = self.wire_op_lock.lock().await;
+        self.close_prompt_alert_locked(expected_sid, expected_gen, from_timer, None).await.0
+    }
+
+    pub(super) async fn close_prompt_alert_locked(
+        &self, expected_sid: Option<&str>, expected_gen: Option<u64>, from_timer: bool,
+        deadline: Option<tokio::time::Instant>,
+    ) -> (bool, Option<BridgeError>) {
         let stop_target = {
             let mut inner = self.lock();
             match inner.state.clone() {
                 SessionState::PromptAlert(sid)
-                    if expected_sid.is_none_or(|e| e == sid)
-                        && expected_gen.is_none_or(|g| inner.alert.gen == g) =>
+                    if expected_sid.is_none_or(|e| e == sid) && expected_gen.is_none_or(|g| inner.alert.gen == g) =>
                 {
                     let start_sent = inner.alert.start_sent;
                     inner.clear_alert_local(from_timer, BridgeError::conflict("prompt alert stopped"));
                     if !start_sent {
                         inner.state = inner.idle_or_wake();
-                        return true;
+                        drop(inner);
+                        self.demand_notify.notify_one();
+                        return (true, None);
                     }
                     let stop_gen = inner.alert.gen;
                     inner.state = SessionState::Stopping;
@@ -570,10 +572,8 @@ impl SessionCoordinator {
                 _ => None,
             }
         };
-        let Some((sid, stop_gen)) = stop_target else {
-            return false;
-        };
-        self.send_exit_and_finish(&sid, stop_gen).await;
-        true
+        let Some((sid, stop_gen)) = stop_target else { return (false, None) };
+        let err = self.send_exit_and_finish(&sid, stop_gen, deadline).await;
+        (true, err)
     }
 }

@@ -51,7 +51,7 @@ impl SessionCoordinator {
             }
         };
         if let Some(frame) = vad_start {
-            self.transport.send_frame(frame).await?;
+            self.send_bounded(frame).await?;
             self.require_connected()?;
             let mut inner = self.lock();
             require_native_turn(&inner, wake_id)?;
@@ -64,7 +64,7 @@ impl SessionCoordinator {
             require_native_turn(&inner, wake_id)?;
             build_native_asr_frame(self.next_sequence(), text, is_final)?
         };
-        self.transport.send_frame(asr_frame).await?;
+        self.send_bounded(asr_frame).await?;
 
         if is_final {
             self.require_connected()?;
@@ -73,7 +73,7 @@ impl SessionCoordinator {
                 require_native_turn(&inner, wake_id)?;
                 build_native_vad_frame(self.next_sequence(), false)?
             };
-            self.transport.send_frame(vad_end).await?;
+            self.send_bounded(vad_end).await?;
 
             self.require_connected()?;
             let thinking = {
@@ -82,7 +82,7 @@ impl SessionCoordinator {
                 inner.native.vad_active = false;
                 build_native_state_frame(self.next_sequence(), NATIVE_STATE_THINKING)?
             };
-            self.transport.send_frame(thinking).await?;
+            self.send_bounded(thinking).await?;
         }
 
         Ok(json!({
@@ -140,7 +140,7 @@ impl SessionCoordinator {
             require_native_turn(&inner, wake_id)?;
             build_native_state_frame(self.next_sequence(), state_rc)?
         };
-        self.transport.send_frame(state_frame).await?;
+        self.send_bounded(state_frame).await?;
 
         self.require_connected()?;
         let reply = {
@@ -156,7 +156,7 @@ impl SessionCoordinator {
                 is_final,
             )?
         };
-        self.transport.send_frame(reply).await?;
+        self.send_bounded(reply).await?;
 
         if is_final {
             self.require_connected()?;
@@ -167,7 +167,7 @@ impl SessionCoordinator {
                 inner.native.vad_active = false;
                 build_native_reply_done_frame(self.next_sequence())?
             };
-            self.transport.send_frame(done).await?;
+            self.send_bounded(done).await?;
         }
 
         let mut resp = json!({
@@ -218,7 +218,7 @@ impl SessionCoordinator {
             }
             build_native_host_exit_frame(self.next_sequence())?
         };
-        self.transport.send_frame(exit_frame).await?;
+        self.send_bounded(exit_frame).await?;
 
         {
             let mut inner = self.lock();
@@ -229,6 +229,7 @@ impl SessionCoordinator {
                 }
             }
         }
+        self.demand_notify.notify_one();
 
         Ok(json!({
             "sent": "exit",

@@ -173,8 +173,9 @@ def build_cli_io(
         turn_detector = build_turn_detector(args, parser)
         ep_kw = build_recorder_endpoint_kwargs(args, turn_detector, preload=not args.no_preload, log_fn=log_fn)
         recorder = recorder_cls(silence_s=args.silence_s, no_speech_s=args.no_speech_s if args.no_speech_s > 0 else None,
-                                max_s=float(args.native_duration), **ep_kw)
-        follow_up = recorder_cls(silence_s=args.silence_s, no_speech_s=None, max_s=float(args.native_duration), **ep_kw)
+                                max_s=float(args.native_duration), internal_native=True, **ep_kw)
+        follow_up = recorder_cls(silence_s=args.silence_s, no_speech_s=None, max_s=float(args.native_duration),
+                                 internal_native=True, **ep_kw)
     else:
         rec_val = call_factory(recorder_factory, args)
         recorder, follow_up = rec_val if isinstance(rec_val, tuple) and len(rec_val) == 2 else (rec_val, rec_val)

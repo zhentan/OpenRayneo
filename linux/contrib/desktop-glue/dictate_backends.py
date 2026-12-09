@@ -171,7 +171,8 @@ class PipeWireRecorder:
                  min_silence_s: float = 1.2, max_pause_s: float = 4.5,
                  recheck_s: float = 0.5, short_speech_s: float = 1.0,
                  short_silence_s: float = 1.8, vad=None,
-                 on_turn_eval: Callable[..., object] | None = None):
+                 on_turn_eval: Callable[..., object] | None = None,
+                 internal_native: bool = False):
         self.target, self.rate = target, rate
         self.silence_rms, self.silence_s, self.max_s = silence_rms, silence_s, max_s
         self.no_speech_s = no_speech_s
@@ -183,15 +184,24 @@ class PipeWireRecorder:
         self.short_silence_s = max(0.0, float(short_silence_s))
         self.vad = vad
         self.on_turn_eval = on_turn_eval
+        self.internal_native = bool(internal_native)
         self.backend = backend or ("pw-record" if shutil.which("pw-record") else "parecord")
         self.popen = popen
 
     def command(self) -> list[str]:
         if self.backend == "parecord":
-            return ["parecord", f"--device={self.target}", "--raw", "--format=s16le",
-                    f"--rate={self.rate}", "--channels=1", "--latency-msec=50"]
-        return ["pw-record", "--target", self.target, "--rate", str(self.rate),
-                "--channels", "1", "--format", "s16", "--latency", "50ms", "--raw", "-"]
+            cmd = ["parecord", f"--device={self.target}", "--raw", "--format=s16le",
+                   f"--rate={self.rate}", "--channels=1", "--latency-msec=50"]
+            if self.internal_native:
+                cmd.extend(["--property=openrayneo.internal=native",
+                            "--property=application.id=com.openrayneo.voice-agent"])
+            return cmd
+        cmd = ["pw-record", "--target", self.target, "--rate", str(self.rate),
+               "--channels", "1", "--format", "s16", "--latency", "50ms", "--raw"]
+        if self.internal_native:
+            cmd.extend(["-P", '{ openrayneo.internal = "native" application.id = "com.openrayneo.voice-agent" }'])
+        cmd.append("-")
+        return cmd
 
     def record_stream(self, read: Callable[[int], bytes | None],
                       stop_event: threading.Event) -> bytes:

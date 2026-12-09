@@ -11,7 +11,8 @@
 
 use super::protobuf::{first_bytes, first_varint, parse_fields};
 use super::MAX_FRAME_PAYLOAD;
-use crate::types::{BridgeError, RemoteMessage};
+use crate::types::{alloc_receive_order_range, BridgeError, RemoteMessage};
+use std::collections::VecDeque;
 
 /// `AA55` business data frame magic.
 pub const DATA_MAGIC: u16 = 0xAA55;
@@ -215,33 +216,74 @@ fn find_magic(buffer: &[u8]) -> Option<usize> {
 }
 
 /// Incremental parser that survives garbage, truncated frames and CRC errors
-/// by sliding one byte at a time, exactly like the macOS BLE/RFCOMM readers.
+/// by sliding one byte at a time, preserving each frame's exact first-byte
+/// monotonic receive-order token across chunks.
 #[derive(Debug, Default, Clone)]
 pub struct StreamParser {
     buffer: Vec<u8>,
+    byte_spans: VecDeque<(u64, usize)>,
 }
 
 impl StreamParser {
     pub fn new() -> Self {
-        Self { buffer: Vec::new() }
+        Self {
+            buffer: Vec::new(),
+            byte_spans: VecDeque::new(),
+        }
     }
 
     /// Drops any buffered partial frame (e.g. after a link reset).
     pub fn clear(&mut self) {
         self.buffer.clear();
+        self.byte_spans.clear();
     }
 
-    /// Appends `chunk` and returns every frame completed by it, in order.
+    fn front_order(&self) -> u64 {
+        self.byte_spans.front().map_or(0, |&(order, _)| order)
+    }
+
+    fn drop_prefix(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.buffer.drain(..count);
+        let mut remaining = count;
+        while remaining > 0 {
+            let Some(front) = self.byte_spans.front_mut() else {
+                break;
+            };
+            if front.1 <= remaining {
+                remaining -= front.1;
+                self.byte_spans.pop_front();
+            } else {
+                front.0 += remaining as u64;
+                front.1 -= remaining;
+                remaining = 0;
+            }
+        }
+    }
+
+    /// Appends `chunk` reserving a fresh monotonic order range for its bytes.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<RemoteMessage> {
-        self.buffer.extend_from_slice(chunk);
+        let base_order = alloc_receive_order_range(chunk.len());
+        self.feed_with_order(chunk, base_order)
+    }
+
+    /// Appends `chunk` whose bytes carry monotonic orders `[first_byte_order .. +chunk.len())`
+    /// and returns every frame completed by it, stamped with its exact first-byte token.
+    pub fn feed_with_order(&mut self, chunk: &[u8], first_byte_order: u64) -> Vec<RemoteMessage> {
+        if !chunk.is_empty() {
+            self.buffer.extend_from_slice(chunk);
+            self.byte_spans.push_back((first_byte_order, chunk.len()));
+        }
         let mut out = Vec::new();
         while self.buffer.len() >= 4 {
             let Some(start) = find_magic(&self.buffer) else {
                 let keep = self.buffer.len() - 1;
-                self.buffer.drain(..keep);
+                self.drop_prefix(keep);
                 break;
             };
-            self.buffer.drain(..start);
+            self.drop_prefix(start);
             if self.buffer.len() < 4 {
                 break;
             }
@@ -251,13 +293,13 @@ impl StreamParser {
             let header_known = buf.len() >= 7;
             let header_min = if header_known { header_len(buf[6]) } else { 4 };
             if length < 4 || (header_known && length < header_min) || (is_ack && length != 4) {
-                self.buffer.remove(0);
+                self.drop_prefix(1);
                 continue;
             }
             let frame_len = 4 + length + 2;
             if buf.len() < frame_len {
                 if buf.len() > MAX_FRAME_BYTES || contains_complete_valid_frame(buf, 1) {
-                    self.buffer.remove(0);
+                    self.drop_prefix(1);
                     continue;
                 }
                 break;
@@ -269,12 +311,13 @@ impl StreamParser {
                 decode_data_frame(candidate)
             };
             match decoded {
-                Some(message) => {
-                    self.buffer.drain(..frame_len);
+                Some(mut message) => {
+                    message.received_order = self.front_order();
+                    self.drop_prefix(frame_len);
                     out.push(message);
                 }
                 None => {
-                    self.buffer.remove(0);
+                    self.drop_prefix(1);
                 }
             }
         }
@@ -469,5 +512,31 @@ mod tests {
         let body = serde_json::json!({ "content": "x".repeat(MAX_FRAME_PAYLOAD) });
         let err = super::super::messages::build_notification_frame(0, &body).unwrap_err();
         assert_eq!(err.status, 413);
+    }
+
+    #[test]
+    fn stream_parser_preserves_first_byte_order_across_chunks_and_garbage() {
+        let f1 = build_data_frame(0x17, 1, &[0x08, 0x01]).unwrap();
+        let f2 = build_data_frame(0x17, 2, &[0x08, 0x02]).unwrap();
+        let mut parser = StreamParser::new();
+
+        // Feed garbage + first half of f1 before an intervening barrier.
+        let mut first_chunk = vec![0xDE, 0xAD, 0xBE];
+        first_chunk.extend_from_slice(&f1[..6]);
+        let base1 = alloc_receive_order_range(first_chunk.len());
+        assert!(parser.feed_with_order(&first_chunk, base1).is_empty());
+
+        let barrier = crate::types::next_receive_order();
+
+        // Complete f1 and immediately follow with f2 in the second chunk.
+        let mut second_chunk = f1[6..].to_vec();
+        second_chunk.extend_from_slice(&f2);
+        let base2 = alloc_receive_order_range(second_chunk.len());
+        let msgs = parser.feed_with_order(&second_chunk, base2);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].received_order, base1 + 3);
+        assert!(msgs[0].received_order < barrier, "f1 started before barrier");
+        assert_eq!(msgs[1].received_order, base2 + (f1.len() - 6) as u64);
+        assert!(msgs[1].received_order > barrier, "f2 started after barrier");
     }
 }

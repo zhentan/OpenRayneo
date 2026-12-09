@@ -6,7 +6,7 @@
 //! unsettled late-reply grace handling.
 
 use super::coordinator::SessionCoordinator;
-use super::{LauncherWaiter, UnsettledLauncherReply};
+use super::Inner;
 use crate::protocol::launcher::{
     build_assistant_frame, build_brightness_change_frame, build_control_frame,
     build_dashboard_update_frame, build_focus_enabled_frame, build_focus_policy_frame,
@@ -21,11 +21,52 @@ use crate::protocol::launcher::{
 use crate::protocol::PROTO_LAUNCHER;
 use crate::types::{next_receive_order, now_unix_ms, BridgeError, RemoteMessage};
 use serde_json::{json, Map, Value};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, MutexGuard as AsyncMutexGuard};
 
 /// Rolling buffer cap for unconsumed inbound `0x0f` changes (`GET /v1/glasses/changes`).
 pub const MAX_LAUNCHER_CHANGES: usize = 64;
+
+pub(super) struct LauncherWaiter {
+    pub(super) id: u64,
+    pub(super) reply_type: u64,
+    pub(super) match_cmd: Option<String>,
+    pub(super) match_field: Option<&'static str>,
+    pub(super) accept_ai_sync: bool,
+    pub(super) min_received_order: u64,
+    pub(super) tx: oneshot::Sender<Result<Value, BridgeError>>,
+}
+
+pub(super) struct UnsettledLauncherReply {
+    pub(super) reply_type: u64,
+    pub(super) match_cmd: Option<String>,
+    pub(super) match_field: Option<&'static str>,
+    pub(super) accept_ai_sync: bool,
+    pub(super) min_received_order: u64,
+    pub(super) expires_at: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct LauncherStore {
+    pub(super) next_waiter_id: u64,
+    pub(super) link_epoch: u64,
+    pub(super) latest_status: Option<Value>,
+    pub(super) latest_settings: Option<Value>,
+    pub(super) changes: VecDeque<Value>,
+    pub(super) waiters: Vec<LauncherWaiter>,
+    pub(super) unsettled: Vec<UnsettledLauncherReply>,
+}
+
+impl Inner {
+    pub(super) fn cancel_launcher_waiters(&mut self, err: &BridgeError) {
+        self.launcher.link_epoch = self.launcher.link_epoch.wrapping_add(1);
+        for waiter in self.launcher.waiters.drain(..) {
+            let _ = waiter.tx.send(Err(err.clone()));
+        }
+        self.launcher.unsettled.clear();
+    }
+}
 
 #[derive(Clone, Debug)]
 struct LauncherPredicate {
@@ -84,7 +125,7 @@ fn unsettled_matches(
     if unsettled.reply_type != msg_type {
         return false;
     }
-    if received_order != 0 && received_order < unsettled.min_received_order {
+    if received_order < unsettled.min_received_order {
         return false;
     }
     if let Some(field) = unsettled.match_field {
@@ -107,7 +148,7 @@ fn waiter_matches(waiter: &LauncherWaiter, msg_type: u64, received_order: u64, j
     if waiter.tx.is_closed() || waiter.reply_type != msg_type {
         return false;
     }
-    if received_order != 0 && received_order < waiter.min_received_order {
+    if received_order < waiter.min_received_order {
         return false;
     }
     if let Some(field) = waiter.match_field {
@@ -163,66 +204,64 @@ impl Drop for LauncherWaiterGuard<'_> {
     }
 }
 
-impl SessionCoordinator {
-    /// Routes inbound `0x0f` frames: refreshes caches, resolves a matching live
-    /// waiter (never also buffering consumed replies), or appends unconsumed
-    /// `[1, 3, 4, 6, 17]` pushes to `launcher.changes`. Never clears `unsettled`.
-    pub(super) fn handle_launcher_inbound(&self, msg: &RemoteMessage) {
-        if msg.is_ack || msg.protocol_id != PROTO_LAUNCHER {
-            return;
-        }
-        let Some(msg_type) = msg.message_type else {
-            return;
-        };
-        let Some(json) = msg.json.as_ref() else {
-            return;
-        };
-        let mut inner = self.lock();
-        if msg_type == LAUNCHER_TYPE_STATUS
-            && json.get("generalStatus").is_some_and(|v| !v.is_null())
-        {
-            inner.launcher.latest_status = Some(json.clone());
-        }
-        if msg_type == LAUNCHER_TYPE_SETTINGS
-            && json.get("generalSettings").is_some_and(|v| !v.is_null())
-        {
-            inner.launcher.latest_settings = Some(json.clone());
-        }
-        let now = Instant::now();
-        inner.launcher.unsettled.retain(|u| u.expires_at > now);
-        let shadowed = inner
+/// Routes inbound `0x0f` frames under `&mut Inner`: refreshes caches, resolves
+/// a matching live waiter (never also buffering consumed replies), or appends
+/// unconsumed `[1, 3, 4, 6, 17]` pushes to `launcher.changes`. Never clears `unsettled`.
+pub(super) fn apply_launcher_inbound_locked(inner: &mut Inner, msg: &RemoteMessage) {
+    if msg.is_ack || msg.protocol_id != PROTO_LAUNCHER {
+        return;
+    }
+    let Some(msg_type) = msg.message_type else {
+        return;
+    };
+    let Some(json) = msg.json.as_ref() else {
+        return;
+    };
+    if msg_type == LAUNCHER_TYPE_STATUS && json.get("generalStatus").is_some_and(|v| !v.is_null()) {
+        inner.launcher.latest_status = Some(json.clone());
+    }
+    if msg_type == LAUNCHER_TYPE_SETTINGS
+        && json.get("generalSettings").is_some_and(|v| !v.is_null())
+    {
+        inner.launcher.latest_settings = Some(json.clone());
+    }
+    let now = Instant::now();
+    inner.launcher.unsettled.retain(|u| u.expires_at > now);
+    let shadowed = inner
+        .launcher
+        .unsettled
+        .iter()
+        .any(|u| unsettled_matches(u, msg_type, msg.received_order, json));
+    if !shadowed {
+        if let Some(idx) = inner
             .launcher
-            .unsettled
+            .waiters
             .iter()
-            .any(|u| unsettled_matches(u, msg_type, msg.received_order, json));
-        if !shadowed {
-            if let Some(idx) = inner
-                .launcher
-                .waiters
-                .iter()
-                .position(|w| waiter_matches(w, msg_type, msg.received_order, json))
-            {
-                let waiter = inner.launcher.waiters.remove(idx);
-                let _ = waiter.tx.send(Ok(json.clone()));
-                return;
-            }
-        }
-        if LAUNCHER_CHANGE_TYPES.contains(&msg_type) {
-            let received_ms = if msg.received_at_ms == 0 {
-                now_unix_ms()
-            } else {
-                msg.received_at_ms
-            };
-            inner.launcher.changes.push_back(json!({
-                "type": msg_type,
-                "receivedAt": received_ms as f64 / 1000.0,
-                "body": json,
-            }));
-            while inner.launcher.changes.len() > MAX_LAUNCHER_CHANGES {
-                inner.launcher.changes.pop_front();
-            }
+            .position(|w| waiter_matches(w, msg_type, msg.received_order, json))
+        {
+            let waiter = inner.launcher.waiters.remove(idx);
+            let _ = waiter.tx.send(Ok(json.clone()));
+            return;
         }
     }
+    if LAUNCHER_CHANGE_TYPES.contains(&msg_type) {
+        let received_ms = if msg.received_at_ms == 0 {
+            now_unix_ms()
+        } else {
+            msg.received_at_ms
+        };
+        inner.launcher.changes.push_back(json!({
+            "type": msg_type,
+            "receivedAt": received_ms as f64 / 1000.0,
+            "body": json,
+        }));
+        while inner.launcher.changes.len() > MAX_LAUNCHER_CHANGES {
+            inner.launcher.changes.pop_front();
+        }
+    }
+}
+
+impl SessionCoordinator {
 
     fn ensure_not_unsettled(&self, predicate: &LauncherPredicate) -> Result<(), BridgeError> {
         let mut inner = self.lock();

@@ -532,7 +532,14 @@ async fn outer_routes_enforce_host_bearer_and_json_on_v2_paths() {
         if let Some(t) = token {
             headers.insert("authorization".into(), format!("Bearer {t}"));
         }
-        Request { method: method.into(), path: path.into(), headers, body: raw_body.to_vec() }
+        Request {
+            method: method.into(),
+            path: path.into(),
+            headers,
+            body: raw_body.to_vec(),
+            raw_body: raw_body.to_vec(),
+            has_query: false,
+        }
     };
 
     for (method, path) in [

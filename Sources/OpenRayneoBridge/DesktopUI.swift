@@ -5,63 +5,36 @@ import AppKit
 import SwiftUI
 
 private enum ControlPage: String, CaseIterable, Identifiable {
-    case workspace = "Agent 工作台", setup = "设备连接", officialAccount = "官方账号", settings = "眼镜设置", homeContent = "首页内容", dashboardCards = "首页预览与布局", nativeRecording = "原生录音", recordingLibrary = "录音资料库", memory = "回忆与项目", files = "文件传输", maintenance = "固件与日志", feedback = "问题反馈", navigation = "导航演示", video = "字符视频", text = "文字显示", notification = "通知", teleprompter = "提词器", audio = "语音与录音", assistant = "AI 助手"
-    case voice = "声音与说话人"
-    case recordingDeveloper = "录音开发者工具"
-    case ota = "固件升级"
+    case workspace = "Agent 工作台", setup = "设备连接", officialAccount = "官方账号", settings = "眼镜设置", homeContent = "首页内容", dashboardCards = "首页预览与布局", nativeRecording = "原生录音", recordingLibrary = "录音资料库", memory = "回忆与项目", files = "文件传输", maintenance = "固件与日志", feedback = "问题反馈", navigation = "导航演示", video = "字符视频", text = "文字显示", notification = "通知", teleprompter = "提词器", audio = "语音与录音", assistant = "AI 助手", voice = "声音与说话人", recordingDeveloper = "录音开发者工具", ota = "固件升级"
     var id: String { rawValue }
-    var localizedTitle: String {
+    private var meta: (String, String, String) {
         switch self {
-        case .workspace: return L("Agent 工作台", "Agent Workspace")
-        case .setup: return L("设备连接", "Device Setup")
-        case .officialAccount: return L("官方账号", "Official Account")
-        case .settings: return L("眼镜设置", "Glasses Settings")
-        case .homeContent: return L("首页内容", "Home Content")
-        case .dashboardCards: return L("首页预览与布局", "Dashboard Layout")
-        case .nativeRecording: return L("原生录音", "Native Recording")
-        case .recordingLibrary: return L("录音资料库", "Recording Library")
-        case .recordingDeveloper: return L("录音开发者工具", "Recording Dev Tools")
-        case .memory: return L("回忆与项目", "Memories & Projects")
-        case .files: return L("文件传输", "File Transfers")
-        case .maintenance: return L("固件与日志", "Maintenance & Logs")
-        case .feedback: return L("问题反馈", "Feedback")
-        case .navigation: return L("导航演示", "Navigation Demo")
-        case .video: return L("字符视频", "Character Video")
-        case .text: return L("文字显示", "Text Display")
-        case .notification: return L("通知", "Notifications")
-        case .teleprompter: return L("提词器", "Teleprompter")
-        case .audio: return L("语音与录音", "Voice & Audio")
-        case .assistant: return L("AI 助手", "AI Assistant")
-        case .voice: return L("声音与说话人", "Voice & Speakers")
-        case .ota: return L("固件升级", "Firmware OTA")
+        case .workspace: return ("Agent 工作台", "Agent Workspace", "terminal")
+        case .setup: return ("设备连接", "Device Setup", "link")
+        case .officialAccount: return ("官方账号", "Official Account", "person.crop.circle")
+        case .settings: return ("眼镜设置", "Glasses Settings", "gearshape")
+        case .homeContent: return ("首页内容", "Home Content", "square.grid.2x2")
+        case .dashboardCards: return ("首页预览与布局", "Dashboard Layout", "rectangle.grid.1x2")
+        case .nativeRecording: return ("原生录音", "Native Recording", "record.circle")
+        case .recordingLibrary: return ("录音资料库", "Recording Library", "waveform.and.magnifyingglass")
+        case .recordingDeveloper: return ("录音开发者工具", "Recording Dev Tools", "hammer")
+        case .memory: return ("回忆与项目", "Memories & Projects", "books.vertical")
+        case .files: return ("文件传输", "File Transfers", "arrow.up.arrow.down")
+        case .maintenance: return ("固件与日志", "Maintenance & Logs", "wrench.and.screwdriver")
+        case .feedback: return ("问题反馈", "Feedback", "bubble.left.and.exclamationmark.bubble.right")
+        case .navigation: return ("导航演示", "Navigation Demo", "arrow.turn.up.right")
+        case .video: return ("字符视频", "Character Video", "film")
+        case .text: return ("文字显示", "Text Display", "text.bubble")
+        case .notification: return ("通知", "Notifications", "bell")
+        case .teleprompter: return ("提词器", "Teleprompter", "doc.text")
+        case .audio: return ("语音与录音", "Voice & Audio", "waveform")
+        case .assistant: return ("AI 助手", "AI Assistant", "sparkles")
+        case .voice: return ("声音与说话人", "Voice & Speakers", "person.wave.2")
+        case .ota: return ("固件升级", "Firmware OTA", "arrow.down.doc")
         }
     }
-    var icon: String {
-        switch self {
-        case .voice: return "person.wave.2"
-        case .ota: return "arrow.down.doc"
-        case .workspace: return "terminal"
-        case .setup: return "link"
-        case .officialAccount: return "person.crop.circle"
-        case .settings: return "gearshape"
-        case .nativeRecording: return "record.circle"
-        case .recordingLibrary: return "waveform.and.magnifyingglass"
-        case .recordingDeveloper: return "hammer"
-        case .memory: return "books.vertical"
-        case .files: return "arrow.up.arrow.down"
-        case .dashboardCards: return "rectangle.grid.1x2"
-        case .maintenance: return "wrench.and.screwdriver"
-        case .feedback: return "bubble.left.and.exclamationmark.bubble.right"
-        case .homeContent: return "square.grid.2x2"
-        case .navigation: return "arrow.turn.up.right"
-        case .video: return "film"
-        case .text: return "text.bubble"
-        case .notification: return "bell"
-        case .teleprompter: return "doc.text"
-        case .audio: return "waveform"
-        case .assistant: return "sparkles"
-        }
-    }
+    var localizedTitle: String { L(meta.0, meta.1) }
+    var icon: String { meta.2 }
 }
 
 @MainActor
@@ -113,26 +86,20 @@ private struct DesktopControlView: View {
                         VStack(alignment: .leading, spacing: 18) {
                             switch page {
                             case .workspace: AgentWorkspacePanel(bridge: bridge)
-                            case .setup: setupPanel
-                            case .officialAccount:
-                                OfficialAccountPanel()
-                                OfficialCloudDevicesPanel(model: bridge.cloudDevices)
+                            case .setup: DeviceSetupPanel(bridge: bridge, unavailable: unavailable)
+                            case .officialAccount: OfficialAccountPanel(); OfficialCloudDevicesPanel(model: bridge.cloudDevices)
                             case .settings: GlassesSettingsPanel(model: bridge.glassesSettings, openDashboard: { page = .dashboardCards })
                             case .nativeRecording: NativeRecordingPanel(model: bridge.nativeRecording)
-                            case .recordingLibrary: EmptyView() // Rendered full-height above, outside this ScrollView, so its two columns scroll independently.
+                            case .recordingLibrary: EmptyView()
                             case .recordingDeveloper: RecordingDeveloperPanel(model: bridge.recordingLibrary)
                             case .voice: LocalVoicePanel(bridge: bridge, model: bridge.voiceLab, asr: bridge.localASR)
                             case .memory:
                                 MemoryLibraryPanel(model: bridge.memoryLibrary, openRecording: { id in
-                                    bridge.recordingLibrary.selectedID = id
-                                    bridge.recordingLibrary.reviewRequestID = id
-                                    page = .recordingLibrary
+                                    bridge.recordingLibrary.selectedID = id; bridge.recordingLibrary.reviewRequestID = id; page = .recordingLibrary
                                 })
                             case .files: FileTransfersPanel(model: bridge.files)
-                            case .dashboardCards:
-                                DashboardHomePanel(bridge: bridge)
-                            case .maintenance:
-                                MaintenancePanel(model: bridge.maintenance)
+                            case .dashboardCards: DashboardHomePanel(bridge: bridge)
+                            case .maintenance: MaintenancePanel(model: bridge.maintenance)
                             case .ota: OTAUpdatePanel(model: bridge.ota)
                             case .feedback: OfficialFeedbackPanel(model: bridge.feedback)
                             case .homeContent:
@@ -141,16 +108,11 @@ private struct DesktopControlView: View {
                             case .navigation: navigationPanel
                             case .video: videoPanel
                             case .text: textPanel
-                            case .notification:
-                                notificationPanel
-                                NotificationMirrorPanel(model: bridge.notificationMirror)
+                            case .notification: notificationPanel; NotificationMirrorPanel(model: bridge.notificationMirror)
                             case .teleprompter: TeleprompterLibraryPanel(model: bridge.teleprompterLibrary)
-                            case .audio:
-                                audioPanel
-                                CaptionSettingsPanel(model: bridge.captionSettings)
+                            case .audio: audioPanel; CaptionSettingsPanel(model: bridge.captionSettings)
                             case .assistant: AssistantPanel(model: bridge.assistant, bridge: bridge)
                             }
-                            if page == .setup { connectionHelp }
                         }.frame(maxWidth: 960, alignment: .leading).frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 36).padding(.bottom, 32)
                     }
@@ -199,12 +161,7 @@ private struct DesktopControlView: View {
     }
 
     private func groupLabel(_ group: String) -> String {
-        switch group {
-        case "工作台": return L("工作台", "Workspace")
-        case "眼镜": return L("眼镜", "Glasses")
-        case "内容": return L("内容", "Content")
-        default: return L("进阶工具", "Tools")
-        }
+        group == "工作台" ? L("工作台", "Workspace") : group == "眼镜" ? L("眼镜", "Glasses") : group == "内容" ? L("内容", "Content") : L("进阶工具", "Tools")
     }
 
     private var sidebar: some View {
@@ -229,32 +186,18 @@ private struct DesktopControlView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "globe").font(.system(size: 11)).foregroundStyle(Token.sideBarSectionHeaderForeground)
-                    Picker("", selection: $language.mode) {
-                        ForEach(AppLanguageMode.allCases) { mode in
-                            Text(mode.label).tag(mode)
-                        }
-                    }.labelsHidden().pickerStyle(.menu).controlSize(.small)
+                    Picker("", selection: $language.mode) { ForEach(AppLanguageMode.allCases) { Text($0.label).tag($0) } }
+                        .labelsHidden().pickerStyle(.menu).controlSize(.small)
                     Spacer()
                 }
                 Toggle(L("同步眼镜系统语言", "Sync glasses language"), isOn: $language.syncGlassesLanguage)
-                    .toggleStyle(.checkbox)
-                    .controlSize(.small)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Token.sideBarSectionHeaderForeground)
+                    .toggleStyle(.checkbox).controlSize(.small).font(.system(size: 11)).foregroundStyle(Token.sideBarSectionHeaderForeground)
                 Text(L("手机占用连接时，请先关闭手机蓝牙。", "Turn off phone Bluetooth if your phone holds the glasses link."))
                     .font(.system(size: 11)).foregroundStyle(Token.sideBarSectionHeaderForeground).fixedSize(horizontal: false, vertical: true)
-            }
-                .padding(.horizontal, 18).padding(.vertical, 12)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            }.padding(.horizontal, 18).padding(.vertical, 12).frame(maxWidth: .infinity, alignment: .leading)
                 .overlay(alignment: .top) { Rectangle().fill(Token.sideBarBorder).frame(height: 1) }
-                .onChange(of: language.mode) { _ in
-                    Task { await bridge.glassesSettings.syncLanguageFromApp() }
-                }
-                .onChange(of: language.syncGlassesLanguage) { enabled in
-                    if enabled {
-                        Task { await bridge.glassesSettings.syncLanguageFromApp() }
-                    }
-                }
+                .onChange(of: language.mode) { _ in Task { await bridge.glassesSettings.syncLanguageFromApp() } }
+                .onChange(of: language.syncGlassesLanguage) { enabled in if enabled { Task { await bridge.glassesSettings.syncLanguageFromApp() } } }
         }.frame(width: 256).frame(maxHeight: .infinity).background(Token.sideBarBackground)
     }
 
@@ -302,7 +245,7 @@ private struct DesktopControlView: View {
             if bridge.microphoneForwarding {
                 HStack(spacing: 6) {
                     Image(systemName: "mic.fill").foregroundStyle(Token.statusIndicatorActive)
-                    Text(bridge.microphoneRecovering ? L("麦克风正在恢复", "Microphone recovering") : bridge.microphoneAudioState == "waiting" ? L("等待眼镜音频", "Waiting for audio") : L("两路麦克风已开启", "Dual mics active"))
+                    Text(bridge.microphoneRecovering ? L("麦克风正在恢复", "Microphone recovering") : bridge.microphoneAudioState == "waiting" ? L("等待眼镜音频", "Waiting for audio") : bridge.micDemandOwned ? L("麦克风按需开启", "Mic active (auto)") : L("眼镜麦克风已开启", "Glasses mic active"))
                     Spacer()
                     Text(String(format: L("%.1f 秒", "%.1fs"), bridge.audioSeconds)).monospacedDigit().foregroundStyle(.secondary)
                 }.font(.system(size: 11.5))
@@ -334,77 +277,6 @@ private struct DesktopControlView: View {
         case "眼镜": return [.setup, .settings, .dashboardCards, .homeContent, .ota]
         case "内容": return [.notification, .teleprompter, .nativeRecording, .recordingLibrary, .recordingDeveloper, .voice, .memory]
         default: return [.audio, .files, .maintenance, .navigation, .video]
-        }
-    }
-
-    private var setupPanel: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 14) {
-                setupStep(number: 1, title: L("发现并配对", "Discover & Pair"), complete: bridge.verifiedPairingAddress == bridge.selectedAddress,
-                          detail: bridge.selectedDevice.map { L("已选择 \($0.name)", "Selected \($0.name)") } ?? L("让眼镜进入配对模式，点击下方按钮发现并配对。", "Put glasses in pairing mode and click below to discover and pair."))
-                HStack(spacing: 12) {
-                    Button(L("添加并配对眼镜", "Pair New Glasses"), systemImage: "plus") { bridge.pairAndConnect() }
-                        .disabled(unavailable || bridge.refreshingDevices)
-                    Text(L("已有配对可保留使用；需要修复时可明确选择重新配对。", "Existing pairings can be reused; re-pair only when troubleshooting.")).font(.caption).foregroundStyle(.secondary)
-                }.padding(.leading, 40)
-                if bridge.pairingActive {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(L("请保持眼镜开机、手机蓝牙关闭。开始后不要同时忽略 Mac 配对或重新进入眼镜配对模式；如弹出数字，请核对。", "Keep glasses awake and phone Bluetooth off. Confirm the passkey prompt if shown."))
-                            .font(.callout).foregroundStyle(.secondary)
-                        Button(L("取消配对流程", "Cancel Pairing")) { bridge.cancelPairing() }
-                    }.padding(.leading, 40)
-                }
-            }.card()
-            VStack(alignment: .leading, spacing: 14) {
-                setupStep(number: 2, title: L("连接眼镜", "Connect Glasses"), complete: bridge.connected,
-                          detail: bridge.connected ? L("蓝牙认证与数据通道已建立。", "BLE authentication and data channel are ready.") : L("已配对的眼镜可直接连接；后台服务和鉴权令牌会自动准备。", "Paired glasses can connect directly; local API and auth token start automatically."))
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 10) {
-                        Button { bridge.connect() } label: { Label { Text(bridge.connected ? L("已连接", "Connected") : L("连接并启用 API", "Connect & Start API")) } icon: { GlassesGlyph() } }
-                            .buttonStyle(.borderedProminent).disabled(bridge.connected || bridge.selectedAddress.isEmpty || unavailable)
-                        Button(bridge.restartingService ? L("正在重启连接服务…", "Restarting Bridge…") : L("重启连接服务", "Restart Bridge"), systemImage: "arrow.clockwise") {
-                            bridge.restartConnectionService()
-                        }
-                        .disabled(bridge.selectedAddress.isEmpty || bridge.stopping || bridge.restartingService || bridge.pairingActive || bridge.refreshingDevices || bridge.officialDeviceOperationActive)
-                    }.controlSize(.large)
-                    Text(L("连接卡住时可重启服务，窗口保持打开、系统配对保留。当前显示或录音会话会结束，API 地址和令牌可能更新。", "Restart the bridge if connection stalls while keeping the window and pairing intact."))
-                        .font(.caption).foregroundStyle(.secondary)
-                }.padding(.leading, 40)
-            }.card()
-            VStack(alignment: .leading, spacing: 14) {
-                setupStep(number: 3, title: L("本机 API", "Local API"), complete: bridge.apiReady,
-                          detail: bridge.apiReady ? L("健康检查和带令牌的设备查询已通过。", "Health check and authenticated device query succeeded.") : bridge.serviceRunning ? L("服务已启动，正在等待眼镜连接或 API 检查。", "Service running; waiting for glasses or API check.") : L("连接完成后，即可复制地址与调用命令。", "Address and curl example appear once connected."))
-                VStack(alignment: .leading, spacing: 10) {
-                    if bridge.serviceRunning {
-                        Text(bridge.apiAddress).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                        HStack {
-                            Button(L("复制地址", "Copy URL")) { bridge.copyAPIAddress() }
-                            Button(L("复制令牌", "Copy Token")) { bridge.copyAPIToken() }
-                            Button(L("检查 API", "Verify API")) { bridge.checkAPI() }.disabled(unavailable)
-                        }
-                        Text(bridge.apiExample).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Token.textCodeBlockBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        Button(L("复制带令牌的调用示例", "Copy curl Example"), systemImage: "doc.on.doc") { bridge.copyAPIExample() }
-                        if let verified = bridge.apiVerifiedAt {
-                            Text(L("最近检查：\(verified.formatted(date: .omitted, time: .standard))", "Last verified: \(verified.formatted(date: .omitted, time: .standard))")).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    Text(L("API 仅供这台 Mac 调用。断开或退出后服务停止；再次连接时请以当前地址和令牌为准。", "Localhost-only API for this Mac. Stops on disconnect or quit."))
-                        .font(.caption).foregroundStyle(.secondary)
-                }.padding(.leading, 40)
-            }.card()
-            microphoneSettings.card()
-        }
-    }
-
-    private func setupStep(number: Int, title: String, complete: Bool, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            StepBadge(number: number, complete: complete)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.system(size: 15, weight: .semibold))
-                Text(detail).foregroundStyle(.secondary).font(.callout)
-            }.padding(.top, 4)
         }
     }
 
@@ -600,55 +472,6 @@ private struct DesktopControlView: View {
         }
     }
 
-    private var microphoneSettings: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            SectionTitle("眼镜麦克风", detail: "连接后保持空闲。点击“进入麦克风模式”才开启双麦和实时提示，问题与回答可同时显示。")
-            HStack(spacing: 10) {
-                if bridge.builtInMicrophonesReady { StatusChip(text: "两路内置麦克风已就绪") }
-                else { StatusChip(text: "尚未安装内置麦克风", active: false) }
-                Spacer()
-                Button("刷新设备") { bridge.refreshVirtualAudioDevices() }
-                    .disabled(unavailable || bridge.microphoneForwarding)
-                Button(bridge.builtInMicrophonesReady ? "重新安装驱动…" : "安装内置驱动…") {
-                    bridge.openVirtualMicrophoneInstaller()
-                }.disabled(unavailable || bridge.activeSession?.isAudio == true)
-            }
-            Picker("麦克风自动停止", selection: $bridge.microphoneDuration) {
-                Text("10 分钟").tag(600)
-                Text("1 小时").tag(3_600)
-                Text("6 小时").tag(21_600)
-            }.frame(width: 280).disabled(bridge.microphoneForwarding)
-            Text("OpenRayneo Microphone Channel 1：自己的声音；Channel 2：前方声音。")
-                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-            HStack {
-                Button("打开声音设置") { bridge.openSoundSettings() }
-                Button("恢复音频输出") { bridge.recoverMicrophoneOutput() }
-                    .disabled(unavailable || bridge.activeSession != .prompts || !bridge.microphoneForwarding)
-                if bridge.microphoneForwarding {
-                    Text(bridge.microphoneRecovering ? "音频设备暂不可用，正在恢复" : bridge.microphoneAudioState == "waiting" ? "等待眼镜上传音频，页面保持开启" : "正在转送两路声音").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Text("进入失败或在眼镜上退出后，点击左侧“进入／重新进入麦克风模式”。切换系统声音设备会自动恢复输出，保留眼镜页面；也可手动恢复音频输出。转送不录音、不识别；切换到字幕、视频或提词器会暂停转送。达到自动停止时长或点击“结束当前功能”才正常结束。")
-                .font(.caption).foregroundStyle(.secondary)
-        }.onAppear { bridge.refreshVirtualAudioDevices() }
-    }
-
-    private var connectionHelp: some View {
-        DisclosureGroup("连接帮助与诊断") {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("首次使用：让眼镜进入配对模式，点击“添加并配对眼镜”。发现目标后建立系统配对，再独立确认记录保存，最后连接数据通道。")
-                Text("已有配对日常使用请选择“连接眼镜”。“添加并配对”会询问保留还是重新配对，不再自动删除已有记录。")
-                Button("打开系统蓝牙设置") { bridge.openBluetoothSettings() }
-                if let pid = bridge.serviceProcessID { Text("连接服务进程：\(pid)").textSelection(.enabled) }
-                if !bridge.apiAddress.isEmpty {
-                    Text("本机 API：\(bridge.apiAddress)").textSelection(.enabled)
-                    Button("复制 API 令牌") { bridge.copyAPIToken() }
-                }
-                if !bridge.diagnostics.isEmpty { Text(bridge.diagnostics).font(.system(.caption, design: .monospaced)).textSelection(.enabled) }
-            }.font(.callout).foregroundStyle(.secondary).padding(.top, 8).frame(maxWidth: .infinity, alignment: .leading)
-        }.card(padding: 16)
-    }
-
     private func fieldLabel(_ text: String) -> some View {
         Text(text).font(.system(size: 13, weight: .semibold))
     }
@@ -666,63 +489,43 @@ private final class DesktopApplicationDelegate: NSObject, NSApplicationDelegate 
     private var window: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let menu = NSMenu()
-        let appItem = NSMenuItem()
-        let appMenu = NSMenu()
+        let menu = NSMenu(), appItem = NSMenuItem(), appMenu = NSMenu()
         appMenu.addItem(withTitle: "关于 OpenRayneo", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 OpenRayneo", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        appItem.submenu = appMenu
-        menu.addItem(appItem)
-        let editItem = NSMenuItem()
-        let editMenu = NSMenu(title: "编辑")
+        appItem.submenu = appMenu; menu.addItem(appItem)
+        let editItem = NSMenuItem(), editMenu = NSMenu(title: "编辑")
         editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
         editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-        editItem.submenu = editMenu
-        menu.addItem(editItem)
-        NSApp.mainMenu = menu
+        editItem.submenu = editMenu; menu.addItem(editItem); NSApp.mainMenu = menu
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 780), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
-        window.title = "OpenRayneo"
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
+        window.title = "OpenRayneo"; window.titlebarAppearsTransparent = true; window.titleVisibility = .hidden
         window.contentView = NSHostingView(rootView: DesktopControlView(bridge: bridge))
-        window.isReleasedWhenClosed = false
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        self.window = window
-        NSApp.activate(ignoringOtherApps: true)
-        bridge.refreshDevices()
+        window.isReleasedWhenClosed = false; window.center(); window.makeKeyAndOrderFront(nil)
+        self.window = window; NSApp.activate(ignoringOtherApps: true); bridge.refreshDevices()
         if OfficialCloudPolicy.enabled {
             OfficialRecordingUploadModel.shared.startBackground(library: bridge.recordingLibrary)
             OfficialCloudAudioModel.shared.start(library: bridge.recordingLibrary)
         }
         OfficialAccountModel.shared.prepareSignOut = { [weak bridge = bridge] in
             guard let bridge else { return true }
-            await OfficialRecordingUploadModel.shared.suspendForSignOut()
-            await OfficialCloudAudioModel.shared.suspendForSignOut()
-            await bridge.feedback.suspendForTermination()
-            await OfficialAccountDataModel.shared.suspendForTermination()
+            await OfficialRecordingUploadModel.shared.suspendForSignOut(); await OfficialCloudAudioModel.shared.suspendForSignOut()
+            await bridge.feedback.suspendForTermination(); await OfficialAccountDataModel.shared.suspendForTermination()
             return await bridge.shutdown()
         }
     }
 
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        window?.makeKeyAndOrderFront(nil)
-        return true
-    }
-
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { window?.makeKeyAndOrderFront(nil); return true }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         bridge.cancelPairing()
         Task {
-            await OfficialRecordingUploadModel.shared.suspendForTermination()
-            await OfficialCloudAudioModel.shared.suspendForTermination()
-            await bridge.feedback.suspendForTermination()
-            await OfficialAccountDataModel.shared.suspendForTermination()
+            await OfficialRecordingUploadModel.shared.suspendForTermination(); await OfficialCloudAudioModel.shared.suspendForTermination()
+            await bridge.feedback.suspendForTermination(); await OfficialAccountDataModel.shared.suspendForTermination()
             let stopped = await bridge.shutdown()
             if !stopped {
                 OfficialRecordingUploadModel.shared.startBackground(library: bridge.recordingLibrary)
@@ -736,10 +539,8 @@ private final class DesktopApplicationDelegate: NSObject, NSApplicationDelegate 
 
 @MainActor
 func runDesktopApplication() -> Never {
-    let app = NSApplication.shared
-    let delegate = DesktopApplicationDelegate()
-    app.setActivationPolicy(.regular)
-    app.delegate = delegate
+    let app = NSApplication.shared, delegate = DesktopApplicationDelegate()
+    app.setActivationPolicy(.regular); app.delegate = delegate
     withExtendedLifetime(delegate) { app.run() }
     exit(0)
 }

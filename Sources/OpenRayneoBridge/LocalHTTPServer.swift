@@ -9,6 +9,8 @@ struct HTTPRequest {
     let path: String
     let headers: [String: String]
     let body: Data
+    let rawBody: Data
+    let hasQuery: Bool
 }
 
 final class LocalHTTPServer {
@@ -136,13 +138,12 @@ final class LocalHTTPServer {
             return (200, controller.synchronizationStatus)
         }
         do {
-            let object = request.body.isEmpty ? [:] : (try JSONSerialization.jsonObject(with: request.body) as? [String: Any] ?? [:])
-            let audioStarts: Set<String> = ["/v1/captions/start", "/v1/prompts/start", "/v1/asr/start",
-                "/v1/recording/start", "/v1/virtual-mic/start", "/v1/assistant-audio/start", "/v1/lifelog/observe",
-                "/v1/native-recording/start", "/v1/teleprompter"]
-            if request.method == "POST", audioStarts.contains(request.path), controller.nativeAssistant.status["capturing"] as? Bool == true {
-                throw BridgeError(status: 409, message: "请先停止当前原生助手收音。")
+            if request.path == "/v1/virtual-mic/mode" {
+                if let response = try controller.speech.route(method: request.method, path: request.path, body: [:], rawBody: request.rawBody, hasQuery: request.hasQuery) {
+                    return response
+                }
             }
+            let object = request.body.isEmpty ? [:] : (try JSONSerialization.jsonObject(with: request.body) as? [String: Any] ?? [:])
             if let response = try controller.settings.route(method: request.method, path: request.path, body: object) {
                 return response
             }
@@ -167,20 +168,12 @@ final class LocalHTTPServer {
             if let response = try controller.ota.route(method: request.method, path: request.path, body: object) {
                 return response
             }
-            if request.method == "POST", request.path == "/v1/assistant/native/start",
-               (!controller.displays.canStartNativeAssistant || controller.nativeRecording.isRecording || controller.teleprompterStatus["running"] as? Bool == true) {
-                throw BridgeError(status: 409, message: "请先结束当前显示或音频会话。")
-            }
             if let response = try controller.nativeAssistant.route(method: request.method, path: request.path, body: object) { return response }
             if let response = try controller.assistantRuntime.route(method: request.method, path: request.path, body: object) {
                 return response
             }
-            if let response = try controller.speech.route(method: request.method, path: request.path, body: object) {
+            if let response = try controller.speech.route(method: request.method, path: request.path, body: object, rawBody: request.rawBody, hasQuery: request.hasQuery) {
                 return response
-            }
-            if request.method == "POST", request.path.hasPrefix("/v1/teleprompter"),
-               !["/v1/teleprompter/library", "/v1/teleprompter/check-state"].contains(request.path), controller.displays.isSpeechReserved {
-                throw BridgeError(status: 409, message: "Stop the audio session before using the teleprompter")
             }
             if let response = try controller.displays.route(method: request.method, path: request.path, body: object) {
                 return response
@@ -218,7 +211,7 @@ final class LocalHTTPServer {
                 }
                 let title = object["title"] as? String ?? "OpenRayneo"
                 let speed = object["speed"] as? Int ?? 120
-                let documentID = try controller.startTeleprompter(title: title, text: text, speed: speed, documentID: object["did"] as? String, options: object["settings"] as? [String: Any] ?? [:])
+                let documentID = try controller.startTeleprompter(title: title, text: text, speed: speed, documentID: object["did"] as? String, options: object["settings"] as? [String: Any] ?? [:], clientOperationID: object["clientOperationID"] as? String)
                 return (202, ["ok": true, "sent": "teleprompter", "did": documentID])
             case ("GET", "/v1/teleprompter"):
                 return (200, controller.teleprompterStatus)
@@ -235,7 +228,7 @@ final class LocalHTTPServer {
                 return (202, ["ok": true, "sent": "progress_update"])
             case ("POST", "/v1/teleprompter/pause"), ("POST", "/v1/teleprompter/resume"), ("POST", "/v1/teleprompter/stop"):
                 let action = String(request.path.split(separator: "/").last ?? "")
-                try controller.controlTeleprompter(action)
+                try controller.controlTeleprompter(action, clientOperationID: object["clientOperationID"] as? String)
                 return (202, ["ok": true, "sent": action])
             default:
                 return (404, ["error": "route not found"])
@@ -289,6 +282,8 @@ final class LocalHTTPServer {
 
         let bodyStart = data.index(data.startIndex, offsetBy: bodyOffset)
         let bodyEnd = data.index(bodyStart, offsetBy: contentLength)
+        let rawBody = data.subdata(in: bodyStart..<bodyEnd)
+        let hasQuery = rawTarget.contains("?")
         var query: [String: Any] = [:]
         for item in components?.queryItems ?? [] {
             if let value = item.value { query[item.name] = Int(value).map { $0 as Any } ?? value }
@@ -297,7 +292,9 @@ final class LocalHTTPServer {
             method: String(requestParts[0]),
             path: path,
             headers: headers,
-            body: contentLength == 0 && !query.isEmpty ? try JSONSerialization.data(withJSONObject: query) : data.subdata(in: bodyStart..<bodyEnd)
+            body: contentLength == 0 && !query.isEmpty ? try JSONSerialization.data(withJSONObject: query) : rawBody,
+            rawBody: rawBody,
+            hasQuery: hasQuery
         )
     }
 
@@ -400,6 +397,124 @@ final class LocalHTTPServer {
         case 504: return "Gateway Timeout"
         default: return "Internal Server Error"
         }
+    }
+}
+
+/// Strict RFC-8259 JSON parser distinguishing exact integers from floats/exponents, booleans, and null.
+enum StrictJSONValue {
+    case object([String: StrictJSONValue]), array([StrictJSONValue]), string(String)
+    case integer(Int), floating(Double), bool(Bool), null
+
+    static func parse(_ data: Data) throws -> StrictJSONValue {
+        var parser = StrictJSONParser(bytes: Array(data))
+        let value = try parser.parseValue()
+        parser.skipWS()
+        guard parser.i == parser.bytes.count else { throw BridgeError(status: 400, message: "Trailing characters in JSON body") }
+        return value
+    }
+}
+
+private struct StrictJSONParser {
+    let bytes: [UInt8]; var i = 0
+    mutating func skipWS() { while i < bytes.count && [0x20, 0x09, 0x0a, 0x0d].contains(bytes[i]) { i += 1 } }
+
+    mutating func parseValue() throws -> StrictJSONValue {
+        skipWS()
+        guard i < bytes.count else { throw BridgeError(status: 400, message: "Unexpected end of JSON body") }
+        switch bytes[i] {
+        case 0x7b: return try parseObject()
+        case 0x5b: return try parseArray()
+        case 0x22: return .string(try parseString())
+        case 0x74: try expect("true"); return .bool(true)
+        case 0x66: try expect("false"); return .bool(false)
+        case 0x6e: try expect("null"); return .null
+        case 0x2d, 0x30...0x39: return try parseNumber()
+        default: throw BridgeError(status: 400, message: "Invalid JSON token")
+        }
+    }
+
+    private mutating func expect(_ lit: String) throws {
+        let exp = Array(lit.utf8)
+        guard i + exp.count <= bytes.count, Array(bytes[i..<(i + exp.count)]) == exp else {
+            throw BridgeError(status: 400, message: "Invalid JSON literal")
+        }
+        i += exp.count
+    }
+
+    private mutating func parseObject() throws -> StrictJSONValue {
+        i += 1; skipWS()
+        var obj: [String: StrictJSONValue] = [:]
+        if i < bytes.count, bytes[i] == 0x7d { i += 1; return .object(obj) }
+        while true {
+            skipWS()
+            guard i < bytes.count, bytes[i] == 0x22 else { throw BridgeError(status: 400, message: "Expected JSON key") }
+            let key = try parseString(); skipWS()
+            guard i < bytes.count, bytes[i] == 0x3a else { throw BridgeError(status: 400, message: "Expected ':'") }
+            i += 1; obj[key] = try parseValue(); skipWS()
+            guard i < bytes.count else { throw BridgeError(status: 400, message: "Unterminated JSON object") }
+            if bytes[i] == 0x7d { i += 1; return .object(obj) }
+            guard bytes[i] == 0x2c else { throw BridgeError(status: 400, message: "Expected ',' or '}'") }
+            i += 1
+        }
+    }
+
+    private mutating func parseArray() throws -> StrictJSONValue {
+        i += 1; skipWS()
+        var arr: [StrictJSONValue] = []
+        if i < bytes.count, bytes[i] == 0x5d { i += 1; return .array(arr) }
+        while true {
+            arr.append(try parseValue()); skipWS()
+            guard i < bytes.count else { throw BridgeError(status: 400, message: "Unterminated JSON array") }
+            if bytes[i] == 0x5d { i += 1; return .array(arr) }
+            guard bytes[i] == 0x2c else { throw BridgeError(status: 400, message: "Expected ',' or ']'") }
+            i += 1
+        }
+    }
+
+    private mutating func parseString() throws -> String {
+        let start = i; i += 1
+        while i < bytes.count {
+            let b = bytes[i]
+            if b == 0x5c { i += 2; continue }
+            if b == 0x22 {
+                i += 1
+                guard let s = try? JSONSerialization.jsonObject(with: Data(bytes[start..<i]), options: [.fragmentsAllowed]) as? String else {
+                    throw BridgeError(status: 400, message: "Invalid JSON string")
+                }
+                return s
+            }
+            if b < 0x20 { throw BridgeError(status: 400, message: "Unescaped control char in JSON string") }
+            i += 1
+        }
+        throw BridgeError(status: 400, message: "Unterminated JSON string")
+    }
+
+    private mutating func parseNumber() throws -> StrictJSONValue {
+        let start = i; var isFloat = false
+        if bytes[i] == 0x2d { i += 1 }
+        guard i < bytes.count else { throw BridgeError(status: 400, message: "Invalid JSON number") }
+        if bytes[i] == 0x30 { i += 1 }
+        else if (0x31...0x39).contains(bytes[i]) { while i < bytes.count, (0x30...0x39).contains(bytes[i]) { i += 1 } }
+        else { throw BridgeError(status: 400, message: "Invalid JSON number") }
+        if i < bytes.count, bytes[i] == 0x2e {
+            isFloat = true; i += 1; let frac = i
+            while i < bytes.count, (0x30...0x39).contains(bytes[i]) { i += 1 }
+            guard i > frac else { throw BridgeError(status: 400, message: "Invalid JSON fraction") }
+        }
+        if i < bytes.count, bytes[i] == 0x65 || bytes[i] == 0x45 {
+            isFloat = true; i += 1
+            if i < bytes.count, bytes[i] == 0x2b || bytes[i] == 0x2d { i += 1 }
+            let exp = i
+            while i < bytes.count, (0x30...0x39).contains(bytes[i]) { i += 1 }
+            guard i > exp else { throw BridgeError(status: 400, message: "Invalid JSON exponent") }
+        }
+        let text = String(decoding: bytes[start..<i], as: UTF8.self)
+        if isFloat {
+            guard let dbl = Double(text) else { throw BridgeError(status: 400, message: "Invalid JSON float") }
+            return .floating(dbl)
+        }
+        guard let intVal = Int(text) else { throw BridgeError(status: 400, message: "Integer out of range") }
+        return .integer(intVal)
     }
 }
 

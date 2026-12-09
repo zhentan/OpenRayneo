@@ -446,7 +446,7 @@ async fn interrupting_settle_by_wake_stop_or_disconnect_returns_immediately_with
     t.clear();
     let (_sid3, task3) = drive_to_settling(&c, &t).await;
     t.set_ready(false);
-    c.handle_inbound(InboundEvent::ConnectionLost { reason: "ble drop".into() });
+    c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "ble drop".into() });
     let err3 = tokio::time::timeout(Duration::from_millis(250), task3).await.expect("disconnect must not deadlock").unwrap().unwrap_err();
     assert_eq!(err3.status, 503);
     assert_eq!(c.state(), SessionState::Idle);

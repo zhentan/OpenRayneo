@@ -7,10 +7,13 @@ pub mod auth;
 pub mod routes;
 pub mod server;
 pub mod v2_routes;
+#[cfg(test)]
+mod mic_mode_tests;
 
 /// Local trait fakes so HTTP bridge tests run without BlueZ or PipeWire.
 #[cfg(test)]
 pub(crate) mod test_support {
+    use crate::audio::demand::ConsumerPublisher;
     use crate::protocol::codec::decode_data_frame;
     use crate::types::*;
     use async_trait::async_trait;
@@ -18,11 +21,12 @@ pub(crate) mod test_support {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use tokio::sync::{broadcast, Semaphore};
+    use tokio::sync::{broadcast, watch, Semaphore};
 
     pub(crate) struct TestTransport {
         pub tx: broadcast::Sender<InboundEvent>,
         ready: AtomicBool,
+        generation: AtomicU64,
         frames: Mutex<Vec<Vec<u8>>>,
         fail_protocol: Mutex<Option<u8>>,
         fail_after_gate: AtomicBool,
@@ -37,6 +41,7 @@ pub(crate) mod test_support {
             Arc::new(Self {
                 tx: broadcast::channel(64).0,
                 ready: AtomicBool::new(ready),
+                generation: AtomicU64::new(if ready { 1 } else { 0 }),
                 frames: Mutex::new(Vec::new()),
                 fail_protocol: Mutex::new(None),
                 fail_after_gate: AtomicBool::new(false),
@@ -46,39 +51,32 @@ pub(crate) mod test_support {
                 suspends: AtomicU64::new(0),
             })
         }
+        pub fn bump_generation(&self) -> u64 {
+            self.ready.store(true, Ordering::SeqCst);
+            self.generation.fetch_add(1, Ordering::SeqCst) + 1
+        }
         pub fn set_ready(&self, ready: bool) {
+            if ready && self.generation.load(Ordering::SeqCst) == 0 {
+                self.generation.store(1, Ordering::SeqCst);
+            }
             self.ready.store(ready, Ordering::SeqCst);
         }
-        pub fn fail_protocol(&self, proto: Option<u8>) {
-            *self.fail_protocol.lock().unwrap() = proto;
-        }
-        /// Frames of `proto` are recorded, then block until the semaphore gets permits.
+        pub fn fail_protocol(&self, proto: Option<u8>) { *self.fail_protocol.lock().unwrap() = proto; }
         pub fn gate_protocol(&self, proto: u8) -> Arc<Semaphore> {
             let sem = Arc::new(Semaphore::new(0));
             *self.gate.lock().unwrap() = Some((proto, sem.clone()));
             sem
         }
-        pub fn clear_gate(&self) {
-            *self.gate.lock().unwrap() = None;
-        }
-        pub fn fail_next_gated(&self) {
-            self.fail_after_gate.store(true, Ordering::SeqCst);
-        }
-        pub fn raw_frames(&self) -> Vec<Vec<u8>> {
-            self.frames.lock().unwrap().clone()
-        }
+        pub fn clear_gate(&self) { *self.gate.lock().unwrap() = None; }
+        pub fn fail_next_gated(&self) { self.fail_after_gate.store(true, Ordering::SeqCst); }
+        pub fn raw_frames(&self) -> Vec<Vec<u8>> { self.frames.lock().unwrap().clone() }
         pub fn frames(&self) -> Vec<RemoteMessage> {
             self.raw_frames().iter().map(|f| decode_data_frame(f).expect("valid frame")).collect()
         }
-        pub fn clear(&self) {
-            self.frames.lock().unwrap().clear();
-        }
+        pub fn clear(&self) { self.frames.lock().unwrap().clear(); }
         pub async fn wait_frame(&self, proto: u8, msg_type: u64) -> RemoteMessage {
             for _ in 0..400 {
-                let found = self.frames().into_iter().find(|m| {
-                    m.protocol_id == proto && m.message_type == Some(msg_type)
-                });
-                if let Some(m) = found {
+                if let Some(m) = self.frames().into_iter().find(|m| m.protocol_id == proto && m.message_type == Some(msg_type)) {
                     return m;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -93,9 +91,7 @@ pub(crate) mod test_support {
             self.connects.fetch_add(1, Ordering::SeqCst);
             Ok(self.diagnostics())
         }
-        async fn prepare_pairing(&self) -> Result<TransportDiagnostics, BridgeError> {
-            Ok(self.diagnostics())
-        }
+        async fn prepare_pairing(&self) -> Result<TransportDiagnostics, BridgeError> { Ok(self.diagnostics()) }
         async fn send_frame(&self, frame: Vec<u8>) -> Result<(), BridgeError> {
             let proto = frame[7];
             if *self.fail_protocol.lock().unwrap() == Some(proto) {
@@ -113,68 +109,102 @@ pub(crate) mod test_support {
             }
             Ok(())
         }
-        fn subscribe_inbound(&self) -> broadcast::Receiver<InboundEvent> {
-            self.tx.subscribe()
+        async fn send_frame_checked(
+            &self, expected_gen: u64, frame: Vec<u8>, pre_write_check: PreWriteCheck,
+        ) -> Result<(), BridgeError> {
+            if !self.is_generation_live(expected_gen) {
+                return Err(BridgeError::service_unavailable("glasses link generation changed"));
+            }
+            pre_write_check()?;
+            self.send_frame(frame).await
         }
-        async fn interrupt_data_channel(&self) {
-            self.interrupts.fetch_add(1, Ordering::SeqCst);
+        fn is_generation_live(&self, generation: u64) -> bool {
+            self.ready.load(Ordering::SeqCst) && self.generation.load(Ordering::SeqCst) == generation
         }
-        async fn suspend_recovery(&self) {
-            self.suspends.fetch_add(1, Ordering::SeqCst);
-        }
+        fn subscribe_inbound(&self) -> broadcast::Receiver<InboundEvent> { self.tx.subscribe() }
+        async fn interrupt_data_channel(&self) { self.interrupts.fetch_add(1, Ordering::SeqCst); }
+        async fn suspend_recovery(&self) { self.suspends.fetch_add(1, Ordering::SeqCst); }
         fn diagnostics(&self) -> TransportDiagnostics {
             let ready = self.ready.load(Ordering::SeqCst);
             TransportDiagnostics {
                 ble_ready: ready,
                 data_channel_ready: ready,
+                connection_generation: self.generation.load(Ordering::SeqCst),
                 ..TransportDiagnostics::default()
             }
         }
     }
 
-    #[derive(Default)]
     pub(crate) struct TestAudio {
         pub mode: Mutex<Option<AudioMode>>,
+        pub owner: Mutex<Option<u64>>,
         pub packets: Mutex<Vec<Vec<u8>>>,
         pub stops: AtomicU64,
         pub fail_start: Mutex<Option<BridgeError>>,
+        pub source_mode: Mutex<SourceMode>,
+        pub consumers: Arc<ConsumerPublisher>,
     }
 
     impl TestAudio {
         pub fn new() -> Arc<Self> {
-            Arc::new(Self::default())
+            Arc::new(Self {
+                mode: Mutex::new(None),
+                owner: Mutex::new(None),
+                packets: Mutex::new(Vec::new()),
+                stops: AtomicU64::new(0),
+                fail_start: Mutex::new(None),
+                source_mode: Mutex::new(SourceMode::Wearer),
+                consumers: ConsumerPublisher::new(),
+            })
         }
-        pub fn mode(&self) -> Option<AudioMode> {
-            *self.mode.lock().unwrap()
+        pub fn mode(&self) -> Option<AudioMode> { *self.mode.lock().unwrap() }
+        pub fn stops(&self) -> u64 { self.stops.load(Ordering::SeqCst) }
+        pub fn packets(&self) -> Vec<Vec<u8>> { self.packets.lock().unwrap().clone() }
+        pub fn set_consumers(&self, count: usize) {
+            let epoch = self.consumers.snapshot().epoch;
+            self.consumers.publish_count(epoch, count);
         }
-        pub fn stops(&self) -> u64 {
-            self.stops.load(Ordering::SeqCst)
-        }
-        pub fn packets(&self) -> Vec<Vec<u8>> {
-            self.packets.lock().unwrap().clone()
-        }
+        pub fn bump_consumer_epoch(&self, epoch: u64) { self.consumers.reset_epoch(epoch); }
     }
 
     impl AudioEngine for TestAudio {
         fn start_stream(&self, mode: AudioMode) -> Result<AudioStatus, BridgeError> {
-            if let Some(err) = self.fail_start.lock().unwrap().take() {
-                return Err(err);
-            }
+            self.start_stream_owned(mode, 0)
+        }
+        fn start_stream_owned(&self, mode: AudioMode, owner: u64) -> Result<AudioStatus, BridgeError> {
+            if let Some(err) = self.fail_start.lock().unwrap().take() { return Err(err); }
             *self.mode.lock().unwrap() = Some(mode);
+            *self.owner.lock().unwrap() = Some(owner);
             Ok(self.status())
         }
         fn push_opus_packet(&self, opus: &[u8]) -> Result<(), BridgeError> {
             self.packets.lock().unwrap().push(opus.to_vec());
             Ok(())
         }
+        fn push_opus_packet_owned(&self, opus: &[u8], expected_owner: u64) -> Result<(), BridgeError> {
+            if *self.owner.lock().unwrap() != Some(expected_owner) {
+                return Err(BridgeError::conflict("stale audio owner"));
+            }
+            self.push_opus_packet(opus)
+        }
         fn stop_stream(&self) {
             self.stops.fetch_add(1, Ordering::SeqCst);
             *self.mode.lock().unwrap() = None;
+            *self.owner.lock().unwrap() = None;
         }
+        fn stop_stream_owned(&self, expected_owner: u64) {
+            if *self.owner.lock().unwrap() == Some(expected_owner) { self.stop_stream(); }
+        }
+        fn set_source_mode(&self, mode: SourceMode) { *self.source_mode.lock().unwrap() = mode; }
+        fn source_mode(&self) -> SourceMode { *self.source_mode.lock().unwrap() }
+        fn subscribe_consumers(&self) -> Option<watch::Receiver<ConsumerSnapshot>> {
+            Some(self.consumers.subscribe())
+        }
+        fn consumer_snapshot(&self) -> ConsumerSnapshot { self.consumers.snapshot() }
         fn devices(&self) -> Vec<VirtualAudioDeviceInfo> {
             vec![VirtualAudioDeviceInfo {
                 uid: "openrayneo.channel1".into(),
-                name: "OpenRayneo Glasses Mic".into(),
+                name: "OpenRayneo iO Microphone".into(),
                 input_channels: 1,
                 output_channels: 0,
             }]
@@ -190,25 +220,22 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn inbound(
-        proto: u8,
-        msg_type: u64,
-        json: Option<Value>,
-        audio: Option<Vec<u8>>,
+    pub(crate) fn inbound(proto: u8, msg_type: u64, json: Option<Value>, audio: Option<Vec<u8>>) -> InboundEvent {
+        inbound_gen(1, proto, msg_type, json, audio)
+    }
+
+    pub(crate) fn inbound_gen(
+        generation: u64, proto: u8, msg_type: u64, json: Option<Value>, audio: Option<Vec<u8>>,
     ) -> InboundEvent {
-        InboundEvent::RemoteMessage(RemoteMessage {
-            is_ack: false,
-            protocol_id: proto,
-            sequence: 7,
-            flags: 1,
-            received_at_ms: 1_700_000_000_000,
-            received_order: 0,
-            raw_payload: Vec::new(),
-            version: Some(1),
-            message_type: Some(msg_type),
-            json,
-            audio_data: audio,
-        })
+        InboundEvent::RemoteMessage {
+            generation,
+            message: RemoteMessage {
+                is_ack: false, protocol_id: proto, sequence: 7, flags: 1,
+                received_at_ms: 1_700_000_000_000, received_order: next_receive_order(),
+                raw_payload: Vec::new(), version: Some(1), message_type: Some(msg_type),
+                json, audio_data: audio,
+            },
+        }
     }
 }
 

@@ -13,12 +13,48 @@ use crate::protocol::tlv::{
     parse_pairing_command, verify_auth_response, CMD_AUTH_RESPONSE, CMD_DEVICE_INFO,
     TLV_ECDH_PUBLIC_KEY,
 };
-use crate::protocol::{PROTO_CAPABILITIES, PROTO_PAIRING};
-use crate::types::{next_receive_order, now_unix_ms, BridgeError, InboundEvent, RemoteMessage};
+use crate::protocol::captions::{
+    CAPTIONS_TYPE_AUDIO, CAPTIONS_TYPE_EXIT, CAPTIONS_TYPE_LAYOUT_RESULT, CAPTIONS_TYPE_START_RESULT,
+};
+use crate::protocol::{
+    PROTO_CAPABILITIES, PROTO_CAPTIONS, PROTO_NATIVE_ASSISTANT, PROTO_PAIRING, PROTO_PROMPT,
+};
+use crate::types::{
+    alloc_receive_order_range, now_unix_ms, BleDiagnostics, BridgeError, InboundEvent,
+    PreWriteCheck, RemoteMessage, TransportDiagnostics, TransportKind,
+};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use std::pin::Pin;
-use tokio::sync::broadcast;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{broadcast, mpsc};
+
+/// Bounded FIFO queue capacity for transport auto-replies (`55AA` ACK / `0x06`).
+pub const OUTBOUND_QUEUE_CAPACITY: usize = 64;
+
+/// Marks the BLE data channel ready and bumps the connection generation.
+pub(crate) fn mark_ready(diag: &mut TransportDiagnostics, mut ble: BleDiagnostics) {
+    ble.ready = true;
+    ble.phase = "ready".into();
+    ble.last_error = None;
+    diag.ble = ble;
+    diag.ble_ready = true;
+    diag.data_channel_ready = true;
+    diag.rfcomm_connected = false;
+    diag.transport = TransportKind::Ble;
+    diag.connection_generation += 1;
+    diag.last_error = None;
+}
+
+/// Clears every readiness flag after a link loss (generation is kept).
+pub(crate) fn mark_lost(diag: &mut TransportDiagnostics, reason: &str) {
+    diag.ble_ready = false;
+    diag.data_channel_ready = false;
+    diag.rfcomm_connected = false;
+    diag.ble.ready = false;
+    diag.ble.phase = "disconnected".into();
+    diag.last_error = Some(reason.to_string());
+}
 
 /// Fixed sequence of the `cmd=31` app-foreground frame.
 pub const FOREGROUND_SEQUENCE: u16 = 0x7800;
@@ -119,10 +155,12 @@ impl BleProtocolProcessor {
         build_app_visibility_frame(FOREGROUND_SEQUENCE, true)
     }
 
-    /// Feeds one notify chunk through the stream parser and link rules.
+    /// Feeds one notify chunk through the stream parser and link rules,
+    /// reserving a contiguous monotonic receive-order range for its bytes.
     pub fn feed(&mut self, chunk: &[u8]) -> ProcessorOutput {
         let mut out = ProcessorOutput::default();
-        for message in self.parser.feed(chunk) {
+        let base_order = alloc_receive_order_range(chunk.len());
+        for message in self.parser.feed_with_order(chunk, base_order) {
             self.handle(message, &mut out);
         }
         out
@@ -130,7 +168,6 @@ impl BleProtocolProcessor {
 
     fn handle(&mut self, mut message: RemoteMessage, out: &mut ProcessorOutput) {
         message.received_at_ms = now_unix_ms();
-        message.received_order = next_receive_order();
         if message.is_ack {
             return;
         }
@@ -213,6 +250,22 @@ impl BleProtocolProcessor {
 #[async_trait]
 pub trait FrameSink: Send + Sync {
     async fn write_frame(&self, frame: &[u8]) -> Result<(), BridgeError>;
+    /// Runs `pre_write_check` inside the link's write lock right before chunk 0.
+    async fn write_frame_checked(
+        &self,
+        frame: &[u8],
+        pre_write_check: PreWriteCheck,
+    ) -> Result<(), BridgeError> {
+        pre_write_check()?;
+        self.write_frame(frame).await
+    }
+    /// Persistently poisons this sink so in-flight and future writes abort promptly.
+    fn poison(&self) {}
+    fn is_poisoned(&self) -> bool {
+        false
+    }
+    /// Poisons and waits for any in-flight chunked write to exit the write lock.
+    async fn quiesce_writes(&self) {}
     /// Drops the underlying BLE link.
     async fn release(&self);
 }
@@ -220,14 +273,102 @@ pub trait FrameSink: Send + Sync {
 pub type ByteStream = Pin<Box<dyn Stream<Item = Vec<u8>> + Send>>;
 pub type ReasonStream = Pin<Box<dyn Stream<Item = String> + Send>>;
 
-/// Drives `processor` over the notify stream until the link drops: writes
-/// ACK/`0x06` replies, emits business frames, and returns the loss reason.
+fn cap_sid(msg: &RemoteMessage) -> Option<&str> {
+    msg.json.as_ref().and_then(|j| j.get("sid")).and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+}
+
+fn is_cap_terminal_close(msg: &RemoteMessage) -> bool {
+    msg.protocol_id == PROTO_CAPTIONS && msg.message_type == Some(CAPTIONS_TYPE_EXIT)
+        && matches!(msg.json.as_ref().and_then(|j| j.get("reason_code")).and_then(|v| v.as_i64()), None | Some(1..=7 | 10 | 11 | 14))
+}
+
+fn open_caption_sids(log: &[RemoteMessage]) -> Vec<Option<String>> {
+    let mut open: Vec<Option<String>> = Vec::new();
+    for m in log.iter().filter(|m| m.protocol_id == PROTO_CAPTIONS) {
+        if is_cap_terminal_close(m) {
+            if let Some(s) = cap_sid(m) { open.retain(|o| o.as_deref() != Some(s)); }
+        } else if !open.iter().any(|o| o.as_deref() == cap_sid(m)) {
+            open.push(cap_sid(m).map(str::to_string));
+        }
+    }
+    open
+}
+
+fn record_captions_replay(log: &mut Vec<RemoteMessage>, msg: &RemoteMessage) {
+    let sid = cap_sid(msg);
+    let code = msg.json.as_ref().and_then(|j| j.get("code")).and_then(|v| v.as_i64());
+    let is_positive = match msg.message_type {
+        Some(CAPTIONS_TYPE_START_RESULT) => code == Some(1),
+        Some(CAPTIONS_TYPE_LAYOUT_RESULT) => code == Some(1)
+            && msg.json.as_ref().and_then(|j| j.get("effective_config")).and_then(|c| c.get("is_display")).and_then(|v| v.as_bool()) == Some(true),
+        Some(CAPTIONS_TYPE_AUDIO) => true,
+        Some(CAPTIONS_TYPE_EXIT) => {
+            let r = msg.json.as_ref().and_then(|j| j.get("reason_code")).and_then(|v| v.as_i64());
+            if matches!(r, Some(8 | 9 | 17)) { true }
+            else if matches!(r, None | Some(1..=7 | 10 | 11 | 14)) {
+                let Some(close_sid) = sid else { return; };
+                let open = open_caption_sids(log);
+                if !open.iter().any(|o| o.as_deref() == Some(close_sid)) { return; }
+                let still_open = |s: &str| s == close_sid || open.iter().any(|o| o.as_deref() == Some(s));
+                log.retain(|m| m.protocol_id != PROTO_CAPTIONS || cap_sid(m).is_none_or(still_open));
+                let mut e = msg.clone(); e.audio_data = None; log.push(e); return;
+            } else { return; }
+        }
+        _ => return,
+    };
+    if !is_positive { return; }
+    let open = open_caption_sids(log);
+    if open.iter().any(Option::is_none) || open.len() >= 2 || open.iter().any(|o| o.as_deref() == sid) { return; }
+    let mut e = msg.clone(); e.audio_data = None;
+    if msg.message_type == Some(CAPTIONS_TYPE_AUDIO) { e.raw_payload.clear(); }
+    log.push(e);
+}
+
+/// Records non-ACK peer/control frames into a link's replay log so late or
+/// post-lag `subscribe_inbound_synced()` callers observe post-install state.
+pub(crate) fn record_replay_control(log: &mut Vec<RemoteMessage>, msg: &RemoteMessage) {
+    if msg.is_ack { return; }
+    if msg.protocol_id == PROTO_CAPTIONS {
+        record_captions_replay(log, msg);
+        return;
+    }
+    let (proto, limit) = match (msg.protocol_id, msg.message_type) {
+        (PROTO_PROMPT, Some(3 | 11)) => (PROTO_PROMPT, 16usize),
+        (PROTO_NATIVE_ASSISTANT, Some(1 | 8 | 11)) => (PROTO_NATIVE_ASSISTANT, 8usize),
+        _ => return,
+    };
+    let mut entry = msg.clone();
+    entry.audio_data = None;
+    log.push(entry);
+    let mut excess = log.iter().filter(|m| m.protocol_id == proto).count().saturating_sub(limit);
+    if excess > 0 {
+        log.retain(|m| if excess > 0 && m.protocol_id == proto { excess -= 1; false } else { true });
+    }
+}
+
+/// Drives `processor` over the notify stream without blocking on BLE writes:
+/// enqueues ACK/`0x06` replies onto `writer_tx` via `try_send(64)` and emits
+/// generation-tagged business frames.
 pub async fn run_notify_loop(
+    generation: u64,
+    notify: ByteStream,
+    link_down: ReasonStream,
+    processor: BleProtocolProcessor,
+    writer_tx: mpsc::Sender<Vec<u8>>,
+    tx: broadcast::Sender<InboundEvent>,
+) -> String {
+    run_notify_loop_with(notify, link_down, processor, writer_tx, |message| {
+        let _ = tx.send(InboundEvent::RemoteMessage { generation, message });
+    })
+    .await
+}
+
+pub(crate) async fn run_notify_loop_with<F: FnMut(RemoteMessage)>(
     mut notify: ByteStream,
     mut link_down: ReasonStream,
     mut processor: BleProtocolProcessor,
-    sink: std::sync::Arc<dyn FrameSink>,
-    tx: broadcast::Sender<InboundEvent>,
+    writer_tx: mpsc::Sender<Vec<u8>>,
+    mut publish: F,
 ) -> String {
     loop {
         let chunk = tokio::select! {
@@ -238,13 +379,44 @@ pub async fn run_notify_loop(
             return "BLE notify stream closed".into();
         };
         let out = processor.feed(&chunk);
-        for frame in &out.writes {
-            if let Err(err) = sink.write_frame(frame).await {
-                return format!("BLE auto-reply write failed: {}", err.message);
+        for frame in out.writes {
+            match writer_tx.try_send(frame) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    return "BLE auto-reply queue overflowed".into();
+                }
+                Err(TrySendError::Closed(_)) => {
+                    return "BLE outbound writer closed".into();
+                }
             }
         }
         for message in out.inbound {
-            let _ = tx.send(InboundEvent::RemoteMessage(message));
+            publish(message);
+        }
+    }
+}
+
+/// Sibling FIFO outbound writer for transport auto-replies (`55AA` / `0x06`).
+/// Discards queued frames once poisoned and invokes non-blocking `on_write_failed`
+/// before exiting (never joining itself).
+pub async fn run_outbound_writer<F>(
+    mut writer_rx: mpsc::Receiver<Vec<u8>>,
+    sink: std::sync::Arc<dyn FrameSink>,
+    on_write_failed: F,
+) where
+    F: FnOnce(String) + Send + 'static,
+{
+    while let Some(frame) = writer_rx.recv().await {
+        if sink.is_poisoned() {
+            while writer_rx.try_recv().is_ok() {}
+            on_write_failed("BLE link poisoned".into());
+            return;
+        }
+        if let Err(err) = sink.write_frame(&frame).await {
+            sink.poison();
+            while writer_rx.try_recv().is_ok() {}
+            on_write_failed(format!("BLE auto-reply write failed: {}", err.message));
+            return;
         }
     }
 }

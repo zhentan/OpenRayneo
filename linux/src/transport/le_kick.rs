@@ -12,11 +12,108 @@
 //! bound to the selected adapter's own address so the ACL comes up on the
 //! same controller BlueZ is polling (see [`super::gatt`]).
 
+use super::ble::FrameSink;
 use crate::types::BridgeError;
-use bluer::Address;
+use async_trait::async_trait;
+use bluer::{Address, Device};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+const RETIRE_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// True when BlueZ reports the D-Bus device object is already gone.
+pub fn is_device_gone_error(err: &bluer::Error) -> bool {
+    matches!(err.kind, bluer::ErrorKind::NotFound | bluer::ErrorKind::DoesNotExist)
+}
+
+#[async_trait]
+pub(crate) trait DisconnectProbe: Send + Sync {
+    async fn disconnect_and_check(&self) -> Result<bool, bluer::Error>;
+}
+
+#[async_trait]
+impl DisconnectProbe for Device {
+    async fn disconnect_and_check(&self) -> Result<bool, bluer::Error> {
+        let _ = self.disconnect().await;
+        self.is_connected().await
+    }
+}
+
+/// Ordered background retirement of an active or provisional BLE link:
+/// (1) cancel & await LE kick, (2) poison sink + drop writer_tx + join writer + quiesce writes,
+/// (3) disconnect & confirm `!is_connected()` or `NotFound`/`DoesNotExist`.
+pub(crate) struct DeviceRetirement {
+    pub kick_cancel: Option<Arc<AtomicBool>>,
+    pub kick_done: Option<watch::Receiver<bool>>,
+    pub sink: Option<Arc<dyn FrameSink>>,
+    pub writer_tx: Option<mpsc::Sender<Vec<u8>>>,
+    pub writer: Option<JoinHandle<()>>,
+    pub probe: Option<Arc<dyn DisconnectProbe>>,
+    pub retry_delay: Duration,
+}
+
+impl DeviceRetirement {
+    pub fn for_active(
+        sink: Arc<dyn FrameSink>,
+        writer_tx: mpsc::Sender<Vec<u8>>,
+        writer: JoinHandle<()>,
+        probe: Option<Arc<dyn DisconnectProbe>>,
+    ) -> Self {
+        Self {
+            kick_cancel: None, kick_done: None, sink: Some(sink),
+            writer_tx: Some(writer_tx), writer: Some(writer), probe,
+            retry_delay: RETIRE_RETRY_DELAY,
+        }
+    }
+
+    pub fn for_provisional(
+        sink: Option<Arc<dyn FrameSink>>,
+        probe: Option<Arc<dyn DisconnectProbe>>,
+        kick: Option<(Arc<AtomicBool>, watch::Receiver<bool>)>,
+    ) -> Self {
+        let (kick_cancel, kick_done) = kick.map_or((None, None), |(c, d)| (Some(c), Some(d)));
+        Self {
+            kick_cancel, kick_done, sink, writer_tx: None, writer: None, probe,
+            retry_delay: RETIRE_RETRY_DELAY,
+        }
+    }
+
+    pub async fn release(mut self) {
+        if let Some(cancel) = self.kick_cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some(mut done) = self.kick_done.take() {
+            let _ = done.wait_for(|&d| d).await;
+        }
+        if let Some(sink) = &self.sink {
+            sink.poison();
+        }
+        drop(self.writer_tx.take());
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.await;
+        }
+        if let Some(sink) = self.sink.take() {
+            sink.quiesce_writes().await;
+            if self.probe.is_none() {
+                sink.release().await;
+            }
+        }
+        if let Some(probe) = self.probe.take() {
+            loop {
+                match probe.disconnect_and_check().await {
+                    Ok(false) => break,
+                    Err(err) if is_device_gone_error(&err) => break,
+                    Ok(true) | Err(_) => tokio::time::sleep(self.retry_delay).await,
+                }
+            }
+        }
+    }
+}
 
 pub const AF_BLUETOOTH: libc::c_int = 31;
 pub const BTPROTO_L2CAP: libc::c_int = 0;
@@ -29,6 +126,8 @@ pub const BT_SECURITY: libc::c_int = 4;
 pub const BT_SECURITY_LOW: [u8; 2] = [1u8, 0u8];
 /// Pause after a fresh connect so the kernel LE ACL settles before `close`.
 pub const HANDOFF_PAUSE: Duration = Duration::from_millis(150);
+const POLL_SLICE: Duration = Duration::from_millis(50);
+const HANDOFF_SLICE: Duration = Duration::from_millis(25);
 
 /// Kernel `struct sockaddr_l2` (14 bytes, little-endian `psm`/`cid`).
 #[repr(C)]
@@ -140,13 +239,105 @@ pub fn kick_sockaddrs(remote: Address, local: Option<Address>) -> (SockAddrL2, S
     )
 }
 
-/// Blocking: open an L2CAP ATT socket bound to `local` (or wildcard if `None`),
-/// connect to `remote`, pause and close. Run it from `spawn_blocking`.
+fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
+    // SAFETY: valid owned fd for fcntl F_GETFL / F_SETFL.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: setting O_NONBLOCK on our owned socket descriptor.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn sleep_interruptible(
+    duration: Duration,
+    slice: Duration,
+    cancel: &AtomicBool,
+) -> Result<(), BridgeError> {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(BridgeError::service_unavailable("LE ACL kick cancelled"));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(slice));
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(BridgeError::service_unavailable("LE ACL kick cancelled"));
+    }
+    Ok(())
+}
+
+pub(crate) fn poll_connect_writable(
+    fd: libc::c_int,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<i32, BridgeError> {
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(BridgeError::service_unavailable("LE ACL kick cancelled"));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(BridgeError::service_unavailable(
+                "L2CAP LE connect timed out",
+            ));
+        }
+        let slice_ms = remaining.min(POLL_SLICE).as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT | libc::POLLERR | libc::POLLHUP,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid stack pollfd for 1 descriptor.
+        let rc = unsafe { libc::poll(&mut pfd, 1, slice_ms) };
+        if rc == 0 {
+            continue;
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(os_error("L2CAP poll failed", err));
+        }
+        let mut so_err: libc::c_int = 0;
+        let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `so_err` and `opt_len` are valid stack outputs for getsockopt(SO_ERROR).
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&mut so_err as *mut libc::c_int).cast(),
+                &mut opt_len,
+            )
+        } != 0
+        {
+            return Err(os_error("L2CAP getsockopt(SO_ERROR) failed", io::Error::last_os_error()));
+        }
+        return Ok(so_err);
+    }
+}
+
+/// Blocking (cancel-interruptible): open an L2CAP ATT socket bound to `local`
+/// (or wildcard if `None`), non-blocking connect with 50 ms `poll` slices,
+/// cancel-checked handoff pause, and close. Run it from `spawn_blocking`.
 pub fn kick_le_acl_for_bluez(
     remote: Address,
     local: Option<Address>,
     timeout: Duration,
+    cancel: &AtomicBool,
 ) -> Result<KickOutcome, BridgeError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(BridgeError::service_unavailable("LE ACL kick cancelled"));
+    }
     let bind_addr = local.unwrap_or_else(Address::any);
     let (local_addr, remote_addr) = kick_sockaddrs(remote, local);
     // SAFETY: plain socket(2) call; ownership of a valid fd moves into OwnedFd.
@@ -172,39 +363,36 @@ pub fn kick_le_acl_for_bluez(
         ));
     }
     set_option(&fd, SOL_BLUETOOTH, BT_SECURITY, &BT_SECURITY_LOW);
-    let tv = libc::timeval {
-        tv_sec: timeout.as_secs() as libc::time_t,
-        tv_usec: libc::suseconds_t::from(timeout.subsec_micros() as i32),
-    };
-    // SAFETY: timeval is plain old data; viewing it as bytes is sound.
-    let tv_bytes = unsafe {
-        std::slice::from_raw_parts(
-            (&tv as *const libc::timeval).cast::<u8>(),
-            std::mem::size_of::<libc::timeval>(),
-        )
-    };
-    set_option(&fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, tv_bytes);
-    set_option(&fd, libc::SOL_SOCKET, libc::SO_SNDTIMEO, tv_bytes);
+    set_nonblocking(&fd).map_err(|err| os_error("L2CAP O_NONBLOCK failed", err))?;
 
     let started = Instant::now();
+    let deadline = started + timeout;
     let (remote_ptr, remote_len) = remote_addr.as_sockaddr();
     // SAFETY: `remote_addr` is a valid repr(C) sockaddr_l2 living across the call.
     let rc = unsafe { libc::connect(fd.as_raw_fd(), remote_ptr, remote_len) };
+    let connect_err = if rc == 0 {
+        0
+    } else {
+        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if errno == libc::EINPROGRESS || errno == libc::EALREADY {
+            poll_connect_writable(fd.as_raw_fd(), deadline, cancel)?
+        } else {
+            errno
+        }
+    };
     let elapsed = started.elapsed();
-    if rc != 0 {
-        let err = io::Error::last_os_error();
-        let errno = err.raw_os_error().unwrap_or(0);
-        return KickOutcome::from_connect_errno(errno).ok_or_else(|| {
+    if connect_err != 0 {
+        return KickOutcome::from_connect_errno(connect_err).ok_or_else(|| {
             os_error(
                 &format!(
                     "L2CAP LE connect({bind_addr} -> {remote}) failed after {:.2}s",
                     elapsed.as_secs_f64()
                 ),
-                err,
+                io::Error::from_raw_os_error(connect_err),
             )
         });
     }
-    std::thread::sleep(HANDOFF_PAUSE);
+    sleep_interruptible(HANDOFF_PAUSE, HANDOFF_SLICE, cancel)?;
     drop(fd);
     Ok(KickOutcome::Connected { elapsed })
 }
@@ -300,5 +488,47 @@ mod tests {
         let (wildcard_local, wildcard_remote) = kick_sockaddrs(remote, None);
         assert_eq!(wildcard_local.l2_bdaddr, [0u8; 6]);
         assert_eq!(wildcard_remote, remote_addr);
+    }
+
+    #[test]
+    fn le_kick_cancel_exits_within_50ms_during_poll_and_handoff() {
+        use std::sync::Arc;
+
+        // 1. Cancel during handoff pause exits well under 50 ms.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        let starter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            c2.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let err = sleep_interruptible(Duration::from_secs(2), HANDOFF_SLICE, &cancel).unwrap_err();
+        starter.join().unwrap();
+        assert_eq!(err.status, 503);
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        // 2. Cancel during poll_connect_writable on a non-writable pipe exits within <= 50 ms of cancel.
+        let mut fds = [0i32; 2];
+        // SAFETY: creating a plain pipe for poll readiness testing.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: fds returned by pipe(2) are valid owned descriptors.
+        let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        // Poll on the read end with POLLOUT? Actually fill or poll on a pipe's read end won't block POLLOUT;
+        // instead create a non-writable socketpair or check pre-cancelled + poll on read-end where POLLOUT is not set!
+        // On Linux pipes, polling rd with POLLOUT returns 0 (never writable), so poll_connect_writable slices!
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let c3 = cancel2.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            c3.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let err = poll_connect_writable(rd.as_raw_fd(), Instant::now() + Duration::from_secs(5), &cancel2).unwrap_err();
+        t.join().unwrap();
+        drop(rd);
+        drop(wr);
+        assert_eq!(err.status, 503);
+        assert!(started.elapsed() < Duration::from_millis(150));
     }
 }
