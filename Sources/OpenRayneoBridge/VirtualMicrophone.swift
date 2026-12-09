@@ -30,6 +30,63 @@ enum VirtualMicRouteBinding: Equatable {
     }
 }
 
+enum StopOwnerKind: Equatable {
+    case virtualMic, assistant, asrOrRecording
+    var isSharedPrompt: Bool { self == .virtualMic || self == .assistant }
+}
+
+struct EarlySpeechClose { let phase: String; let reason: Int; let eventTicks: UInt64 }
+
+final class SpeechStopOperation {
+    let id = UUID(), sessionID: UUID?, completion = DispatchGroup(), ownerKind: StopOwnerKind
+    let sid: String?, clientOperationID: String?
+    var frozenResponse: [String: Any]?, stopTimeoutError: BridgeError?
+    init(sessionID: UUID?, ownerKind: StopOwnerKind, sid: String?, clientOperationID: String?) {
+        self.sessionID = sessionID; self.ownerKind = ownerKind; self.sid = sid; self.clientOperationID = clientOperationID
+    }
+}
+
+final class PendingSpeechStart {
+    let id = UUID(), ownerKind: StopOwnerKind, demandOwned: Bool, clientOperationID: String?
+    let completion = DispatchGroup()
+    private let stateLock = NSLock()
+    private var cancelledFlag = false, storedSID: String?, storedEarlyClose: EarlySpeechClose?, storedStopTimeoutError: BridgeError?
+    var isCancelled: Bool { stateLock.lock(); defer { stateLock.unlock() }; return cancelledFlag }
+    var assignedSID: String? { stateLock.lock(); defer { stateLock.unlock() }; return storedSID }
+    var earlyClosed: EarlySpeechClose? { stateLock.lock(); defer { stateLock.unlock() }; return storedEarlyClose }
+    var stopTimeoutError: BridgeError? { stateLock.lock(); defer { stateLock.unlock() }; return storedStopTimeoutError }
+    func markCancelled() { stateLock.lock(); cancelledFlag = true; stateLock.unlock() }
+    func setAssignedSID(_ sid: String) { stateLock.lock(); storedSID = sid; stateLock.unlock() }
+    func recordEarlyClose(phase: String, reason: Int, eventTicks: UInt64) {
+        stateLock.lock(); if storedEarlyClose == nil { storedEarlyClose = EarlySpeechClose(phase: phase, reason: reason, eventTicks: eventTicks) }; stateLock.unlock()
+    }
+    func setStopTimeoutError(_ err: BridgeError) { stateLock.lock(); storedStopTimeoutError = err; stateLock.unlock() }
+    init(ownerKind: StopOwnerKind, demandOwned: Bool, clientOperationID: String?) {
+        self.ownerKind = ownerKind; self.demandOwned = demandOwned; self.clientOperationID = clientOperationID
+    }
+}
+
+final class PendingStopRequest<T> {
+    let done = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var admitted = false, timedOut = false, result: Result<T, Error>?
+    func tryClaimAdmission() -> Bool { lock.lock(); defer { lock.unlock() }; guard !timedOut else { return false }; admitted = true; return true }
+    func complete(_ value: Result<T, Error>) { lock.lock(); result = value; lock.unlock(); done.signal() }
+    func wait(until deadline: DispatchTime) throws -> T {
+        if done.wait(timeout: deadline) == .timedOut {
+            lock.lock()
+            if !admitted { timedOut = true; lock.unlock(); throw BridgeError(status: 504, message: "Stop request timed out before admission") }
+            lock.unlock()
+            _ = done.wait(timeout: .now() + .seconds(2))
+            lock.lock(); let res = result; lock.unlock()
+            guard let res else { throw BridgeError(status: 504, message: "Stop request timed out") }
+            return try res.get()
+        }
+        lock.lock(); let res = result!; lock.unlock()
+        return try res.get()
+    }
+}
+
 struct VirtualAudioDevice: Identifiable {
     let deviceID: AudioDeviceID
     let outputDeviceID: AudioDeviceID

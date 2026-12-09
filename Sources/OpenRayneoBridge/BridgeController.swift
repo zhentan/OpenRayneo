@@ -41,6 +41,7 @@ final class BridgeController {
     let teleprompterEvents = DispatchQueue(label: "openrayneo.teleprompter-events")
     let teleprompterRepository = TeleprompterRepository()
     var pendingDocumentID: String?
+    var activeTeleprompterClientOperationID: String?
 
     private lazy var stateSynchronization = DeviceStateSynchronization(isCurrent: { [weak self] generation in
         guard let self else { return false }
@@ -228,10 +229,6 @@ final class BridgeController {
     func startTeleprompter(title: String, text: String, speed: Int, documentID requestedID: String? = nil, options: [String: Any] = [:], clientOperationID: String? = nil) throws -> String {
         operationLock.lock(); defer { operationLock.unlock() }
         guard !text.isEmpty else { throw BridgeError(status: 400, message: "text must not be empty") }
-        _ = try arbitrator.acquire(.teleprompter, clientOperationID: clientOperationID, allowCurrent: { $0 == .idle || $0 == .teleprompter })
-        if activeDocumentID != nil { try controlTeleprompter("stop", releaseArbitrator: false) }
-        pendingDocumentID = nil
-
         let documentID = requestedID ?? Self.uuidV7()
         let content = Data(text.utf8), characterCount = content.count
         let timestamp = Int64(Date().timeIntervalSince1970), timezone = TimeZone.current.secondsFromGMT()
@@ -241,21 +238,28 @@ final class BridgeController {
         }
         let pageOffset = max(0, min(content.count, options["pageOffset"] as? Int ?? 0))
         let highlightOffset = max(pageOffset, min(content.count, options["highLightOffset"] as? Int ?? pageOffset))
+        // Validate playback settings BEFORE acquiring arbitrator ownership so invalid input never strands `.teleprompter`.
         let savedSettings = try JSONDecoder().decode(TeleprompterPlaybackSettings.self, from: JSONSerialization.data(withJSONObject: settings))
+
+        _ = try arbitrator.acquire(.teleprompter, clientOperationID: clientOperationID, allowCurrent: { $0 == .idle || $0 == .teleprompter })
+        var started = false
+        var sentToGlasses = false
+        defer {
+            if !started {
+                teleprompterFollow.stop()
+                if sentToGlasses, transport.isConnected { try? sendTeleprompter(type: 6, action: 1, body: ["action": 1, "did": documentID]) }
+                if activeDocumentID == nil { arbitrator.release(exact: .teleprompter) }
+            }
+        }
+        if activeDocumentID != nil { try controlTeleprompter("stop", releaseArbitrator: false) }
+        pendingDocumentID = nil
+
         try teleprompterRepository.upsert(did: documentID, title: title, text: text, settings: savedSettings, pageOffset: pageOffset, highLightOffset: highlightOffset)
 
         teleprompterFollow.stop()
         if settings["scroll"] as? Int == 1 {
             try teleprompterFollow.start(did: documentID, text: text, settings: settings)
             teleprompterFollow.seek(byteOffset: highlightOffset)
-        }
-        var started = false
-        defer {
-            if !started {
-                teleprompterFollow.stop()
-                if transport.isConnected { try? sendTeleprompter(type: 6, action: 1, body: ["action": 1, "did": documentID]) }
-                arbitrator.release(exact: .teleprompter)
-            }
         }
 
         var startBody: [String: Any] = settings
@@ -268,6 +272,7 @@ final class BridgeController {
             "chunkinfo": ["chunkid": 1, "total_items": 1, "islast": true], "items": [item]])
 
         let handshakeStarted = Date()
+        sentToGlasses = true
         try sendTeleprompter(type: 2, action: 1, body: startBody)
         try sendScriptTransfer(taskID: "task_2_\(Int64(Date().timeIntervalSince1970 * 1000))", documentID: documentID, content: content)
         try waitForTeleprompterAcceptance(type: 2, documentID: documentID, since: handshakeStarted, timeout: 30, transferFinishedAt: Date())
@@ -282,6 +287,7 @@ final class BridgeController {
         try waitForTeleprompterAcceptance(type: 3, documentID: documentID, since: playRequested, timeout: 15)
 
         activeDocumentID = documentID; pendingDocumentID = nil; lastDocumentID = documentID
+        activeTeleprompterClientOperationID = clientOperationID
         activeDocumentText = text; activeTeleprompterSettings = settings
         teleprompterPageOffset = pageOffset; teleprompterHighlightOffset = highlightOffset
         teleprompterPaused = false; teleprompterError = nil; started = true
@@ -289,12 +295,14 @@ final class BridgeController {
     }
 
     func controlTeleprompter(_ action: String, clientOperationID: String? = nil, releaseArbitrator: Bool = true) throws {
-        if action == "stop", let clientOperationID, !clientOperationID.isEmpty {
-            arbitrator.recordCancelledClientOperation(clientOperationID)
-        }
+        let stopClientOpID = action == "stop" ? clientOperationID.flatMap { $0.isEmpty ? nil : $0 } : nil
+        if let stopClientOpID { arbitrator.recordCancelledClientOperation(stopClientOpID) }
         operationLock.lock(); defer { operationLock.unlock() }
         guard let documentID = activeDocumentID ?? (action == "stop" ? pendingDocumentID : nil) else {
             throw BridgeError(status: 409, message: "No teleprompter script is active")
+        }
+        if let stopClientOpID, activeTeleprompterClientOperationID != stopClientOpID {
+            throw BridgeError(status: 409, message: "Teleprompter session changed; successor session was preserved")
         }
         cacheFollowPosition()
         switch action {
@@ -307,7 +315,7 @@ final class BridgeController {
         case "stop":
             teleprompterFollow.stop()
             try sendTeleprompter(type: 6, action: 1, body: ["action": 1, "did": documentID])
-            activeDocumentID = nil; pendingDocumentID = nil
+            activeDocumentID = nil; pendingDocumentID = nil; activeTeleprompterClientOperationID = nil
             if releaseArbitrator { arbitrator.release(exact: .teleprompter) }
         default:
             throw BridgeError(status: 404, message: "Unknown teleprompter action")

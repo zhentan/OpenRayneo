@@ -176,12 +176,16 @@ extension DesktopBridge {
                 if let vm = try? await request("/v1/virtual-mic", method: "GET", timeout: 2) {
                     guard !Task.isCancelled else { return }
                     syncVirtualMicMode(from: vm)
-                    if vm["running"] as? Bool == true && vm["engine"] as? String == "virtual-microphone" {
+                    if vm["running"] as? Bool == true {
+                        let engine = vm["engine"] as? String
                         updateAudio(vm)
-                        if activeSession == nil { activeSession = .prompts }
+                        if engine == "virtual-microphone" { if activeSession == nil { activeSession = .prompts } }
+                        else if engine == "apple-on-device" { activeSession = .asr }
+                        else if engine == "recording-only" { activeSession = .recording }
+                        else if engine == "assistant-realtime" { activeSession = .assistantAudio }
                     } else if activeSession == .prompts && microphoneForwarding {
                         updateAudio(vm)
-                        if vm["running"] as? Bool == false && vm["stopping"] as? Bool != true { activeSession = nil }
+                        if vm["stopping"] as? Bool != true { activeSession = nil }
                     }
                 }
                 if connected, let state = try? await request("/v1/lifelog", method: "GET", timeout: 2) {
@@ -196,7 +200,7 @@ extension DesktopBridge {
                 if connected, let display = try? await request("/v1/caption-settings", method: "GET", timeout: 2),
                    let session = display["session"] as? [String: Any] {
                     if session["active"] as? Bool == true, session["phase"] as? String == "active" {
-                        if session["business"] as? Int == 0x17, activeSession != .assistantAudio { activeSession = .prompts }
+                        if session["business"] as? Int == 0x17, ![.asr, .recording, .assistantAudio].contains(activeSession) { activeSession = .prompts }
                         if session["business"] as? Int == 0x13, ![.navigation, .video].contains(activeSession) { activeSession = .captions }
                     } else if activeSession == .prompts || activeSession == .captions {
                         activeSession = nil; microphoneForwarding = false
@@ -264,23 +268,30 @@ extension DesktopBridge {
         phase = restartingService ? "正在重启连接服务" : "正在停止连接服务"
         pairing.cancel(); await cancelVideoPlayback()
         operationID = nil
+        // Snapshot inFlightOperation BEFORE cancelling operation so its unwinding defer cannot erase the correlated ID.
+        let pendingOp = inFlightOperation
         let previousOperation = operation, previousMonitor = monitor
         previousOperation?.cancel(); previousMonitor?.cancel()
         await previousOperation?.value; await previousMonitor?.value
         operation = nil; monitor = nil
+        let cancelledOp = inFlightOperation ?? pendingOp
+        inFlightOperation = nil
         if let child = service, child.isRunning {
             if sendDeviceCommands {
                 await nativeRecording.refresh()
                 if nativeRecording.active { await nativeRecording.command("stop") }
-                if let inFlight = inFlightOperation {
-                    inFlightOperation = nil
+                if let inFlight = cancelledOp {
                     var stopBody: [String: Any] = ["clientOperationID": inFlight.clientOperationID]
                     if let wake = inFlight.wakeID { stopBody["wakeID"] = wake }
-                    if let result = try? await request(inFlight.stopPath, body: stopBody, timeout: 5) { updateAudio(result) }
+                    if let result = try? await request(inFlight.stopPath, body: stopBody, timeout: 10) {
+                        if inFlight.stopPath == "/v1/lifelog/stop" { updateLifeLog(result) }
+                        else { updateAudio(result) }
+                        if activeSession?.stopPath == inFlight.stopPath { activeSession = nil }
+                    }
                 }
                 if let current = activeSession {
                     let body: [String: Any] = current == .nativeAssistant ? ["wakeID": nativeCaptureID as Any? ?? NSNull()] : [:]
-                    if let result = try? await request(current.stopPath, body: body, timeout: 5) {
+                    if let result = try? await request(current.stopPath, body: body, timeout: 10) {
                         if current == .lifeLog { updateLifeLog(result) }
                         else if current.isAudio { updateAudio(result) }
                         else if current == .teleprompter, let state = try? await request("/v1/teleprompter", method: "GET", timeout: 2) {

@@ -222,13 +222,9 @@ extension RFCOMMTransport {
         let result = DispatchQueue.main.sync { device.openRFCOMMChannelAsync(&openedChannel, withChannelID: selected, delegate: delegate) }
         guard result == kIOReturnSuccess, let openedChannel else {
             openCondition.lock(); expectedOpenGeneration = nil; openCondition.unlock()
-            if let openedChannel {
-                DispatchQueue.global(qos: .utility).async { _ = openedChannel.setDelegate(nil); _ = openedChannel.close() }
-            }
+            if let openedChannel { closeCandidateChannel(openedChannel, delegate: delegate) }
             throw BridgeError(status: 503, message: "Could not start RayNeo RFCOMM channel \(selected): \(result)")
         }
-        let writer = RFCOMMChannelWriter(channel: openedChannel, generation: generation)
-        channelLock.lock(); activeWriter = writer; channelGeneration = generation; channelDelegate = delegate; channelLock.unlock()
         recoveryCondition.lock(); linkPhase = "openingSPP"; recoveryCondition.unlock()
         trace("Opening data channel \(selected) after BLE authentication (generation \(generation))")
 
@@ -237,52 +233,57 @@ extension RFCOMMTransport {
         while channelOpenResult == nil, recoveryIsCurrent(cycle, epoch) {
             if !openCondition.wait(until: openDeadline) {
                 expectedOpenGeneration = nil; openCondition.unlock()
-                retireWriter(writer, reason: "SPP open timed out")
+                closeCandidateChannel(openedChannel, delegate: delegate)
                 throw BridgeError(status: 504, message: "RayNeo iO RFCOMM channel \(selected) did not finish opening")
             }
         }
         let openResult = channelOpenResult ?? kIOReturnError
         expectedOpenGeneration = nil
         openCondition.unlock()
-        guard recoveryIsCurrent(cycle, epoch), openResult == kIOReturnSuccess, writer.isUsable, isBLEReady else {
-            retireWriter(writer, reason: "SPP open failed or was cancelled")
+        guard recoveryIsCurrent(cycle, epoch), openResult == kIOReturnSuccess, openedChannel.isOpen(), isBLEReady else {
+            closeCandidateChannel(openedChannel, delegate: delegate)
             throw BridgeError(status: 503, message: "RayNeo iO RFCOMM channel \(selected) failed to open: \(openResult)")
         }
+        let writer = RFCOMMChannelWriter(channel: openedChannel, generation: generation)
         do { try sendInitialVisibility(on: writer) }
         catch { trace("App visibility notification failed: \(visibilityError ?? error.localizedDescription)") }
-        guard !writer.isRetired, writer.channel.isOpen() else {
+        recoveryCondition.lock()
+        let install = connectionDesired && !recoverySuspended && recoveryCycle == cycle && demandEpoch == epoch
+            && isBLEReady && !writer.isRetired && openedChannel.isOpen()
+        if install { channelLock.lock(); activeWriter = writer; channelGeneration = generation; channelDelegate = delegate; channelLock.unlock() }
+        recoveryCondition.unlock()
+        guard install else {
+            _ = writer.markRetired(); closeCandidateChannel(openedChannel, delegate: delegate)
             throw BridgeError(status: 503, message: "SPP link closed during initial visibility send")
         }
         return writer
     }
 
+    private func closeCandidateChannel(_ channel: IOBluetoothRFCOMMChannel, delegate: DataChannelDelegate) {
+        DispatchQueue.global(qos: .utility).async { [delegate, channel] in _ = delegate; _ = channel.setDelegate(nil); _ = channel.close() }
+    }
+
     func channelOpened(_ rfcommChannel: IOBluetoothRFCOMMChannel!, status error: IOReturn, generation: Int) {
         trace("Data channel open completed: \(error), MTU=\(rfcommChannel?.getMTU() ?? 0)")
-        openCondition.lock()
-        guard expectedOpenGeneration == generation else { openCondition.unlock(); return }
-        channelOpenResult = error
-        openCondition.broadcast()
-        openCondition.unlock()
+        openCondition.lock(); defer { openCondition.unlock() }
+        guard expectedOpenGeneration == generation else { return }
+        channelOpenResult = error; openCondition.broadcast()
     }
 
     func channelReceived(_ rfcommChannel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int, generation: Int) {
         guard let dataPointer, dataLength > 0 else { return }
-        receiveCondition.lock()
+        receiveCondition.lock(); defer { receiveCondition.unlock() }
         channelLock.lock()
         let writer = (activeWriter?.channel === rfcommChannel && channelGeneration == generation && activeWriter?.isRetired == false) ? activeWriter : nil
         channelLock.unlock()
-        guard let writer else { receiveCondition.unlock(); return }
+        guard let writer else { return }
         receiveBuffer.append(Data(bytes: dataPointer, count: dataLength))
-        extractMessages(writer: writer)
-        receiveCondition.broadcast()
-        receiveCondition.unlock()
+        extractMessages(writer: writer); receiveCondition.broadcast()
     }
 
     func channelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!, generation: Int) {
         openCondition.lock()
-        if expectedOpenGeneration == generation, channelOpenResult == nil {
-            channelOpenResult = kIOReturnNotOpen; openCondition.broadcast()
-        }
+        if expectedOpenGeneration == generation, channelOpenResult == nil { channelOpenResult = kIOReturnNotOpen; openCondition.broadcast() }
         openCondition.unlock()
         channelLock.lock()
         let writer = (activeWriter?.channel === rfcommChannel && channelGeneration == generation) ? activeWriter : nil
@@ -292,19 +293,18 @@ extension RFCOMMTransport {
 
     func retireWriter(_ writer: RFCOMMChannelWriter, reason: String, expectedOpID: UUID? = nil) {
         guard writer.markRetired(expectedOpID: expectedOpID) else { return }
+        finalizeRetiredWriter(writer, reason: reason)
+    }
+
+    func finalizeRetiredWriter(_ writer: RFCOMMChannelWriter, reason: String) {
         channelLock.lock()
-        let wasActive = activeWriter === writer
-        let previousDelegate = wasActive ? channelDelegate : nil
+        let wasActive = activeWriter === writer, previousDelegate = wasActive ? channelDelegate : nil
         if wasActive { activeWriter = nil; channelDelegate = nil; channelGeneration = nil }
         channelLock.unlock()
-
         openCondition.lock()
-        if expectedOpenGeneration == writer.generation, channelOpenResult == nil {
-            channelOpenResult = kIOReturnNotOpen; openCondition.broadcast()
-        }
+        if expectedOpenGeneration == writer.generation, channelOpenResult == nil { channelOpenResult = kIOReturnNotOpen; openCondition.broadcast() }
         openCondition.unlock()
-
-        retireLocked(wasActive: wasActive, lostGeneration: writer.generation, reason: reason)
+        retireLocked(wasActive: wasActive, reason: reason)
         if wasActive {
             let bleDisconnected = !isBLEReady
             invalidateReceivedState()
@@ -313,20 +313,15 @@ extension RFCOMMTransport {
             let lostGen = writer.generation
             connectionEvents.async { teleprompterLost?(lostGen) }
         }
-        DispatchQueue.global(qos: .utility).async { [previousDelegate, ch = writer.channel] in
-            _ = previousDelegate; _ = ch.setDelegate(nil); _ = ch.close()
-        }
+        DispatchQueue.global(qos: .utility).async { [previousDelegate, ch = writer.channel] in _ = previousDelegate; _ = ch.setDelegate(nil); _ = ch.close() }
         if wasActive { _ = requestRecovery(reason: reason) }
     }
 
-    private func retireLocked(wasActive: Bool, lostGeneration: Int, reason: String) {
+    private func retireLocked(wasActive: Bool, reason: String) {
+        guard wasActive else { return }
         recoveryCondition.lock()
-        if wasActive || lostGeneration == connectionGeneration {
-            recoveryRunning = false; demandEpoch += 1; recoveryCycle += 1
-            if wasActive { linkError = reason }
-            recoveryCondition.broadcast()
-        }
-        recoveryCondition.unlock()
+        recoveryRunning = false; demandEpoch += 1; recoveryCycle += 1; linkError = reason
+        recoveryCondition.broadcast(); recoveryCondition.unlock()
     }
 
     func notifyLinkLost(bleDisconnected: Bool, lostGeneration: Int, reason: String) {

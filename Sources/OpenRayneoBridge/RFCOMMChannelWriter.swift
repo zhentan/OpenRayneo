@@ -4,113 +4,98 @@
 import Foundation
 import IOBluetooth
 
-enum WritePhase: Equatable {
-    case notAdmitted, writing(UUID), completed, aborted
+enum WritePhase: Equatable { case notAdmitted, writing(UUID), completed, aborted }
+
+enum WriteTimeoutAction: Equatable {
+    case abortedNotSent(retiredBlocker: Bool), retiredWedged(didRetire: Bool), completedNeedsExit, alreadyAborted
 }
 
-final class TrackedWriteState {
+class TrackedWriteState {
     var phase: WritePhase = .notAdmitted
+    func abortIfNotAdmitted() { if phase == .notAdmitted { phase = .aborted } }
 }
 
-final class ExitOpState {
-    var phase: WritePhase = .notAdmitted
+final class ExitOpState: TrackedWriteState {
     let deadline: Date
-    init(timeout: TimeInterval = 4.0) { self.deadline = Date().addingTimeInterval(timeout) }
+    init(timeout: TimeInterval = 4.0) { self.deadline = Date().addingTimeInterval(timeout); super.init() }
 }
 
 /// Per-generation RFCOMM writer owning its own writeLock, ackQueue, and coalesced visibility loop.
 final class RFCOMMChannelWriter {
-    let channel: IOBluetoothRFCOMMChannel
-    let generation: Int
-    let writeLock = NSLock()
-    let ackQueue: DispatchQueue
-    let writerStateLock = NSLock()
-
-    private var retired = false
-    private var activeWriteOpID: UUID?
-    private var writeInFlightStartedAt: Date?
-    private var desiredVisibilityRev = 0
-    private var desiredForeground = true
-    private var lastSentVisibilityRev = 0
-    private var visibilityLoopRunning = false
+    let channel: IOBluetoothRFCOMMChannel; let generation: Int
+    let writeLock = NSLock(); let ackQueue: DispatchQueue; let writerStateLock = NSLock()
+    private var retired = false, activeWriteOpID: UUID?, writeInFlightStartedAt: Date?
+    private var desiredVisibilityRev = 0, desiredForeground = true, lastSentVisibilityRev = 0, visibilityLoopRunning = false
 
     init(channel: IOBluetoothRFCOMMChannel, generation: Int) {
-        self.channel = channel
-        self.generation = generation
+        self.channel = channel; self.generation = generation
         self.ackQueue = DispatchQueue(label: "openrayneo.transport-ack.\(generation)", qos: .userInitiated)
     }
 
     var isRetired: Bool { writerStateLock.lock(); defer { writerStateLock.unlock() }; return retired }
     var isUsable: Bool { !isRetired && channel.isOpen() }
 
+    /// Pure leaf-lock state access passing raw `retired` so callers never re-enter `writerStateLock`.
+    func withStateLock<T>(_ body: (_ isRetired: Bool) throws -> T) rethrows -> T {
+        writerStateLock.lock(); defer { writerStateLock.unlock() }
+        return try body(retired)
+    }
+
     func markRetired(expectedOpID: UUID? = nil) -> Bool {
         writerStateLock.lock(); defer { writerStateLock.unlock() }
         if let expectedOpID, activeWriteOpID != expectedOpID { return false }
         guard !retired else { return false }
-        retired = true
-        return true
+        retired = true; return true
     }
 
-    func stalledBlockerOpID(threshold: TimeInterval = 2.0) -> UUID? {
+    /// Atomically inspects `phase` and conditionally retires wedged/blocking writes under ONE `writerStateLock`.
+    func timeoutAction(for state: TrackedWriteState, blockerThreshold: TimeInterval = 2.0) -> WriteTimeoutAction {
         writerStateLock.lock(); defer { writerStateLock.unlock() }
-        guard let opID = activeWriteOpID, let started = writeInFlightStartedAt,
-              Date().timeIntervalSince(started) >= threshold else { return nil }
-        return opID
-    }
-
-    /// Atomically inspects `phase` on timeout; transitions `.notAdmitted -> .aborted` and returns (priorPhase, stalledBlocker).
-    func handleTimeout(for state: TrackedWriteState, blockerThreshold: TimeInterval = 2.0) -> (WritePhase, UUID?) {
-        writerStateLock.lock(); defer { writerStateLock.unlock() }
-        let prior = state.phase
-        if prior == .notAdmitted { state.phase = .aborted }
-        let stalled: UUID? = activeWriteOpID.flatMap { id in
-            guard let started = writeInFlightStartedAt, Date().timeIntervalSince(started) >= blockerThreshold else { return nil }
-            return id
+        switch state.phase {
+        case .notAdmitted:
+            state.phase = .aborted
+            if activeWriteOpID != nil, let started = writeInFlightStartedAt,
+               Date().timeIntervalSince(started) >= blockerThreshold, !retired {
+                retired = true; return .abortedNotSent(retiredBlocker: true)
+            }
+            return .abortedNotSent(retiredBlocker: false)
+        case .writing(let opID):
+            guard activeWriteOpID == opID else { return .alreadyAborted }
+            let didRetire = !retired; retired = true
+            return .retiredWedged(didRetire: didRetire)
+        case .completed: return .completedNeedsExit
+        case .aborted: return .alreadyAborted
         }
-        return (prior, stalled)
     }
 
-    func handleExitTimeout(for exitState: ExitOpState, blockerThreshold: TimeInterval = 2.0) -> (WritePhase, UUID?) {
-        writerStateLock.lock(); defer { writerStateLock.unlock() }
-        let prior = exitState.phase
-        if prior == .notAdmitted { exitState.phase = .aborted }
-        let stalled: UUID? = activeWriteOpID.flatMap { id in
-            guard let started = writeInFlightStartedAt, Date().timeIntervalSince(started) >= blockerThreshold else { return nil }
-            return id
+    private func verifyAdmittableLocked(tracked: TrackedWriteState?, exitState: ExitOpState?) throws {
+        if retired { throw BridgeError(status: 503, message: "RFCOMM writer retired before write") }
+        if tracked?.phase == .aborted || exitState?.phase == .aborted {
+            throw BridgeError(status: 504, message: "Write aborted before admission")
         }
-        return (prior, stalled)
     }
 
     /// Writes a frame across MTU chunks. Sets `tracked.phase = .completed` ONLY after the LAST chunk succeeds.
     func write(
-        _ bytes: Data,
-        tracked: TrackedWriteState? = nil,
-        exitState: ExitOpState? = nil,
-        preWriteCheck: (() -> Bool)? = nil
+        _ bytes: Data, tracked: TrackedWriteState? = nil, exitState: ExitOpState? = nil, preWriteCheck: (() -> Bool)? = nil
     ) throws {
         guard !bytes.isEmpty else { throw BridgeError(status: 503, message: "RFCOMM frame is empty") }
         guard bytes.count <= Int(UInt16.max) else { throw BridgeError(status: 413, message: "Frame is too large") }
 
         writeLock.lock(); defer { writeLock.unlock() }
         let opID = UUID()
-        writerStateLock.lock()
-        if retired { writerStateLock.unlock(); throw BridgeError(status: 503, message: "RFCOMM writer retired before write") }
-        if tracked?.phase == .aborted || exitState?.phase == .aborted {
-            writerStateLock.unlock(); throw BridgeError(status: 504, message: "Write aborted before admission")
-        }
+        // Leaf-lock pre-check BEFORE releasing writerStateLock so preWriteCheck never nests under it.
+        try withStateLock { _ in try verifyAdmittableLocked(tracked: tracked, exitState: exitState) }
         if let preWriteCheck, !preWriteCheck() {
-            tracked?.phase = .aborted; exitState?.phase = .aborted
-            writerStateLock.unlock(); throw BridgeError(status: 409, message: "Write cancelled before admission")
+            withStateLock { _ in tracked?.abortIfNotAdmitted(); exitState?.abortIfNotAdmitted() }
+            throw BridgeError(status: 409, message: "Write cancelled before admission")
         }
-        activeWriteOpID = opID; writeInFlightStartedAt = Date()
-        tracked?.phase = .writing(opID); exitState?.phase = .writing(opID)
-        writerStateLock.unlock()
-
-        defer {
-            writerStateLock.lock()
-            if activeWriteOpID == opID { activeWriteOpID = nil; writeInFlightStartedAt = nil }
-            writerStateLock.unlock()
+        try withStateLock { _ in
+            try verifyAdmittableLocked(tracked: tracked, exitState: exitState)
+            activeWriteOpID = opID; writeInFlightStartedAt = Date()
+            tracked?.phase = .writing(opID); exitState?.phase = .writing(opID)
         }
+        defer { withStateLock { _ in if activeWriteOpID == opID { activeWriteOpID = nil; writeInFlightStartedAt = nil } } }
 
         guard channel.isOpen() else { throw BridgeError(status: 503, message: "RFCOMM channel is not open") }
         let mtu = Int(channel.getMTU())
@@ -130,9 +115,13 @@ final class RFCOMMChannelWriter {
             offset += count
         }
 
-        writerStateLock.lock()
-        tracked?.phase = .completed; exitState?.phase = .completed
-        writerStateLock.unlock()
+        let committed = withStateLock { retiredFlag -> Bool in
+            guard !retiredFlag && activeWriteOpID == opID else { return false }
+            tracked?.phase = .completed; exitState?.phase = .completed
+            activeWriteOpID = nil; writeInFlightStartedAt = nil
+            return true
+        }
+        if !committed { throw BridgeError(status: 503, message: "RFCOMM writer retired during write") }
     }
 
     func requestVisibility(

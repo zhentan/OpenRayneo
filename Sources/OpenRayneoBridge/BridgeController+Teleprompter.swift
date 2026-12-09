@@ -68,7 +68,7 @@ extension BridgeController {
         case 4: teleprompterPaused = true; teleprompterFollow.setPaused(true)
         case 5: teleprompterPaused = false; teleprompterFollow.setPaused(false)
         case 6:
-            teleprompterFollow.stop(); activeDocumentID = nil; pendingDocumentID = nil
+            teleprompterFollow.stop(); activeDocumentID = nil; pendingDocumentID = nil; activeTeleprompterClientOperationID = nil
             arbitrator.release(exact: .teleprompter)
         default: break
         }
@@ -86,7 +86,8 @@ extension BridgeController {
         }
         if activeDocumentID == did || pendingDocumentID == did { return }
         teleprompterFollow.stop()
-        activeDocumentID = nil; pendingDocumentID = did; lastDocumentID = did
+        if activeDocumentID != nil { arbitrator.release(exact: .teleprompter) }
+        activeDocumentID = nil; pendingDocumentID = did; lastDocumentID = did; activeTeleprompterClientOperationID = nil
         activeDocumentText = document.text; activeTeleprompterSettings = document.settings.wireBody
         teleprompterPageOffset = 0; teleprompterHighlightOffset = 0; teleprompterPaused = false; teleprompterError = nil
         var response = document.settings.wireBody
@@ -116,7 +117,7 @@ extension BridgeController {
                 "checksum": ProtocolCodec.fnv1a32(Data(activeDocumentText.utf8)),
                 "pageOffset": teleprompterPageOffset, "highLightOffset": teleprompterHighlightOffset]) { _, new in new }
             try sendTeleprompter(type: 3, action: 2, body: response)
-            activeDocumentID = did; pendingDocumentID = nil; teleprompterPaused = false; teleprompterError = nil
+            activeDocumentID = did; pendingDocumentID = nil; activeTeleprompterClientOperationID = nil; teleprompterPaused = false; teleprompterError = nil
         } catch {
             teleprompterFollow.stop(); arbitrator.release(exact: .teleprompter)
             try? sendTeleprompter(type: 3, action: 2, body: ["action": 2, "did": did, "code": 2])
@@ -170,7 +171,7 @@ extension BridgeController {
         guard let state = reply["state"] as? Int, (1...4).contains(state) else { throw BridgeError(status: 502, message: "眼镜返回了无法识别的提词状态") }
         cacheFollowPosition()
         if state == 3 {
-            teleprompterFollow.stop(); activeDocumentID = nil; pendingDocumentID = nil
+            teleprompterFollow.stop(); activeDocumentID = nil; pendingDocumentID = nil; activeTeleprompterClientOperationID = nil
             teleprompterPaused = false; teleprompterError = nil; arbitrator.release(exact: .teleprompter)
             return teleprompterStatus
         }
@@ -191,6 +192,9 @@ extension BridgeController {
         teleprompterFollow.stop()
         lastDocumentID = did; activeDocumentText = document.text; activeTeleprompterSettings = restoredSettings
         activeDocumentID = state == 4 ? nil : did; pendingDocumentID = state == 4 ? did : nil
+        activeTeleprompterClientOperationID = nil
+        if state == 4 { arbitrator.release(exact: .teleprompter) }
+        else { arbitrator.transitionIfMatching({ $0 != .teleprompter }, to: .teleprompter) }
         teleprompterPaused = state == 2; teleprompterError = nil
         if state != 4, restoredSettings["scroll"] as? Int == 1 {
             do {

@@ -341,7 +341,14 @@ final class SpeechController {
     }
 
     private func remoteSessionChanged(business: UInt8, sid: String, phase: String, reason: Int, eventTicks: UInt64) {
-        guard business == 0x17, running, self.sid == sid else { return }
+        guard business == 0x17 else { return }
+        if !running, let pending = pendingStartOperation, pending.assignedSID == sid {
+            if phase == "closed" || phase == "remoteIdle" {
+                pending.recordEarlyClose(phase: phase, reason: reason, eventTicks: eventTicks)
+            }
+            return
+        }
+        guard running, self.sid == sid else { return }
         remoteControlReason = reason
         if phase == "disconnected" {
             transportSuspended = true
@@ -369,6 +376,8 @@ final class SpeechController {
         } else if phase == "closed" {
             if !virtualMicrophones.isEmpty { handleRemoteVirtualMicClosed(reason: reason, eventTicks: eventTicks) }
             stop()
+        } else if phase == "remoteIdle" {
+            stop()
         }
     }
 
@@ -377,23 +386,29 @@ final class SpeechController {
             return handled
         }
         if method == "POST", path == "/v1/prompts/settings" {
-            return try queue.sync {
+            let snap: (sid: String, sessionID: UUID?, locale: String, recognize: Bool)? = try queue.sync {
                 guard running else { return nil }
                 guard !stoppingDisplay, !assistantStopping, let sid else {
                     throw BridgeError(status: 409, message: "收音正在结束，请等待后再更新语言。")
                 }
-                let language = body["language"] as? String ?? locale
-                // Preflight Apple availability before changing either endpoint.
-                let prepared = language != locale ? try prepareRecognizer(language) : nil
-                var update = body
                 if let requested = body["sid"] as? String, requested != sid {
                     throw BridgeError(status: 409, message: "实时提示会话已变化。")
                 }
-                update["sid"] = sid
-                let response = try displays.route(method: method, path: path, body: update, forSpeech: true)
-                if language != locale { try changeHostLanguage(language, reason: "language_change", prepared: prepared) }
-                return response
+                return (sid, sessionID, locale, recognitionEnabled)
             }
+            guard let snap else { return nil }
+            let language = body["language"] as? String ?? snap.locale
+            // Preflight Apple availability and execute wire I/O OFF SpeechController.queue so stop admission never stalls.
+            let prepared = language != snap.locale ? try prepareRecognizer(language, recognitionEnabled: snap.recognize) : nil
+            var update = body; update["sid"] = snap.sid
+            let response = try displays.route(method: method, path: path, body: update, forSpeech: true)
+            if language != snap.locale {
+                try queue.sync {
+                    guard running, !stoppingDisplay, !assistantStopping, sid == snap.sid, sessionID == snap.sessionID else { return }
+                    try changeHostLanguage(language, reason: "language_change", prepared: prepared)
+                }
+            }
+            return response
         }
         if method == "POST", ["/v1/prompts/text", "/v1/prompts/clear"].contains(path) {
             let expected: String? = try queue.sync {
@@ -517,11 +532,11 @@ final class SpeechController {
                 "error": error as Any? ?? NSNull()]
     }
 
-    private func prepareRecognizer(_ language: String) throws -> SFSpeechRecognizer? {
+    private func prepareRecognizer(_ language: String, recognitionEnabled enabledOverride: Bool? = nil) throws -> SFSpeechRecognizer? {
         guard DisplayController.promptLanguages.contains(language) else {
             throw BridgeError(status: 400, message: "不支持的实时提示语言。")
         }
-        guard recognitionEnabled else { return nil }
+        guard enabledOverride ?? recognitionEnabled else { return nil }
         let candidate = SFSpeechRecognizer(locale: Locale(identifier: language))
         guard candidate?.isAvailable == true, candidate?.supportsOnDeviceRecognition == true else {
             throw BridgeError(status: 503, message: "On-device speech recognition is unavailable for \(language); current language is preserved")
@@ -558,7 +573,7 @@ final class SpeechController {
     }
 
     func activateStartedSessionOnQueue(
-        sid: String, sessionID: UUID, ownerKind: StopOwnerKind, locale: String, duration: Int,
+        sid: String, sessionID: UUID, ownerKind: StopOwnerKind, locale: String, defaultPromptLanguage: String?, duration: Int,
         recognize: Bool, record: Bool, recognizer: SFSpeechRecognizer?, decoder: OpusDecoder?, stereoDecoder: OpusDecoder?,
         preparedMicrophones: [VirtualMicrophone], demandOwned: Bool, clientOperationID: String?,
         assistantFeed: AssistantAudioFeed? = nil, assistantChannel: Int = 0, assistantSampleRate: Int = 16000, assistantStereo: Bool = false
@@ -567,7 +582,7 @@ final class SpeechController {
         preparedMicrophones.forEach { $0.startWithRecovery() }
         let recording: WAVRecording?
         do { recording = record ? try WAVRecording() : nil }
-        catch { preparedMicrophones.forEach { $0.stop() }; try? displays.stopSpeechDisplay(expectedSID: sid); throw error }
+        catch { preparedMicrophones.forEach { $0.stop() }; throw error }
         self.recognizer = recognizer
         self.decoder = decoder
         self.stereoDecoder = stereoDecoder
@@ -589,9 +604,7 @@ final class SpeechController {
         self.assistantStopping = false
         self.assistantSequences = []
         self.assistantFeed = assistantFeed
-        let captionStatus = try? displays.route(method: "GET", path: "/v1/caption-settings", body: [:])
-        let settings = captionStatus?.1["activePromptSettings"] as? [String: Any]
-        self.locale = recognize ? locale : settings?["source_language"] as? String ?? locale
+        self.locale = recognize ? locale : defaultPromptLanguage ?? locale
         if assistantFeed != nil { beginAssistantRound(reason: "capture_start") }
         error = nil
         transcript = ""
@@ -786,7 +799,7 @@ final class SpeechController {
         stopWasAssistant = assistantCapturing
         stopWasShared = assistantCapturing || !virtualMicrophones.isEmpty
         let ownerKind = activeStopOwnerKind ?? (assistantCapturing ? .assistant : !virtualMicrophones.isEmpty ? .virtualMic : .asrOrRecording)
-        let stopOp = SpeechStopOperation(ownerKind: ownerKind, sid: sid, clientOperationID: activeClientOperationID)
+        let stopOp = SpeechStopOperation(sessionID: sessionID, ownerKind: ownerKind, sid: sid, clientOperationID: activeClientOperationID)
         stopOp.completion.enter()
         activeStopOperation = stopOp
         stopCompletion = stopOp.completion
@@ -833,19 +846,50 @@ final class SpeechController {
         catch { self.error = (self.error.map { $0 + "; " } ?? "") + "WAV finalization failed: \(error.localizedDescription)" }
         let closingSID = sid, stopOp = activeStopOperation
         speechWireQueue.async { [weak self, displays] in
-            var failure: String?
+            var failure: String?, timeoutError: BridgeError?
             do { try displays.stopSpeechDisplay(expectedSID: closingSID) }
-            catch { failure = "Could not confirm sending the glasses stop command; exit the page manually" }
+            catch let err as BridgeError where err.status == 504 {
+                timeoutError = err
+                failure = "Could not confirm sending the glasses stop command; exit the page manually"
+            } catch {
+                failure = "Could not confirm sending the glasses stop command; exit the page manually"
+            }
             guard let self else { stopOp?.completion.leave(); return }
             self.queue.async { [weak self] in
                 defer { stopOp?.completion.leave() }
                 guard let self else { return }
                 if let failure { self.error = (self.error.map { $0 + "; " } ?? "") + failure }
                 self.stoppingDisplay = false
+                stopOp?.stopTimeoutError = timeoutError
                 stopOp?.frozenResponse = self.status()
                 if self.activeStopOperation === stopOp { self.activeStopOperation = nil }
                 self.releaseSpeechArbitratorOwnership()
             }
         }
+    }
+
+    func stoppedSnapshot(sid: String?) -> [String: Any] {
+        ["running": false, "audioState": "stopped", "source": "glasses", "stopping": false,
+         "sid": sid as Any? ?? NSNull(), "virtualMicrophone": NSNull(), "virtualMicrophones": [], "error": NSNull()]
+    }
+
+    func connectionReady(generation _: Int) { demandMonitor?.clearCooldownAndEvaluate() }
+    func connectionLost(generation _: Int) { demandMonitor?.notifyRuntimeStateChanged() }
+
+    func handleRemoteVirtualMicClosed(reason: Int, eventTicks: UInt64) {
+        if DisplayController.isTerminalPromptCloseReason(reason) { demandMonitor?.recordDismissal(at: eventTicks, downgradeOnToAuto: true) }
+    }
+
+    func releaseSpeechArbitratorOwnership() {
+        let id = sessionID
+        sessionID = nil; demandOwned = false; activeClientOperationID = nil; activeStopOwnerKind = nil
+        arbitrator.release { owner in
+            switch owner {
+            case .virtualMicStarting(let x), .virtualMicActive(let x), .asr(let x), .wavRecording(let x), .assistantAudio(let x):
+                return id == nil || x == id
+            default: return false
+            }
+        }
+        demandMonitor?.notifyRuntimeStateChanged()
     }
 }

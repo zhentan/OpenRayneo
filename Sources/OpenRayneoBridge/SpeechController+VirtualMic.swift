@@ -5,32 +5,6 @@ import Darwin
 import Foundation
 import Speech
 
-enum StopOwnerKind: Equatable {
-    case virtualMic, assistant, asrOrRecording
-    var isSharedPrompt: Bool { self == .virtualMic || self == .assistant }
-}
-
-final class SpeechStopOperation {
-    let id = UUID(), completion = DispatchGroup(), ownerKind: StopOwnerKind
-    let sid: String?, clientOperationID: String?
-    var frozenResponse: [String: Any]?
-    init(ownerKind: StopOwnerKind, sid: String?, clientOperationID: String?) {
-        self.ownerKind = ownerKind; self.sid = sid; self.clientOperationID = clientOperationID
-    }
-}
-
-final class PendingSpeechStart {
-    let id = UUID(), ownerKind: StopOwnerKind, demandOwned: Bool, clientOperationID: String?
-    let completion = DispatchGroup()
-    private let cancelLock = NSLock()
-    private var cancelledFlag = false
-    var isCancelled: Bool { cancelLock.lock(); defer { cancelLock.unlock() }; return cancelledFlag }
-    func markCancelled() { cancelLock.lock(); cancelledFlag = true; cancelLock.unlock() }
-    init(ownerKind: StopOwnerKind, demandOwned: Bool, clientOperationID: String?) {
-        self.ownerKind = ownerKind; self.demandOwned = demandOwned; self.clientOperationID = clientOperationID
-    }
-}
-
 extension SpeechController {
     func setupVirtualMicDemandMonitor() {
         let callbacks = VirtualMicDemandMonitor.Callbacks(
@@ -60,15 +34,6 @@ extension SpeechController {
         demandMonitor.start()
     }
 
-    func connectionReady(generation _: Int) { demandMonitor?.clearCooldownAndEvaluate() }
-    func connectionLost(generation _: Int) { demandMonitor?.notifyRuntimeStateChanged() }
-
-    func handleRemoteVirtualMicClosed(reason: Int, eventTicks: UInt64) {
-        if (1...7).contains(reason) || reason == 10 || reason == 11 || reason == 14 {
-            demandMonitor?.recordDismissal(at: eventTicks, downgradeOnToAuto: true)
-        }
-    }
-
     func virtualMicGetStatus() -> [String: Any] {
         let (base, isRunning, isDemand): ([String: Any], Bool, Bool) = queue.sync {
             let active = running && !virtualMicrophones.isEmpty
@@ -89,22 +54,30 @@ extension SpeechController {
         if method == "POST", ["/v1/assistant-audio/stop", "/v1/prompts/stop", "/v1/asr/stop", "/v1/recording/stop", "/v1/virtual-mic/stop"].contains(path) {
             return try handleUnifiedStop(path: path, body: body)
         }
-        if method == "POST", path == "/v1/virtual-mic/start" { return try handleManualVirtualMicStart(body: body, isPromptsAlias: false) }
+        if method == "POST", path == "/v1/virtual-mic/start" { return try handleManualVirtualMicStart(body: body, rawBody: rawBody, isPromptsAlias: false) }
         if method == "POST", path == "/v1/prompts/start", body["microphone_enabled"] as? Bool == true {
-            return try handleManualVirtualMicStart(body: body, isPromptsAlias: true)
+            return try handleManualVirtualMicStart(body: body, rawBody: rawBody, isPromptsAlias: true)
         }
         return nil
     }
 
-    private func parseStrictChannel(_ body: [String: Any]) throws -> Int? {
+    private func parseStrictChannel(_ body: [String: Any], rawBody: Data) throws -> Int? {
+        if !rawBody.isEmpty, case .object(let dict) = try StrictJSONValue.parse(rawBody) {
+            guard let raw = dict["channel"] else { return nil }
+            guard case .integer(let ch) = raw, (1...2).contains(ch) else {
+                throw BridgeError(status: 400, message: "channel must be 1 (wearer) or 2 (forward)")
+            }
+            return ch
+        }
         guard let raw = body["channel"] else { return nil }
-        guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID(), let ch = raw as? Int, (1...2).contains(ch) else {
+        guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID(), !CFNumberIsFloatType(num as CFNumber),
+              let ch = raw as? Int, (1...2).contains(ch) else {
             throw BridgeError(status: 400, message: "channel must be 1 (wearer) or 2 (forward)")
         }
         return ch
     }
 
-    private func handleManualVirtualMicStart(body: [String: Any], isPromptsAlias: Bool) throws -> (Int, [String: Any]) {
+    private func handleManualVirtualMicStart(body: [String: Any], rawBody: Data, isPromptsAlias: Bool) throws -> (Int, [String: Any]) {
         let duration = body["duration"] as? Int ?? 3_600
         guard (10...21_600).contains(duration) else { throw BridgeError(status: 400, message: "duration must be between 10 and 21600 seconds") }
         var explicitUID: String?
@@ -112,7 +85,7 @@ extension SpeechController {
             guard let s = rawUID as? String, !s.isEmpty else { throw BridgeError(status: 400, message: "deviceUID must be a non-empty string") }
             explicitUID = s
         }
-        let explicitChannel = try parseStrictChannel(body)
+        let explicitChannel = try parseStrictChannel(body, rawBody: rawBody)
         let clientOpID = body["clientOperationID"] as? String
         if arbitrator.isClientOperationCancelled(clientOpID) { throw BridgeError(status: 409, message: "Request was cancelled before activation") }
 
@@ -157,8 +130,11 @@ extension SpeechController {
                 guard running, demandOwned else { return activeStopOperation }
                 stop(); return activeStopOperation
             }
-            if let stopOp, stopOp.completion.wait(timeout: .now() + 12) == .timedOut {
-                throw BridgeError(status: 504, message: "Previous virtual microphone session is still closing")
+            if let stopOp {
+                if stopOp.completion.wait(timeout: .now() + 12) == .timedOut {
+                    throw BridgeError(status: 504, message: "Previous virtual microphone session is still closing")
+                }
+                if let err = stopOp.stopTimeoutError { throw err }
             }
             guard arbitrator.isReplacementValid(token) else { throw BridgeError(status: 409, message: "Replacement was cancelled") }
         }
@@ -234,109 +210,140 @@ extension SpeechController {
 
         if prior == .promptText || prior == .captions {
             do { try displays.preemptTextOrCaptionDisplay(allowCaptions: allowPreemptCaptions) }
-            catch { arbitrator.release(exact: targetOwner); throw error }
+            catch { _ = arbitrator.transition(from: targetOwner, to: prior); throw error }
         }
 
+        // Pure leaf-lock preWriteCheck: generation is pinned on `myWriter` in startPromptSession (never touches recoveryCondition!).
         let preWriteCheck: () -> Bool = { [weak self] in
             guard let self else { return false }
-            if let req = demandRequest, (!self.demandMonitor.isDemandEligibleNow(request: req) || self.transport.currentConnectionGeneration != req.expectedGeneration) { return false }
+            if let req = demandRequest, !self.demandMonitor.isDemandEligibleNow(request: req) { return false }
             if let token = replacementToken, !self.arbitrator.isReplacementValid(token) { return false }
             if let op = clientOperationID, self.arbitrator.isClientOperationCancelled(op) { return false }
             return !pending.isCancelled
         }
 
+        var acceptedSID: String?
         do {
-            let sid = try displays.startSpeechDisplay(languageOverride: recognize ? locale : nil, preWriteCheck: preWriteCheck)
-            if pending.isCancelled || !preWriteCheck() {
-                try? displays.stopSpeechDisplay(expectedSID: sid)
-                arbitrator.release(exact: targetOwner)
-                throw BridgeError(status: 409, message: "Audio session start was cancelled")
-            }
-            let response: [String: Any] = try queue.sync {
+            let sid = try displays.startSpeechDisplay(languageOverride: recognize ? locale : nil,
+                expectedGeneration: demandRequest?.expectedGeneration,
+                onSIDAssigned: { pending.setAssignedSID($0) }, preWriteCheck: preWriteCheck)
+            acceptedSID = sid
+            let defaultPromptLanguage = ((try? displays.route(method: "GET", path: "/v1/caption-settings", body: [:]))?.1["activePromptSettings"] as? [String: Any])?["source_language"] as? String
+            let cancelledNow = pending.isCancelled || !preWriteCheck()
+            enum ActivateOutcome { case earlyClosed(EarlySpeechClose), cancelled, activated([String: Any]) }
+            let outcome: ActivateOutcome = try queue.sync {
+                if let early = pending.earlyClosed { return .earlyClosed(early) }
+                if cancelledNow || pending.isCancelled { return .cancelled }
                 try activateStartedSessionOnQueue(
-                    sid: sid, sessionID: pending.id, ownerKind: ownerKind, locale: locale, duration: duration,
-                    recognize: recognize, record: record, recognizer: recognizer, decoder: decoder, stereoDecoder: stereoDecoder,
+                    sid: sid, sessionID: pending.id, ownerKind: ownerKind, locale: locale, defaultPromptLanguage: defaultPromptLanguage,
+                    duration: duration, recognize: recognize, record: record, recognizer: recognizer, decoder: decoder, stereoDecoder: stereoDecoder,
                     preparedMicrophones: preparedMicrophones, demandOwned: demandOwned, clientOperationID: clientOperationID,
                     assistantFeed: assistantFeed, assistantChannel: assistantChannel, assistantSampleRate: assistantSampleRate, assistantStereo: assistantStereo
                 )
-                return status()
+                return .activated(status())
             }
-            if ownerKind == .virtualMic { _ = arbitrator.transition(from: .virtualMicStarting(pending.id), to: .virtualMicActive(pending.id)) }
-            demandMonitor.notifyRuntimeStateChanged()
-            return response
+            switch outcome {
+            case .earlyClosed:
+                acceptedSID = nil; preparedMicrophones.forEach { $0.stop() }
+                try? displays.stopSpeechDisplay(expectedSID: sid)
+                arbitrator.release(exact: targetOwner)
+                throw BridgeError(status: 409, message: "Glasses closed the audio session before activation")
+            case .cancelled:
+                acceptedSID = nil; preparedMicrophones.forEach { $0.stop() }
+                do { try displays.stopSpeechDisplay(expectedSID: sid) }
+                catch let e as BridgeError where e.status == 504 { pending.setStopTimeoutError(e) } catch {}
+                arbitrator.release(exact: targetOwner)
+                throw BridgeError(status: 409, message: "Audio session start was cancelled")
+            case .activated(let response):
+                if ownerKind == .virtualMic { _ = arbitrator.transition(from: .virtualMicStarting(pending.id), to: .virtualMicActive(pending.id)) }
+                demandMonitor.notifyRuntimeStateChanged()
+                return response
+            }
         } catch {
             preparedMicrophones.forEach { $0.stop() }
+            if let sid = acceptedSID, !queue.sync(execute: { running && self.sid == sid }) { try? displays.stopSpeechDisplay(expectedSID: sid) }
             arbitrator.release(exact: targetOwner)
+            if ownerKind == .virtualMic, let early = pending.earlyClosed, early.phase == "closed" {
+                handleRemoteVirtualMicClosed(reason: early.reason, eventTicks: early.eventTicks)
+            }
             throw error
         }
     }
 
+    private func verifyStopTarget(kind: StopOwnerKind, targetOpID: String?, targetSID: String?, path: String, clientOpID: String?, requestedSID: String?) throws {
+        if let clientOpID, targetOpID != clientOpID { throw BridgeError(status: 409, message: "Operation ID does not match active session") }
+        let matches = path == "/v1/prompts/stop" ? kind.isSharedPrompt : path == "/v1/assistant-audio/stop" ? kind == .assistant
+            : path == "/v1/virtual-mic/stop" ? kind == .virtualMic : kind == .asrOrRecording
+        guard matches else { throw BridgeError(status: 409, message: "Active audio session belongs to another mode") }
+        if let requestedSID, targetSID != requestedSID { throw BridgeError(status: 409, message: "Audio capture SID changed; the newer session was preserved") }
+    }
+
     private func handleUnifiedStop(path: String, body: [String: Any]) throws -> (Int, [String: Any])? {
+        let requestDeadline = DispatchTime.now() + .seconds(12)
         var requestedSID: String?
         if let rawSID = body["sid"] {
             guard let s = rawSID as? String, !s.isEmpty else { throw BridgeError(status: 400, message: "sid must be a non-empty string") }
             requestedSID = s
         }
-        let clientOpID = body["clientOperationID"] as? String
-        if let clientOpID, !clientOpID.isEmpty { arbitrator.recordCancelledClientOperation(clientOpID) }
+        let clientOpID = (body["clientOperationID"] as? String).flatMap { $0.isEmpty ? nil : $0 }
 
-        enum StopPlan {
-            case fallthroughToTextPrompt, alreadyIdle([String: Any], Bool)
-            case waitPending(PendingSpeechStart, Bool), waitStop(SpeechStopOperation, Bool)
+        enum StopPlan { case fallthroughToTextPrompt, alreadyIdle([String: Any], Bool), waitPending(PendingSpeechStart, Bool), waitStop(SpeechStopOperation, Bool) }
+        let admission = PendingStopRequest<StopPlan>()
+        queue.async { [weak self] in
+            guard admission.tryClaimAdmission() else { return }
+            guard let self else { admission.complete(.failure(BridgeError(status: 503, message: "Speech controller unavailable"))); return }
+            admission.complete(Result {
+                if let clientOpID { self.arbitrator.recordCancelledClientOperation(clientOpID) }
+                if let pending = self.pendingStartOperation {
+                    try self.verifyStopTarget(kind: pending.ownerKind, targetOpID: pending.clientOperationID, targetSID: pending.assignedSID, path: path, clientOpID: clientOpID, requestedSID: requestedSID)
+                    pending.markCancelled(); return .waitPending(pending, pending.ownerKind == .virtualMic)
+                }
+                if self.stoppingDisplay, let stopOp = self.activeStopOperation {
+                    try self.verifyStopTarget(kind: stopOp.ownerKind, targetOpID: stopOp.clientOperationID, targetSID: stopOp.sid, path: path, clientOpID: clientOpID, requestedSID: requestedSID)
+                    return .waitStop(stopOp, stopOp.ownerKind == .virtualMic)
+                }
+                if self.running {
+                    let kind = self.activeStopOwnerKind ?? (self.assistantCapturing ? .assistant : !self.virtualMicrophones.isEmpty ? .virtualMic : .asrOrRecording)
+                    try self.verifyStopTarget(kind: kind, targetOpID: self.activeClientOperationID, targetSID: self.sid, path: path, clientOpID: clientOpID, requestedSID: requestedSID)
+                    self.stop()
+                    return self.activeStopOperation.map { .waitStop($0, kind == .virtualMic) } ?? .alreadyIdle(self.status(), kind == .virtualMic)
+                }
+                return path == "/v1/prompts/stop" ? .fallthroughToTextPrompt : .alreadyIdle(self.status(), path == "/v1/virtual-mic/stop" && clientOpID == nil)
+            })
         }
-        let plan: StopPlan = try queue.sync {
-            let activeKind: StopOwnerKind? = running ? (activeStopOwnerKind ?? (assistantCapturing ? .assistant : !virtualMicrophones.isEmpty ? .virtualMic : .asrOrRecording))
-                : (stoppingDisplay ? activeStopOperation?.ownerKind : pendingStartOperation?.ownerKind)
-            let matches: (StopOwnerKind) -> Bool = { k in
-                path == "/v1/prompts/stop" ? k.isSharedPrompt : path == "/v1/assistant-audio/stop" ? k == .assistant
-                    : path == "/v1/virtual-mic/stop" ? k == .virtualMic : k == .asrOrRecording
-            }
-            guard let kind = activeKind else {
-                return path == "/v1/prompts/stop" ? .fallthroughToTextPrompt : .alreadyIdle(status(), path == "/v1/virtual-mic/stop")
-            }
-            guard matches(kind) else { throw BridgeError(status: 409, message: "Active audio session belongs to another mode") }
-            if let requestedSID, let currentSID = sid, requestedSID != currentSID {
-                throw BridgeError(status: 409, message: "Audio capture SID changed; the newer session was preserved")
-            }
-            if let pending = pendingStartOperation { pending.markCancelled(); return .waitPending(pending, kind == .virtualMic) }
-            if !stoppingDisplay { stop() }
-            return activeStopOperation.map { .waitStop($0, kind == .virtualMic) } ?? .alreadyIdle(status(), kind == .virtualMic)
-        }
-
+        let plan = try admission.wait(until: requestDeadline)
         let recordVMStop: (Bool) -> Void = { [weak self] isVM in
             guard isVM, let self else { return }
             self.arbitrator.cancelActiveReplacement()
             self.demandMonitor.recordDismissal(at: mach_absolute_time(), downgradeOnToAuto: true)
+        }
+        let finishStopWait: (SpeechStopOperation) throws -> (Int, [String: Any]) = { op in
+            if op.completion.wait(timeout: requestDeadline) == .timedOut { throw BridgeError(status: 504, message: "Audio has stopped; the glasses page is still closing") }
+            if let err = op.stopTimeoutError { throw err }
+            return (200, op.frozenResponse ?? self.stoppedSnapshot(sid: op.sid))
         }
         switch plan {
         case .fallthroughToTextPrompt: return nil
         case .alreadyIdle(let snap, let isVM): recordVMStop(isVM); return (200, snap)
         case .waitPending(let pending, let isVM):
             recordVMStop(isVM)
-            if pending.completion.wait(timeout: .now() + 12) == .timedOut { throw BridgeError(status: 504, message: "Pending audio start is still unwinding") }
-            let followUp: SpeechStopOperation? = queue.sync { if running, !stoppingDisplay { stop() }; return activeStopOperation }
-            if let op = followUp {
-                if op.completion.wait(timeout: .now() + 12) == .timedOut { throw BridgeError(status: 504, message: "Audio has stopped; the glasses page is still closing") }
-                return (200, queue.sync { op.frozenResponse ?? status() })
+            if pending.completion.wait(timeout: requestDeadline) == .timedOut { throw BridgeError(status: 504, message: "Pending audio start is still unwinding") }
+            let followReq = PendingStopRequest<SpeechStopOperation?>()
+            queue.async { [weak self] in
+                guard followReq.tryClaimAdmission() else { return }
+                guard let self else { followReq.complete(.success(nil)); return }
+                if self.running, self.sessionID == pending.id {
+                    if !self.stoppingDisplay { self.stop() }
+                    followReq.complete(.success(self.activeStopOperation))
+                } else if self.stoppingDisplay, self.activeStopOperation?.sessionID == pending.id {
+                    followReq.complete(.success(self.activeStopOperation))
+                } else { followReq.complete(.success(nil)) }
             }
-            return (200, queue.sync { status() })
+            if let op = try followReq.wait(until: requestDeadline) { return try finishStopWait(op) }
+            if let err = pending.stopTimeoutError { throw err }
+            return (200, stoppedSnapshot(sid: pending.assignedSID))
         case .waitStop(let op, let isVM):
-            recordVMStop(isVM)
-            if op.completion.wait(timeout: .now() + 12) == .timedOut { throw BridgeError(status: 504, message: "Audio has stopped; the glasses page is still closing") }
-            return (200, queue.sync { op.frozenResponse ?? status() })
+            recordVMStop(isVM); return try finishStopWait(op)
         }
-    }
-
-    func releaseSpeechArbitratorOwnership() {
-        let id = sessionID
-        sessionID = nil; demandOwned = false; activeClientOperationID = nil; activeStopOwnerKind = nil
-        arbitrator.release { owner in
-            switch owner {
-            case .virtualMicStarting(let x), .virtualMicActive(let x), .asr(let x), .wavRecording(let x), .assistantAudio(let x):
-                return id == nil || x == id
-            default: return false
-            }
-        }
-        demandMonitor?.notifyRuntimeStateChanged()
     }
 }

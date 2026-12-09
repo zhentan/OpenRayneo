@@ -6,8 +6,14 @@ import Foundation
 extension DisplayController {
     func lifeLogRoute(method: String, path: String, body: [String: Any]) throws -> (Int, [String: Any])? {
         if method == "POST", path == "/v1/lifelog/stop" {
-            if let id = body["clientOperationID"] as? String, !id.isEmpty { arbitrator.recordCancelledClientOperation(id) }
-            lock.lock(); stopLifeLogProbe(); let completion = lifeLogStopCompletion; lock.unlock()
+            let clientOpID = (body["clientOperationID"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            if let clientOpID { arbitrator.recordCancelledClientOperation(clientOpID) }
+            let completion: DispatchGroup? = try lock.syncIfNeeded {
+                if let clientOpID, (lifeLogObservationID != nil || lifeLogFinalizing), lifeLogClientOperationID != clientOpID {
+                    throw BridgeError(status: 409, message: "LifeLog session changed; successor session was preserved")
+                }
+                stopLifeLogProbe(); return lifeLogStopCompletion
+            }
             let finished = completion?.wait(timeout: .now() + 10) != .timedOut
             lock.lock(); defer { lock.unlock() }
             return (finished ? 200 : 202, lifeLogStatus())
@@ -41,7 +47,8 @@ extension DisplayController {
                     ? try LifeLogAudioProbe(record: record, assistantFeed: feed, captureStore: store) : nil
                 assistantFeed = feed; lifeLogAudioProbe = probe
                 transport.setLifeLogAudioHandler { [weak self, weak probe] msg in self?.lifeLogEventsQueue.async { probe?.consume(msg) } }
-                lifeLogObservationID = id; lifeLogIdleTimeout = idle; lifeLogVADDelay = delay
+                lifeLogObservationID = id; lifeLogClientOperationID = body["clientOperationID"] as? String
+                lifeLogIdleTimeout = idle; lifeLogVADDelay = delay
                 lifeLogObservationDeadline = duration == 0 ? nil : Date().addingTimeInterval(Double(duration)); lifeLogProbeError = nil
                 transport.observeLifeLog { [weak self] message in
                     self?.lifeLogEventsQueue.async {
@@ -206,7 +213,7 @@ extension DisplayController {
             do { _ = try setLifeLogSwitch(false) }
             catch { lifeLogProbeError = "Could not send LifeLog switch-off; disable it on the glasses" }
         }
-        lifeLogObservationID = nil; lifeLogObservationDeadline = nil
+        lifeLogObservationID = nil; lifeLogObservationDeadline = nil; lifeLogClientOperationID = nil
         transport.observeLifeLog(nil); transport.setLifeLogAudioHandler(nil); lifeLogTaskID = nil
         let probe = lifeLogAudioProbe, feed = assistantFeed
         if !lifeLogFinalizing, let probe {

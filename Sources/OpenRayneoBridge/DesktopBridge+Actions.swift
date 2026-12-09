@@ -277,7 +277,14 @@ extension DesktopBridge {
     func prepareDisplay(_ mode: DesktopSession, reopen: Bool, microphone: Bool = false) async throws {
         try await ensureConnected()
         if activeSession == mode, !reopen { return }
-        try await stopCurrent()
+        var promoteInPlace = false
+        if mode == .prompts, microphone, builtInMicrophonesReady {
+            if let vm = try? await request("/v1/virtual-mic", method: "GET", timeout: 2) {
+                syncVirtualMicMode(from: vm); updateAudio(vm)
+            }
+            promoteInPlace = microphoneForwarding && micDemandOwned
+        }
+        if !promoteInPlace { try await stopCurrent() }
         let prefix = mode == .prompts ? "/v1/prompts" : "/v1/captions"
         let font = mode == .video ? 1 : 2, lines = mode == .video ? 7 : 5
         let op = InFlightOperation(stopPath: prefix + "/stop", clientOperationID: UUID().uuidString, wakeID: nil)
@@ -304,7 +311,10 @@ extension DesktopBridge {
                 "Timed out waiting for display start confirmation from the glasses. Check Bluetooth and retry."))
         }
         activeSession = mode
-        if mode == .prompts { updateAudio(response) }
+        if mode == .prompts {
+            updateAudio(response)
+            if promoteInPlace { micDemandOwned = false }
+        }
         if mode == .navigation || mode == .video {
             let config = (response["reply"] as? [String: Any])?["effective_config"] as? [String: Any]
             guard config?["font_size"] as? Int == font, config?["max_lines"] as? Int == lines, config?["content_width"] as? Int == 100 else {

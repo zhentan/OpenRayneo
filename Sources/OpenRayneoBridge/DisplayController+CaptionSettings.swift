@@ -5,12 +5,24 @@ import Darwin
 import Foundation
 
 extension DisplayController {
+    static func isTerminalPromptCloseReason(_ reason: Int) -> Bool {
+        (1...7).contains(reason) || reason == 10 || reason == 11 || reason == 14
+    }
+
     func consumeCaptionEvent(_ message: RemoteMessage, eventTicks: UInt64) {
         lock.lock(); defer { lock.unlock() }
         if message.protocolID == 0x17, message.messageType == 11 {
             if let state = message.json?["state"] as? String, state.trimmingCharacters(in: .whitespacesAndNewlines) == "idle",
-               promptReconciliationPending != nil {
-                promptReconciliationPending = nil; reconciliationChangedHandler?()
+               let pending = promptReconciliationPending {
+                let reportedSID = (message.json?["sid"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if reportedSID.isEmpty || reportedSID == pending.sid {
+                    promptReconciliationPending = nil
+                    if let current = session, current.id == pending.sid, !speechReserved {
+                        lastSession = sessionInfo(current, active: false); lastSession["phase"] = "closed"
+                        session = nil; arbitrator.release(exact: .promptText)
+                    }
+                    reconciliationChangedHandler?()
+                }
             }
             consumeRecoveryReport(message, eventTicks: eventTicks); return
         }
@@ -24,6 +36,7 @@ extension DisplayController {
                 "accepted": json["code"] as? Int == 1, "reply": json, "sid": request.sid, "visible": "unverified"]
         }
         if message.protocolID == 0x17, message.messageType == 3, let json = message.json,
+           let reason = json["reason_code"] as? Int, Self.isTerminalPromptCloseReason(reason),
            let reportedSID = json["sid"] as? String, promptReconciliationPending?.sid == reportedSID {
             promptReconciliationPending = nil; reconciliationChangedHandler?()
         }
@@ -77,7 +90,7 @@ extension DisplayController {
             lastSession = sessionInfo(current, active: false); lastSession["code"] = code
             session = nil; invalidateSpeechUpdates(expectedSID: current.id)
             if !speechReserved { arbitrator.release { $0 == .promptText || $0 == .captions } }
-            speechStateHandler?(current.protocolID, current.id, "closed", code, eventTicks)
+            speechStateHandler?(current.protocolID, current.id, "remoteIdle", code, eventTicks)
         }
     }
 
@@ -95,7 +108,7 @@ extension DisplayController {
             lastSession["recoveryAttribution"] = attribution; session = nil
             invalidateSpeechUpdates(expectedSID: current.id)
             if !speechReserved { arbitrator.release(exact: .promptText) }
-            speechStateHandler?(0x17, current.id, "closed", 4, eventTicks)
+            speechStateHandler?(0x17, current.id, "remoteIdle", 0, eventTicks)
         case "paused":
             guard recovery.wasListening else {
                 current.phase = "paused"; session = current; connectionRecovery = nil
@@ -260,14 +273,14 @@ extension DisplayController {
          "result": lastCaptionResult, "hostLanguageHotReload": true, "clearAt": clearAt?.timeIntervalSince1970 as Any? ?? NSNull()]
     }
 
-    func applyCaptionDisplay(scope: String) throws -> [String: Any] {
+    func applyCaptionDisplay(scope: String, clientOperationID: String? = nil) throws -> [String: Any] {
         try transport.ensureConnected()
         let id = scope == "temporary" ? session?.id ?? UUID().uuidString : UUID().uuidString
         var config = displayDraft
         config["is_display"] = scope == "temporary" && (displayDraft["is_display"] as? Bool ?? true)
         let started = Date(), opID = UUID(), gen = transport.currentConnectionGeneration, previousSession = session
         if scope == "temporary" {
-            session = Session(id: id, protocolID: 0x13, ready: false, startedAt: started, operationID: opID, writerGeneration: gen)
+            session = Session(id: id, protocolID: 0x13, ready: false, startedAt: started, operationID: opID, writerGeneration: gen, clientOperationID: clientOperationID)
         }
         displayRequest = (id, scope, started)
         do { try send(0x13, type: 7, body: ["sid": id, "force": false, "scope": scope, "config": config]) }

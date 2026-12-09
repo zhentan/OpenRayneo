@@ -16,7 +16,8 @@ final class NativeRecordingController {
     private var selectedUUID: String?
     private var activeUUID: String? {
         didSet {
-            if activeUUID == nil && oldValue != nil { arbitrator?.release(exact: .nativeRecording) }
+            if activeUUID != nil { arbitrator?.transitionIfMatching({ $0 != .nativeRecording }, to: .nativeRecording) }
+            else if oldValue != nil { arbitrator?.release(exact: .nativeRecording) }
         }
     }
     private var offlineItems: [[String: Any]] = []
@@ -84,7 +85,6 @@ final class NativeRecordingController {
             do { try send(type: 1, body: ["uuid": newUUID, "sid": newSID, "type": 1, "mode": mode, "action": 1]) }
             catch {
                 queue.sync { self.error = error.localizedDescription; captures[newUUID]?.entry.state = "failed"; activeUUID = nil }
-                arbitrator?.release(exact: .nativeRecording)
                 throw error
             }
         case "/v1/native-recording/stop":
