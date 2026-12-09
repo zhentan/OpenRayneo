@@ -24,7 +24,7 @@ use std::{
 const STRIP_ENV: &[&str] = &[
     "OPENRAYNEO_REMOTE_STATE", "OPENRAYNEO_HOOKS_STATE", "OPENRAYNEO_FALLBACK_URL", "OPENRAYNEO_FALLBACK_TOKEN",
     "OPENRAYNEO_AGY_CWD", "OPENRAYNEO_AGY_MODE", "OPENRAYNEO_AGY_MODEL", "OPENRAYNEO_AGY_CMD",
-    "OPENRAYNEO_SUPERVISOR_CMD", "OPENRAYNEO_VOICE_AGENT", "OPENRAYNEO_URL", "OPENRAYNEO_NOTIFY_MODE", "OPENRAYNEO_NOTIFY_DURATION_MS",
+    "OPENRAYNEO_SUPERVISOR_CMD", "OPENRAYNEO_VOICE_AGENT", "OPENRAYNEO_URL", "OPENRAYNEO_NOTIFY_MODE", "OPENRAYNEO_NOTIFY_DURATION_MS", "OPENRAYNEO_UI_TOKEN",
 ];
 
 const AGY_STUB_PY: &str = r#"import json, os, queue, subprocess, sys, threading, time
@@ -296,7 +296,7 @@ async fn launch_voice_driver(env: &TempEnv, h: &V3Harness, spec: DriverSpec<'_>)
     std::fs::write(&drv_py, VOICE_DRIVER_PY).expect("driver");
     std::fs::write(&plan_p, serde_json::to_string(&spec.plan).unwrap()).expect("plan");
     let mut argv: Vec<String> = vec!["--backend".into(), "agy-stream".into(), "--cwd".into(), env.ws.to_string_lossy().into_owned(),
-        "--agy-cmd".into(), "{stub_cmd}".into(), "--poll-interval-s".into(), "0.05".into(), "--no-preload".into()];
+        "--agy-cmd".into(), "{stub_cmd}".into(), "--poll-interval-s".into(), "0.05".into(), "--no-preload".into(), "--no-ui".into()];
     argv.extend(spec.extra_argv.iter().map(|s| (*s).to_string()));
     let mut cfg = json!({
         "glue": glue_dir().to_string_lossy(), "stub": stub_py.to_string_lossy(), "argv": argv,

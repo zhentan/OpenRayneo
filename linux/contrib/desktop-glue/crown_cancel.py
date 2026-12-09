@@ -435,7 +435,7 @@ def try_consume_crown_button_wake(agent, event: dict) -> tuple[bool, str | None]
 
 def handle_voice_exit(agent, event: dict) -> None:
     """Handle inbound ``0x0d type=8`` exit: cancel turn and arm Path A on ``Rewakeup abort``."""
-    event_wake, need_cancel = event.get("wakeID"), False
+    event_wake, need_cancel, cancel_ev = event.get("wakeID"), False, None
     with agent._lock:
         if agent._overlay_busy and event_wake in (None, agent._overlay_wake_id):
             agent._cancel_overlay_locked()
@@ -449,9 +449,9 @@ def handle_voice_exit(agent, event: dict) -> None:
             )
             if not crown_abort and agent.history_ttl_s <= 0.0:
                 agent._history.clear()
-            need_cancel = agent._cancel_locked()
+            need_cancel, cancel_ev = agent._cancel_locked_target()
     if need_cancel:
-        agent._cancel_responder_safe()
+        agent._cancel_responder_safe(cancel_event=cancel_ev)
 
 
 def _prepare_crown_button_reply(agent, wake_id: str, log_fn: Callable[[str], None]) -> bool:
@@ -488,7 +488,7 @@ def complete_crown_button_cancel(
     agent, wake_id: str, source_wake_id: str | None, log_fn: Callable[[str], None],
 ) -> bool:
     """Path A completion: unwind primary responder, ensure idle state, and post ``'Cancelled.'``."""
-    if not agent._cancel_primary_and_wait():
+    if not agent._cancel_primary_and_wait(expected_wake_id=source_wake_id):
         log_fn("crown cancel (button wake): primary turn still unwinding after timeout; skipping Cancelled.")
         return True
     agent._ensure_idle_state()
@@ -511,7 +511,7 @@ def sync_voice_snapshot(agent, snapshot: dict) -> None:
     if not isinstance(snapshot, dict):
         return
     active, snap_wake, now = bool(snapshot.get("active")), snapshot.get("wakeID"), agent._monotonic()
-    need_cancel, check_captions = False, False
+    need_cancel, cancel_ev, check_captions = False, None, False
     with agent._lock:
         detached = agent._reply_suppressed is not None and agent._reply_suppressed.is_set()
         if agent._crown_cancel.observe_snapshot(
@@ -521,7 +521,7 @@ def sync_voice_snapshot(agent, snapshot: dict) -> None:
         ):
             if agent._crown_cancel_event is not None:
                 agent._crown_cancel_event.set()
-            need_cancel = agent._cancel_locked()
+            need_cancel, cancel_ev = agent._cancel_locked_target()
         elif not active:
             agent._cancel_overlay_locked()
             if not detached:
@@ -534,7 +534,7 @@ def sync_voice_snapshot(agent, snapshot: dict) -> None:
                         agent._crown_cancel_event.clear()
                     if agent.history_ttl_s <= 0.0:
                         agent._history.clear()
-                    need_cancel = agent._cancel_locked()
+                    need_cancel, cancel_ev = agent._cancel_locked_target()
         else:
             if agent._overlay_busy and agent._overlay_wake_id is not None and snap_wake != agent._overlay_wake_id:
                 agent._cancel_overlay_locked()
@@ -542,7 +542,7 @@ def sync_voice_snapshot(agent, snapshot: dict) -> None:
                 if not (detached or (agent._overlay_busy and snap_wake == agent._overlay_wake_id)):
                     if agent._crown_cancel_event is not None:
                         agent._crown_cancel_event.clear()
-                    need_cancel = agent._cancel_locked()
+                    need_cancel, cancel_ev = agent._cancel_locked_target()
     if check_captions:
         if agent._captions_active():
             with agent._lock:
@@ -556,6 +556,6 @@ def sync_voice_snapshot(agent, snapshot: dict) -> None:
                         agent._crown_cancel_event.clear()
                     if agent.history_ttl_s <= 0.0:
                         agent._history.clear()
-                need_cancel = agent._cancel_locked()
+                need_cancel, cancel_ev = agent._cancel_locked_target()
     if need_cancel:
-        agent._cancel_responder_safe()
+        agent._cancel_responder_safe(cancel_event=cancel_ev)

@@ -83,7 +83,7 @@ class CrownCancelTests(unittest.TestCase):
                     def _run(argv=extra, st=stop, rd=ready, box=rc_box):
                         with mock.patch.dict(os.environ, env, clear=True):
                             box.append(va.run_voice_agent_cli(
-                                ["--base-url", bridge.url, "--no-preload", "--poll-interval-s", "0.02", *argv],
+                                ["--base-url", bridge.url, "--no-preload", "--no-ui", "--poll-interval-s", "0.02", *argv],
                                 recorder_factory=lambda: (lambda _s: _PCM),
                                 transcriber_factory=lambda: (lambda _p: ""),
                                 stop_event=st, on_ready=rd.set,

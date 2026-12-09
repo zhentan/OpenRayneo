@@ -24,7 +24,7 @@ import voice_remote_helpers as vrh  # noqa: E402
 _STRIP_ENV = (
     "OPENRAYNEO_REMOTE_STATE", "OPENRAYNEO_HOOKS_STATE", "OPENRAYNEO_AGY_CWD",
     "OPENRAYNEO_AGY_MODE", "OPENRAYNEO_AGY_MODEL", "OPENRAYNEO_AGY_CMD",
-    "OPENRAYNEO_FALLBACK_URL", "OPENRAYNEO_FALLBACK_TOKEN", "OPENRAYNEO_PRIMARY_URL",
+    "OPENRAYNEO_FALLBACK_URL", "OPENRAYNEO_FALLBACK_TOKEN", "OPENRAYNEO_PRIMARY_URL", "OPENRAYNEO_UI_TOKEN",
 )
 _PCM = b"\x10\x00" * 1600
 _STUB_SCRIPT = r"""
@@ -143,10 +143,11 @@ class VoiceRemoteHelpersAndSystemdTests(unittest.TestCase):
                 _, _, cwd_env, _ = vrh.validate_voice_args(p_env, a_env)
             self.assertEqual((a_env.mode, a_env.agy_model, a_env.agy_cmd, cwd_env), ("plan", "m-env", "agy-env", str(b)))
 
-    def test_systemd_unit_lists_all_10_modules_and_preserves_portability(self):
+    def test_systemd_unit_lists_all_12_modules_html_and_preserves_portability(self):
         unit = (LINUX_DIR / "systemd" / "openrayneo-voice-agent.service").read_text(encoding="utf-8")
         for tok in (
-            "{dictate_backends,stt_backends,turn_detector,rayneo_dictate,voice_agent_responder,agy_session,remote_state,crown_cancel,voice_remote_helpers,rayneo_voice_agent}.py",
+            "{dictate_backends,stt_backends,turn_detector,rayneo_dictate,voice_agent_responder,agy_session,remote_state,crown_cancel,voice_remote_helpers,remote_chat_hub,remote_ui_server,rayneo_voice_agent}.py",
+            "linux/contrib/desktop-glue/remote_ui.html",
             "WorkingDirectory=%h", "Environment=OPENRAYNEO_AGY_CWD=%h",
             "--preset agy --backend agy-stream --mode accept-edits",
             "%h/", "%h/.cargo/bin", "/home/linuxbrew/.linuxbrew/bin", "rayneo_voice_agent.py",
@@ -212,7 +213,7 @@ class ProductionCliMatrixAndIsolationTests(unittest.TestCase):
             state_path = Path(env1["XDG_RUNTIME_DIR"]) / rs.DEFAULT_STATE_FILENAME
 
             t_agy, stop_agy, rc_agy = self._run_cli_bg([
-                "--base-url", b_agy.url, "--no-preload", "--poll-interval-s", "0.02",
+                "--base-url", b_agy.url, "--no-preload", "--no-ui", "--poll-interval-s", "0.02",
                 "--agy-cmd", stub_cmd, "--cwd", str(cli_ws), "--mode", "plan",
                 "--project", "custom-proj", "--agy-model", "custom-llm",
             ], env=env1, transcripts=["hello cli"])
@@ -246,7 +247,7 @@ class ProductionCliMatrixAndIsolationTests(unittest.TestCase):
             b2 = _make_voice_bridge("w-env"); self.bridges.append(b2)
             env2 = _isolated_env(root, {"OPENRAYNEO_AGY_CWD": str(env_ws), "AGY_STUB_PLAN": str(plan2_p), "AGY_STUB_LOG": str(log2_p)})
             state2 = Path(env2["XDG_RUNTIME_DIR"]) / rs.DEFAULT_STATE_FILENAME
-            t2, stop2, rc2 = self._run_cli_bg(["--base-url", b2.url, "--no-preload", "--poll-interval-s", "0.02", "--agy-cmd", stub2], env=env2, transcripts=["go"])
+            t2, stop2, rc2 = self._run_cli_bg(["--base-url", b2.url, "--no-preload", "--no-ui", "--poll-interval-s", "0.02", "--agy-cmd", stub2], env=env2, transcripts=["go"])
             self.assertEqual(rs.read_remote_state(state2).cwd, str(env_ws))
             w2 = event(2, "wake", "w-env", rc=1)
             b2.routes[("GET", "/v1/assistant/native")] = (200, native(2, [w2], active=True, wake_id="w-env", rc=1), 0)
@@ -263,7 +264,7 @@ class ProductionCliMatrixAndIsolationTests(unittest.TestCase):
                     (["--backend", "oneshot"], va.AgentResponder, 45.0, False, False),
                     (["--preset", "claude"], va.AgentResponder, 45.0, False, False),
                 ):
-                    tc, sc, rc = self._run_cli_bg(["--base-url", b_one.url, "--no-preload", "--poll-interval-s", "0.02", *extra], env=env2)
+                    tc, sc, rc = self._run_cli_bg(["--base-url", b_one.url, "--no-preload", "--no-ui", "--poll-interval-s", "0.02", *extra], env=env2)
                     sc.set(); tc.join(3.0); self.assertEqual(rc, [0])
                     ag = captured[-1]
                     self.assertIsInstance(ag.responder, exp_cls)
