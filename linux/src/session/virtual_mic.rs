@@ -104,8 +104,13 @@ impl Drop for VmStartGuard {
 }
 
 fn validate_sid(raw: &str) -> Result<String, BridgeError> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(BridgeError::bad_request(
+            "sid must be a non-empty string without control characters (max 128 chars)",
+        ));
+    }
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if trimmed.is_empty() || trimmed.len() > 128 {
         return Err(BridgeError::bad_request(
             "sid must be a non-empty string without control characters (max 128 chars)",
         ));
@@ -536,7 +541,7 @@ impl SessionCoordinator {
                 let mut status = 200;
                 if let Some(err) = alert_err.filter(|e| e.status == 504) {
                     status = 504;
-                    if body["error"].is_null() { body["error"] = serde_json::json!(err.message); }
+                    body["error"] = serde_json::json!(err.message);
                 }
                 return Ok((status, body));
             }

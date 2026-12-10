@@ -171,6 +171,7 @@ impl Inner {
         &self, origin: &StartOrigin, snap: &ConsumerSnapshot, now: Instant,
     ) -> bool {
         if self.shutting_down
+            || self.handoff_depth > 0
             || !self.coord_ready
             || self.peer_state != PeerState::Reconciled
             || !(self.mic_config.preempt_captions || self.peer_captions == PeerCaptionsState::Inactive)
@@ -212,7 +213,7 @@ impl Inner {
     pub(super) fn is_preempt_eligible(
         &self, origin: &StartOrigin, snap: &ConsumerSnapshot, now: Instant,
     ) -> bool {
-        if self.shutting_down || !self.coord_ready { return false; }
+        if self.shutting_down || self.handoff_depth > 0 || !self.coord_ready { return false; }
         match origin {
             StartOrigin::Manual => self.replacement_token.is_none(),
             StartOrigin::ManualReplacement { token } => {

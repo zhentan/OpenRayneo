@@ -405,7 +405,10 @@ class EndpointFlagTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf):
             rc = turn_detector.main(["--live-test", "--endpoint-mode", "timer", "--open-glasses-mic", "--no-whisper", "--once"])
         self.assertEqual(rc, 1)
-        self.assertEqual(calls, [("start", 120, "sid-turn"), ("stop", "sid-turn")])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][:2], ("start", 120))
+        self.assertTrue(isinstance(calls[0][2], str) and calls[0][2])
+        self.assertEqual(calls[1], ("stop", calls[0][2]))
         self.assertIn("failed to stop glasses virtual mic", err_buf.getvalue())
 
     def test_voice_agent_smart_turn_defaults_env_override_and_preload_fallback(self):

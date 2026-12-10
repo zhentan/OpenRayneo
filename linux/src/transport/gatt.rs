@@ -202,11 +202,13 @@ pub(crate) async fn locate_device(
             }
             Err(BridgeError::service_unavailable("BLE scan ended"))
         };
-        tokio::time::timeout(Duration::from_secs(8), scan).await.map_err(|_| {
-            BridgeError::service_unavailable(
-                "No RayNeo iO BLE peripheral found. Check glasses are unfolded and disconnected from phone.",
-            )
-        })?
+        tokio::time::timeout(Duration::from_secs(8), scan)
+            .await
+            .unwrap_or_else(|_| {
+                Err(BridgeError::service_unavailable(
+                    "No RayNeo iO BLE peripheral found. Check glasses are unfolded and disconnected from phone.",
+                ))
+            })
     };
     wait_discovery_stopped(adapter).await;
     found

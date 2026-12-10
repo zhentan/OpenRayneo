@@ -12,7 +12,7 @@
 //! The producer can never pop from an `rtrb` ring, so "drop oldest" and "clear" are expressed as
 //! an absolute `floor` sample index published through atomics; the consumer discards everything
 //! below it in O(1). When the consumer stalls long enough for the raw ring to fill, the producer
-//! publishes its rolling 250 ms window through a wait-free triple buffer instead; the consumer
+//! publishes its rolling 1,000 ms window through a wait-free triple buffer instead; the consumer
 //! adopts it, drops the superseded raw backlog, and resumes from the raw ring where the window
 //! ends. The RT side never locks or allocates.
 
@@ -148,7 +148,7 @@ pub fn audio_ring_pair() -> (AudioRingProducer, AudioRingConsumer) {
 
 impl AudioRingProducer {
     /// Queue mono samples, keeping at most `RING_MAX_SAMPLES` of the newest audio.
-    /// Returns the number of samples accepted (always the newest `min(len, 12_000)`).
+    /// Returns the number of samples accepted (always the newest `min(len, 48_000)`).
     pub fn push(&mut self, samples: &[f32]) -> usize {
         let n = samples.len();
         if n == 0 {
@@ -170,7 +170,7 @@ impl AudioRingProducer {
                 .expect("slots checked above");
             self.pushed += kept as u64;
         } else {
-            // Consumer stalled (node idle): hand over the newest 250 ms wait-free instead.
+            // Consumer stalled (node idle): hand over the newest 1,000 ms wait-free instead.
             self.publish_window();
         }
         self.shared.written.store(self.written, Ordering::Release);
@@ -209,7 +209,7 @@ impl AudioRingProducer {
         });
     }
 
-    /// Discard everything queued so far and require a fresh 40 ms prime (lock-free).
+    /// Discard everything queued so far and require a fresh 120 ms prime (lock-free).
     pub fn clear(&self) {
         self.shared.floor.fetch_max(self.written, Ordering::AcqRel);
         self.shared.generation.fetch_add(1, Ordering::AcqRel);

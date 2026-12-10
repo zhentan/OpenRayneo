@@ -24,7 +24,7 @@ use crate::types::{
 };
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
@@ -83,6 +83,7 @@ struct Inner {
     active: Mutex<Option<ActiveLink>>,
     supervisor: Mutex<RecoverySupervisor>,
     shutdown_state: Mutex<ShutdownState>,
+    handoff_epoch: AtomicU64,
     pending_retirements: Mutex<Vec<watch::Receiver<bool>>>,
     cancel: Notify,
     connect_lock: tokio::sync::Mutex<()>,
@@ -109,17 +110,39 @@ impl Inner {
         diag.last_error = Some(err.message.clone());
     }
 
-    /// Atomically checks `!shutting_down` and registers a fresh kick cancel flag
-    /// under `shutdown_state` BEFORE spawning a blocking LE kick.
+    /// Atomically checks `!shutting_down` (and optional `expected_epoch`) and registers a fresh
+    /// kick cancel flag under `shutdown_state` BEFORE spawning a blocking LE kick.
+    #[cfg(test)]
     fn register_kick_cancel(&self) -> Result<Arc<AtomicBool>, BridgeError> {
+        self.register_kick_cancel_for_epoch(None)
+    }
+
+    fn register_kick_cancel_for_epoch(&self, expected_epoch: Option<u64>) -> Result<Arc<AtomicBool>, BridgeError> {
         let mut st = self.shutdown_state.lock().unwrap();
         if st.shutting_down {
             return Err(BridgeError::service_unavailable("daemon is shutting down"));
+        }
+        if expected_epoch.is_some_and(|e| self.handoff_epoch.load(Ordering::SeqCst) != e) {
+            return Err(BridgeError::service_unavailable("Disconnected for handoff"));
         }
         st.active_kick_cancels.retain(|c| Arc::strong_count(c) > 1);
         let flag = Arc::new(AtomicBool::new(false));
         st.active_kick_cancels.push(flag.clone());
         Ok(flag)
+    }
+
+    fn cancel_active_kicks(&self) {
+        let mut st = self.shutdown_state.lock().unwrap();
+        st.active_kick_cancels.retain(|c| Arc::strong_count(c) > 1);
+        for cancel in &st.active_kick_cancels {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn is_connect_aborted(&self, mode: ConnectMode, start_epoch: u64) -> bool {
+        self.is_shutting_down()
+            || self.handoff_epoch.load(Ordering::SeqCst) != start_epoch
+            || (mode == ConnectMode::Recovery && self.is_suspended())
     }
 
     /// Closes connect/pairing admission, cancels active LE kicks, and suspends recovery
@@ -220,32 +243,56 @@ impl Inner {
 
     /// Installs an authenticated link (marks ready, emits `LinkReady { generation, handshake }`,
     /// spawns decoupled reader & FIFO outbound writer). Rejects if recovery was suspended.
+    #[cfg(test)]
     async fn install(
         self: &Arc<Self>,
         est: Established,
         mode: ConnectMode,
         caller_deadline: tokio::time::Instant,
     ) -> Result<TransportDiagnostics, BridgeError> {
+        self.install_epoch(est, mode, None, caller_deadline).await
+    }
+
+    async fn install_epoch(
+        self: &Arc<Self>,
+        est: Established,
+        mode: ConnectMode,
+        expected_epoch: Option<u64>,
+        caller_deadline: tokio::time::Instant,
+    ) -> Result<TransportDiagnostics, BridgeError> {
         let (link, probe) = (est.link.clone(), est.probe.clone());
-        if let Some(diag) = self.try_install(est, mode) {
+        if let Some(diag) = self.try_install_epoch(est, mode, expected_epoch) {
             return Ok(diag);
         }
         let _ = self.retire_provisional_bounded(link, probe, caller_deadline).await;
         self.set_phase("recoverySuspended");
-        tracing::info!("recovery suspended mid-attempt; reconnected link released");
+        tracing::info!("connect aborted before link installation; provisional link released");
         Err(BridgeError::service_unavailable("Recovery suspended before the reconnected link was installed"))
     }
 
     /// Lock order: supervisor → active → diag. Holding the supervisor makes
-    /// the suspension check, link install, and `on_connected` atomic w.r.t.
-    /// `suspend_recovery()`.
+    /// the suspension/handoff check, link install, and `on_connected` atomic w.r.t.
+    /// `suspend_recovery()` and `handoff_disconnect()`.
+    #[cfg(test)]
     fn try_install(
         self: &Arc<Self>,
         est: Established,
         mode: ConnectMode,
     ) -> Option<TransportDiagnostics> {
+        self.try_install_epoch(est, mode, None)
+    }
+
+    fn try_install_epoch(
+        self: &Arc<Self>,
+        est: Established,
+        mode: ConnectMode,
+        expected_epoch: Option<u64>,
+    ) -> Option<TransportDiagnostics> {
         let mut supervisor = self.supervisor.lock().unwrap();
-        if self.is_shutting_down() || (mode == ConnectMode::Recovery && supervisor.is_suspended()) {
+        if self.is_shutting_down()
+            || expected_epoch.is_some_and(|e| self.handoff_epoch.load(Ordering::SeqCst) != e)
+            || (mode == ConnectMode::Recovery && supervisor.is_suspended())
+        {
             return None;
         }
         let mut active = self.active.lock().unwrap();
@@ -367,7 +414,16 @@ impl Inner {
         self: Arc<Self>,
         mode: ConnectMode,
     ) -> BoxFuture<'static, Result<TransportDiagnostics, BridgeError>> {
+        self.connect_link_epoch(mode, None)
+    }
+
+    fn connect_link_epoch(
+        self: Arc<Self>,
+        mode: ConnectMode,
+        start_epoch: Option<u64>,
+    ) -> BoxFuture<'static, Result<TransportDiagnostics, BridgeError>> {
         Box::pin(async move {
+            let my_epoch = start_epoch.unwrap_or_else(|| self.handoff_epoch.load(Ordering::SeqCst));
             let caller_deadline = tokio::time::Instant::now() + self.retirement_wait_timeout;
             let pairing = mode == ConnectMode::Pairing;
             let _guard = tokio::time::timeout_at(caller_deadline, self.connect_lock.lock())
@@ -376,13 +432,24 @@ impl Inner {
             if self.is_shutting_down() {
                 return Err(BridgeError::service_unavailable("daemon is shutting down"));
             }
+            if self.handoff_epoch.load(Ordering::SeqCst) != my_epoch {
+                return Err(BridgeError::service_unavailable("Disconnected for handoff"));
+            }
             if mode == ConnectMode::Recovery && self.is_suspended() {
                 return Err(BridgeError::service_unavailable("Recovery suspended"));
             }
             if !pairing {
                 let live = self.active.lock().unwrap().as_ref().map(|a| (a.generation, a.sink.is_poisoned()));
                 match live {
-                    Some((_, false)) => return Ok(self.snapshot()),
+                    Some((_, false)) => {
+                        let mut sup = self.supervisor.lock().unwrap();
+                        if self.handoff_epoch.load(Ordering::SeqCst) != my_epoch {
+                            return Err(BridgeError::service_unavailable("Disconnected for handoff"));
+                        }
+                        sup.on_connected();
+                        drop(sup);
+                        return Ok(self.snapshot());
+                    }
                     Some((gen, true)) => { let _ = self.retire_active_link(Some(gen), "BLE link poisoned", false); }
                     None => {}
                 }
@@ -396,9 +463,9 @@ impl Inner {
             let session = self.session.get_or_try_init(|| async {
                 bluer::Session::new().await.map_err(bt_err("BlueZ D-Bus session"))
             });
-            let is_aborted = || self.is_shutting_down() || (mode == ConnectMode::Recovery && self.is_suspended());
+            let is_aborted = || self.is_connect_aborted(mode, my_epoch);
             let abort = Some((&self.cancel, &is_aborted as &(dyn Fn() -> bool + Sync)));
-            let register_kick = || self.register_kick_cancel();
+            let register_kick = || self.register_kick_cancel_for_epoch(Some(my_epoch));
             let retire_provisional = |r: DeviceRetirement| self.spawn_retirement(r);
             let attempt = async {
                 gatt::establish(session.await?, &self.config, pair_value, &phase, abort, &register_kick, &retire_provisional, caller_deadline).await
@@ -406,15 +473,18 @@ impl Inner {
             let established = match attempt.await {
                 Ok(established) => established,
                 Err(err) => {
-                    if mode == ConnectMode::Recovery && self.is_suspended() { self.set_phase("recoverySuspended"); }
-                    else { self.record_error(&err); }
+                    if self.is_suspended() && (mode == ConnectMode::Recovery || self.handoff_epoch.load(Ordering::SeqCst) != my_epoch) {
+                        self.set_phase("recoverySuspended");
+                    } else {
+                        self.record_error(&err);
+                    }
                     return Err(err);
                 }
             };
             if pairing {
                 return self.finish_pairing_handoff(established, caller_deadline).await;
             }
-            if self.is_shutting_down() || (mode == ConnectMode::Recovery && self.is_suspended()) {
+            if self.is_connect_aborted(mode, my_epoch) {
                 let _ = self.retire_provisional_bounded(established.link, established.probe, caller_deadline).await;
                 self.set_phase("recoverySuspended");
                 return Err(BridgeError::service_unavailable("Recovery suspended before foreground sync"));
@@ -429,7 +499,7 @@ impl Inner {
                 self.record_error(&out);
                 return Err(out);
             }
-            self.install(established, mode, caller_deadline).await
+            self.install_epoch(established, mode, Some(my_epoch), caller_deadline).await
         })
     }
 }
@@ -458,6 +528,7 @@ impl BleTransport {
                 diag: Mutex::new(TransportDiagnostics::default()), active: Mutex::new(None),
                 supervisor: Mutex::new(RecoverySupervisor::default()),
                 shutdown_state: Mutex::new(ShutdownState::default()),
+                handoff_epoch: AtomicU64::new(0),
                 pending_retirements: Mutex::new(Vec::new()), cancel: Notify::new(),
                 connect_lock: tokio::sync::Mutex::new(()), session: tokio::sync::OnceCell::new(),
                 recovery_attempt,
@@ -469,11 +540,13 @@ impl BleTransport {
 #[async_trait]
 impl GlassesTransport for BleTransport {
     async fn connect(&self) -> Result<TransportDiagnostics, BridgeError> {
-        self.inner.supervisor.lock().unwrap().resume_explicit();
+        let start_epoch = {
+            let mut sup = self.inner.supervisor.lock().unwrap();
+            sup.resume_explicit();
+            self.inner.handoff_epoch.load(Ordering::SeqCst)
+        };
         self.inner.cancel.notify_waiters();
-        let diag = self.inner.clone().connect_link(ConnectMode::Explicit).await?;
-        self.inner.supervisor.lock().unwrap().on_connected();
-        Ok(diag)
+        self.inner.clone().connect_link_epoch(ConnectMode::Explicit, Some(start_epoch)).await
     }
 
     async fn prepare_pairing(&self) -> Result<TransportDiagnostics, BridgeError> {
@@ -531,17 +604,27 @@ impl GlassesTransport for BleTransport {
     async fn finish_shutdown(&self, deadline: tokio::time::Instant) { self.inner.finish_shutdown(deadline).await; }
     async fn suspend_recovery(&self) { self.inner.supervisor.lock().unwrap().suspend(); self.inner.cancel.notify_waiters(); }
     async fn handoff_disconnect(&self) {
-        self.inner.supervisor.lock().unwrap().suspend();
+        let deadline = tokio::time::Instant::now() + self.inner.retirement_wait_timeout;
+        {
+            let mut sup = self.inner.supervisor.lock().unwrap();
+            sup.suspend();
+            self.inner.handoff_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.cancel_active_kicks();
         self.inner.cancel.notify_waiters();
-        let retired = self.inner.retire_active_link(None, "Disconnected for handoff", false);
-        if retired.is_none() {
+        let retired1 = self.inner.retire_active_link(None, "Disconnected for handoff", false);
+        let retired2 = match tokio::time::timeout_at(deadline, self.inner.connect_lock.lock()).await {
+            Ok(_guard) => self.inner.retire_active_link(None, "Disconnected for handoff", false),
+            Err(_) => None,
+        };
+        let _ = self.inner.drain_retirements(deadline).await;
+        if retired1.is_none() && retired2.is_none() {
+            let active = self.inner.active.lock().unwrap();
             let mut diag = self.inner.diag.lock().unwrap();
-            if !diag.data_channel_ready {
+            if active.is_none() && !diag.data_channel_ready {
                 diag.ble.phase = "recoverySuspended".into();
             }
         }
-        let deadline = tokio::time::Instant::now() + self.inner.retirement_wait_timeout;
-        let _ = self.inner.drain_retirements(deadline).await;
     }
     fn diagnostics(&self) -> TransportDiagnostics { self.inner.snapshot() }
 }

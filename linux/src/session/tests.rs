@@ -467,7 +467,11 @@ async fn crown_click_sequence_tracks_live_key_press_without_dismissing_native() 
 
 #[tokio::test]
 async fn handoff_stops_active_session_before_releasing_ble_link() {
+    use crate::types::DemandMode;
+
     let (c, t, a) = harness(1000);
+    a.set_consumers(1);
+    c.set_mic_mode(MicModePatch { demand_mode: Some(DemandMode::On), ..Default::default() }).await;
     let sid = start_vm(&c, &t).await;
     assert_eq!(a.mode(), Some(crate::types::AudioMode::Dual48k));
     t.clear();
@@ -476,9 +480,22 @@ async fn handoff_stops_active_session_before_releasing_ble_link() {
     assert!(!diag.data_channel_ready && diag.recovery_suspended);
     assert_eq!(t.handoffs.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!((c.state(), a.mode()), (SessionState::Idle, None));
+    assert_eq!(c.mic_mode_status()["demandMode"], "on", "handoff must preserve demandMode=on");
+    assert!(c.lock().suppressed_at.is_none(), "handoff must not arm DemandAuto suppression");
     assert!(
         t.frames().iter().any(|m| m.protocol_id == PR && m.message_type == Some(3)
             && m.json.as_ref().is_some_and(|j| j["sid"] == json!(sid))),
         "handoff must send 0x17 exit before disconnecting BLE"
     );
+
+    // Reconnect + NativeWakeReady -> handoff synchronously clears native wake before returning.
+    t.bump_generation();
+    c.handle_inbound(InboundEvent::LinkReady { generation: 2, handshake: vec![] });
+    c.handle_inbound(crate::http::test_support::inbound_gen(
+        2, NA, 1, Some(json!({"rc": 1, "mode": 1})), None,
+    ));
+    assert_eq!(c.native_snapshot()["active"], json!(true));
+    let diag2 = c.handoff().await;
+    assert!(!diag2.data_channel_ready);
+    assert_eq!((c.state(), c.native_snapshot()["active"].clone()), (SessionState::Idle, json!(false)));
 }

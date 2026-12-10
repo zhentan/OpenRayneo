@@ -314,7 +314,7 @@ WAV 是单个持续追加的 48 kHz、16-bit 双声道文件，默认在 `~/Musi
   - `/v1/asr/stop` <-> `/v1/recording/stop`：互为别名，仅停止 ASR / WAV 录音会话（macOS 上遇到虚拟麦克风或助手收音返回 `409`）。
   - `/v1/virtual-mic/stop`：仅停止虚拟麦克风会话（macOS 上遇到 ASR/WAV 或助手收音返回 `409`；Linux 上无目标空闲调用返回 `200` 并保留进行中的 `0x0d` 原生单路收音）。
   - `/v1/assistant-audio/stop`：仅停止 `/v1/assistant-audio/start` 启动的助手收音会话。
-  - `/v1/prompts/stop`：停止共享提示音频会话（虚拟麦克风或助手收音）或纯文字提示会话（纯文字提示返回 `202`；macOS 上遇到不匹配或 ASR/WAV 返回 `409`）。
+  - `/v1/prompts/stop`：停止共享提示音频会话（虚拟麦克风或助手收音）或纯文字提示会话（macOS 纯文字提示返回 `202`，Linux 返回 `200`；macOS 上遇到不匹配或 ASR/WAV 返回 `409`）。
   - 显式停止携带 `sid` 时（macOS 与 Linux 均支持）必须为非空字符串且不含控制字符（否则 `400`），不匹配当前会话返回 `409` 且不误停其他客户端会话；省略 `sid` 时保留旧版兼容行为。转送不保存 WAV、不执行 ASR、不修改系统默认输入/输出，与 `/v1/prompts/text` 共用实时提示页；短暂无音频或输出重配会保留页面（`audioState` 为 `waiting`/`recovering`），macOS 可用 `POST /v1/virtual-mic/recover` 在同一 SID 内重试输出并重置解码器；独立字幕、提词器与 ASR/录音仍互斥。声道归属取决于会话格式和 decoder 输出，单声道来源不能仅靠复制成双路就获得两种身份。
 
 ## 全天智记诊断（仅按要求使用）

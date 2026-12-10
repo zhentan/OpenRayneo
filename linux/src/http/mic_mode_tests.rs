@@ -418,6 +418,8 @@ async fn sid_scoped_virtual_mic_and_prompts_stop_and_device_handoff() {
         assert_eq!(post_raw_body(addr, path, br#"{"sid":""}"#).await.0, 400);
         assert_eq!(post_raw_body(addr, path, br#"{"sid":"   "}"#).await.0, 400);
         assert_eq!(post_raw_body(addr, path, br#"{"sid":"bad\nid"}"#).await.0, 400);
+        assert_eq!(post_raw_body(addr, path, br#"{"sid":"sid-1\n"}"#).await.0, 400);
+        assert_eq!(post_raw_body(addr, path, br#"{"sid":"\tsid-1"}"#).await.0, 400);
         assert_eq!(post_raw_body(addr, path, br#"{"sid":123}"#).await.0, 400);
     }
     assert_eq!(post_raw_body(addr, "/v1/virtual-mic/stop", br#"{"sid":"idle-sid"}"#).await.0, 409);

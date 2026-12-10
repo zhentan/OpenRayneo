@@ -332,16 +332,45 @@ impl SessionCoordinator {
 
     /// Gracefully stops any active session, suspends background recovery, and drops
     /// the active BLE link so another host (e.g. macOS) can connect immediately.
+    ///
+    /// Preserves `demandMode` and `DemandAuto` suppression state across reconnects.
     pub async fn handoff(&self) -> TransportDiagnostics {
+        struct HandoffGuard<'a>(&'a SessionCoordinator);
+        impl Drop for HandoffGuard<'_> {
+            fn drop(&mut self) {
+                let mut inner = self.0.lock();
+                inner.handoff_depth = inner.handoff_depth.saturating_sub(1);
+            }
+        }
+        {
+            let mut inner = self.lock();
+            inner.handoff_depth = inner.handoff_depth.saturating_add(1);
+            if inner.replacement_token.is_some() {
+                inner.replacement_cancelled = true;
+            }
+        }
+        let _guard = HandoffGuard(self);
         self.transport.suspend_recovery().await;
         let _ = tokio::time::timeout(self.stop_admission_timeout, async {
-            let _ = self.stop_prompts_http(None).await;
-            let _ = self.stop_native(None).await;
+            self.stop_virtual_mic_with_reason(StopReason::Shutdown).await;
+            let _ = self.stop_prompt_alert().await;
             self.stop_captions_any().await;
+            let _ = self.stop_native(None).await;
         })
         .await;
         self.transport.handoff_disconnect().await;
-        self.transport.diagnostics()
+        let diag = self.transport.diagnostics();
+        if !diag.data_channel_ready {
+            let sync_gen = {
+                let inner = self.lock();
+                (inner.coord_ready || inner.state != SessionState::Idle || inner.native.active)
+                    .then_some(inner.coord_generation)
+            };
+            if let Some(gen) = sync_gen {
+                self.connection_lost(gen, "Disconnected for handoff");
+            }
+        }
+        diag
     }
 
     /// `0x15` HUD notification; allowed in every connected state (non-exclusive).
