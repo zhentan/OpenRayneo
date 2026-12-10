@@ -143,11 +143,11 @@ class VoiceRemoteHelpersAndSystemdTests(unittest.TestCase):
                 _, _, cwd_env, _ = vrh.validate_voice_args(p_env, a_env)
             self.assertEqual((a_env.mode, a_env.agy_model, a_env.agy_cmd, cwd_env), ("plan", "m-env", "agy-env", str(b)))
 
-    def test_systemd_unit_lists_all_12_modules_html_and_preserves_portability(self):
+    def test_systemd_unit_lists_all_13_modules_assets_and_preserves_portability(self):
         unit = (LINUX_DIR / "systemd" / "openrayneo-voice-agent.service").read_text(encoding="utf-8")
         for tok in (
-            "{dictate_backends,stt_backends,turn_detector,rayneo_dictate,voice_agent_responder,agy_session,remote_state,crown_cancel,voice_remote_helpers,remote_chat_hub,remote_ui_server,rayneo_voice_agent}.py",
-            "linux/contrib/desktop-glue/remote_ui.html",
+            "{dictate_backends,stt_backends,turn_detector,rayneo_dictate,voice_agent_responder,agy_session,agy_meta,remote_state,crown_cancel,voice_remote_helpers,remote_chat_hub,remote_ui_server,rayneo_voice_agent}.py",
+            "linux/contrib/desktop-glue/remote_ui.{html,css,js}",
             "WorkingDirectory=%h", "Environment=OPENRAYNEO_AGY_CWD=%h",
             "--preset agy --backend agy-stream --mode accept-edits",
             "%h/", "%h/.cargo/bin", "/home/linuxbrew/.linuxbrew/bin", "rayneo_voice_agent.py",

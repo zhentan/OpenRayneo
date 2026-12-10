@@ -2,535 +2,139 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>OpenRayneo Companion</title>
-  <style nonce="__CSP_NONCE__">
-    :root {
-      --bg: #f6f7f9; --surf: #ffffff; --alt: #eef1f6; --fg: #14171f; --muted: #5a6475; --line: #d7dde8;
-      --acc: #2563eb; --acc-fg: #ffffff; --voice-bg: #ede9fe; --voice-fg: #5b21b6; --txt-bg: #e0f2fe; --txt-fg: #0369a1;
-      --ok: #15803d; --warn: #b45309; --err: #b91c1c; --err-fg: #ffffff; --err-bg: #fef2f2; --sb-thumb: #64748b; --sb-track: #e2e8f0;
-      color-scheme: light dark;
-      accent-color: var(--acc);
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    }
-    @media (prefers-color-scheme: dark) {
-      :root {
-        --bg: #0f1115; --surf: #161922; --alt: #1e2330; --fg: #edf0f7; --muted: #98a2b3; --line: #2c3344;
-        --acc: #60a5fa; --acc-fg: #091326; --voice-bg: #2b2147; --voice-fg: #c4b5fd; --txt-bg: #162e42; --txt-fg: #7dd3fc;
-        --ok: #4ade80; --warn: #fbbf24; --err: #f87171; --err-fg: #1f0507; --err-bg: #33171a; --sb-thumb: #8896ab; --sb-track: #1a1f2c;
-      }
-    }
-    @supports (color: light-dark(white, black)) {
-      :root {
-        --bg: light-dark(#f6f7f9, #0f1115); --surf: light-dark(#ffffff, #161922); --alt: light-dark(#eef1f6, #1e2330);
-        --fg: light-dark(#14171f, #edf0f7); --muted: light-dark(#5a6475, #98a2b3); --line: light-dark(#d7dde8, #2c3344);
-        --acc: light-dark(#2563eb, #60a5fa); --acc-fg: light-dark(#ffffff, #091326);
-        --voice-bg: light-dark(#ede9fe, #2b2147); --voice-fg: light-dark(#5b21b6, #c4b5fd);
-        --txt-bg: light-dark(#e0f2fe, #162e42); --txt-fg: light-dark(#0369a1, #7dd3fc);
-        --ok: light-dark(#15803d, #4ade80); --warn: light-dark(#b45309, #fbbf24);
-        --err: light-dark(#b91c1c, #f87171); --err-fg: light-dark(#ffffff, #1f0507); --err-bg: light-dark(#fef2f2, #33171a);
-        --sb-thumb: light-dark(#64748b, #8896ab); --sb-track: light-dark(#e2e8f0, #1a1f2c);
-      }
-    }
-    * { box-sizing: border-box; }
-    html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--fg); }
-    body { display: flex; flex-direction: column; min-height: 100dvh; height: 100dvh; line-height: 1.5; }
-    .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
-    .scroller { scrollbar-width: thin; scrollbar-color: var(--sb-thumb) var(--sb-track); }
-    @supports not (scrollbar-color: auto) {
-      .scroller { scrollbar-width: auto; }
-      .scroller::-webkit-scrollbar { width: 8px; height: 8px; }
-      .scroller::-webkit-scrollbar-thumb { background: var(--sb-thumb); border-radius: 4px; }
-      .scroller::-webkit-scrollbar-track { background: var(--sb-track); }
-    }
-    header { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.7rem; padding: 0.65rem 1rem; background: var(--surf); border-bottom: 1px solid var(--line); }
-    .brand { font-weight: 700; font-size: 0.95rem; letter-spacing: -0.01em; }
-    .pill, .badge { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.2rem 0.6rem; border-radius: 999px; font-size: 0.78rem; font-weight: 600; border: 1px solid var(--line); background: var(--alt); color: var(--fg); }
-    .pill::before, .tool-chip::before { content: ""; width: 0.48rem; height: 0.48rem; border-radius: 50%; background: var(--muted); flex: 0 0 auto; }
-    .pill[data-state="idle"]::before, .tool-chip[data-state="done"]::before { background: var(--ok); }
-    .pill[data-state="listening"]::before { background: var(--voice-fg); }
-    .pill[data-state="thinking"]::before, .pill[data-state="tool"]::before, .tool-chip[data-state="running"]::before { background: var(--warn); }
-    .pill[data-state="streaming"]::before { background: var(--acc); }
-    .pill[data-state="disconnected"]::before, .tool-chip[data-state="error"]::before, .tool-chip[data-state="cancelled"]::before { background: var(--err); }
-    .badge, .activity-note { font-family: var(--mono); font-weight: 500; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 26ch; font-size: 0.78rem; }
-    .header-actions { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }
-    button, select, input, textarea { font: inherit; color: inherit; }
-    .btn, select { border: 1px solid var(--line); background: var(--alt); color: var(--fg); border-radius: 8px; padding: 0.34rem 0.68rem; font-size: 0.82rem; font-weight: 500; cursor: pointer; line-height: 1.3; }
-    select { field-sizing: content; max-inline-size: 20ch; }
-    .btn:hover:not(:disabled), select:hover:not(:disabled) { border-color: var(--acc); } .btn:disabled, select:disabled { opacity: 0.5; cursor: not-allowed; }
-    .btn-primary { background: var(--acc); color: var(--acc-fg); border-color: var(--acc); font-weight: 600; } .btn-stop { background: var(--err); color: var(--err-fg); border-color: var(--err); font-weight: 600; }
-    .btn-cid { font-family: var(--mono); max-width: 24ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    main.timeline { flex: 1 1 auto; overflow-y: auto; padding: 1rem; } .timeline-inner { max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 0.9rem; }
-    .empty-state { text-align: center; padding: 2.4rem 1.25rem; border: 1px dashed var(--line); border-radius: 14px; color: var(--muted); background: var(--surf); }
-    .empty-state h2 { margin: 0 0 0.35rem; font-size: 1.05rem; color: var(--fg); } .empty-state p { margin: 0; font-size: 0.9rem; }
-    article.turn { background: var(--surf); border: 1px solid var(--line); border-radius: 14px; padding: 0.9rem 1rem; display: flex; flex-direction: column; gap: 0.65rem; }
-    article.turn[data-status="running"] { border-color: var(--acc); } .turn-head { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
-    .source-tag { font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; padding: 0.14rem 0.5rem; border-radius: 999px; }
-    .source-tag[data-source="voice"] { background: var(--voice-bg); color: var(--voice-fg); } .source-tag[data-source="text"] { background: var(--txt-bg); color: var(--txt-fg); }
-    .turn-meta { font-size: 0.75rem; color: var(--muted); } .tool-list { display: flex; flex-wrap: wrap; gap: 0.4rem; }
-    .prompt-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 500; padding: 0.55rem 0.75rem; background: var(--alt); border-radius: 10px; }
-    .tool-chip { display: inline-flex; align-items: center; gap: 0.35rem; font-family: var(--mono); font-size: 0.75rem; padding: 0.18rem 0.55rem; border-radius: 8px; border: 1px solid var(--line); background: var(--alt); max-width: 100%; overflow-wrap: anywhere; }
-    .reply { overflow-wrap: anywhere; } .reply-pending { color: var(--muted); font-style: italic; font-size: 0.9rem; margin: 0; }
-    .md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
-    .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin: 0.85rem 0 0.35rem; line-height: 1.3; }
-    .md h1 { font-size: 1.3rem; } .md h2 { font-size: 1.15rem; } .md h3 { font-size: 1.03rem; }
-    .md p, .md ul, .md ol, .md blockquote { margin: 0.45rem 0; } .md ul, .md ol { padding-left: 1.4rem; }
-    .md blockquote { border-left: 3px solid var(--acc); padding: 0.25rem 0.75rem; color: var(--muted); background: var(--alt); border-radius: 0 8px 8px 0; }
-    .md code { font-family: var(--mono); font-size: 0.87em; background: var(--bg); padding: 0.1rem 0.35rem; border-radius: 5px; }
-    .code-block { margin: 0.6rem 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--bg); }
-    .code-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.28rem 0.65rem; background: var(--alt); border-bottom: 1px solid var(--line); font-size: 0.75rem; color: var(--muted); font-family: var(--mono); }
-    .code-head .copy-btn { padding: 0.14rem 0.5rem; font-size: 0.74rem; }
-    .code-block pre { margin: 0; padding: 0.75rem; overflow-x: auto; font-family: var(--mono); font-size: 0.84rem; line-height: 1.45; }
-    .code-block pre code { background: transparent; padding: 0; border-radius: 0; }
-    .table-wrap { overflow: auto; max-inline-size: 100%; max-block-size: min(420px, 60vh); container-type: inline-size; margin: 0.6rem 0; border: 1px solid var(--line); border-radius: 10px; }
-    .table-wrap table { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 0.88rem; }
-    .table-wrap thead { position: sticky; inset-block-start: 0; z-index: 1; }
-    .table-wrap th, .table-wrap td { padding: 0.45rem 0.65rem; text-align: left; border-bottom: 1px solid var(--line); border-right: 1px solid var(--line); }
-    .table-wrap th:last-child, .table-wrap td:last-child { border-right: 0; } .table-wrap tr:last-child td { border-bottom: 0; }
-    .table-wrap thead th { background: var(--alt); font-weight: 600; }
-    @container (width < 460px) {
-      .table-wrap table, .table-wrap thead, .table-wrap tbody, .table-wrap tr, .table-wrap th, .table-wrap td { display: block; }
-      .table-wrap thead { display: none; }
-      .table-wrap tbody tr { border-bottom: 1px solid var(--line); padding: 0.35rem 0; }
-      .table-wrap td { border: 0; padding: 0.2rem 0.65rem; }
-      .table-wrap td[data-label]::before { content: attr(data-label) ": "; font-weight: 600; color: var(--muted); }
-    }
-    .turn-banner { font-size: 0.84rem; padding: 0.45rem 0.7rem; border-radius: 8px; border: 1px solid var(--line); background: var(--alt); color: var(--muted); }
-    .turn-banner[data-kind="error"], .notice { background: var(--err-bg); border-color: var(--err); color: var(--err); }
-    footer { flex: 0 0 auto; background: var(--surf); border-top: 1px solid var(--line); padding: 0.7rem 1rem; }
-    .composer-shell { max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 0.45rem; }
-    .notice { font-size: 0.83rem; padding: 0.4rem 0.65rem; border-radius: 8px; border: 1px solid var(--err); }
-    #composer-form { display: flex; align-items: flex-end; gap: 0.55rem; }
-    .growable-textarea { flex: 1 1 auto; min-width: 0; }
-    #composer { field-sizing: content; width: 100%; height: auto; min-block-size: 2.5lh; max-block-size: 10lh; padding: 0.55rem 0.75rem; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); resize: none; overflow-y: auto; display: block; }
-    #composer:focus { outline: 2px solid var(--acc); outline-offset: 1px; }
-    @supports not (field-sizing: content) {
-      .growable-textarea { display: grid; }
-      .growable-textarea::after, .growable-textarea > textarea { grid-area: 1 / 1 / 2 / 2; font: inherit; line-height: inherit; padding: 0.55rem 0.75rem; border: 1px solid var(--line); border-radius: 10px; min-block-size: 2.5lh; max-block-size: 10lh; }
-      .growable-textarea::after { content: attr(data-replicated-value) " "; white-space: pre-wrap; overflow-wrap: anywhere; visibility: hidden; }
-    }
-    #send-btn { flex: 0 0 auto; min-width: 4.8rem; padding: 0.55rem 0.9rem; }
-    dialog { border: 1px solid var(--line); border-radius: 14px; padding: 1.2rem; background: var(--surf); color: var(--fg); width: min(420px, calc(100vw - 2rem)); box-shadow: 0 18px 48px rgb(0 0 0 / 0.35); }
-    dialog[open] { display: flex; flex-direction: column; gap: 0.8rem; }
-    dialog:modal { overscroll-behavior: contain; }
-    dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: rgb(0 0 0 / 0.55); }
-    dialog h1 { margin: 0; font-size: 1.1rem; } dialog p { margin: 0; font-size: 0.88rem; color: var(--muted); }
-    #auth-form { display: flex; flex-direction: column; gap: 0.7rem; }
-    #token-input { width: 100%; padding: 0.55rem 0.7rem; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); font-family: var(--mono); font-size: 0.88rem; }
-    .dialog-actions { display: flex; justify-content: flex-end; gap: 0.5rem; }
-    .auth-err { font-size: 0.82rem; color: var(--err); margin: 0; }
-    @media (max-width: 600px) { header, footer, main.timeline { padding: 0.6rem 0.7rem; } .header-actions { margin-left: 0; width: 100%; } }
-  </style>
+  <title>Antigravity · OpenRayneo Companion</title>
+  <link rel="stylesheet" href="/remote_ui.css" nonce="__CSP_NONCE__">
+  <script src="/remote_ui.js" nonce="__CSP_NONCE__" defer></script>
 </head>
 <body>
-  <header>
-    <span class="brand">OpenRayneo</span>
-    <span id="status-pill" class="pill" data-state="disconnected" role="status" aria-live="polite">Disconnected</span>
-    <span id="repo-badge" class="badge" title="Workspace">—</span>
-    <span id="activity-note" class="activity-note" hidden></span>
-    <div class="header-actions">
-      <label for="mode-select" class="visually-hidden">Agent Mode</label>
-      <select id="mode-select" aria-label="Agent Mode" disabled>
-        <option value="accept-edits">accept-edits</option><option value="plan">plan</option><option value="auto">auto</option>
-      </select>
-      <button type="button" id="copy-cid-btn" class="btn btn-cid" disabled>Copy agy -r</button>
-      <button type="button" id="reset-btn" class="btn" disabled>New Chat</button>
-      <button type="button" id="token-btn" class="btn">Token</button>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand-mark">
+        <svg class="icon brand-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3L4 19h4.2l1.6-3.4h4.4L15.8 19H20L12 3z"/>
+          <path d="M10.8 12.6L12 9.8l1.2 2.8"/>
+        </svg>
+        <span class="brand-name">Antigravity</span>
+        <span class="brand-sub">RayNeo</span>
+      </span>
+      <span id="status-pill" class="status-pill" data-state="disconnected" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="status-text">Disconnected</span>
+      </span>
+      <div class="workspace-crumb">
+        <button type="button" id="cwd-btn" class="crumb-btn" title="Copy workspace folder path">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>
+          </svg>
+          <span id="cwd-text">—</span>
+        </button>
+        <span id="branch-pill" class="branch-pill" hidden>
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/>
+            <path d="M6 8.5v7M18 8.5c0 4-3 5-12 5"/>
+          </svg>
+          <span id="branch-text"></span>
+        </span>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <button type="button" id="quota-btn" class="pill-btn quota-trigger" data-level="muted" popovertarget="quota-popover" aria-label="Account quota remaining">
+        <span class="quota-dot" aria-hidden="true"></span>
+        <span id="quota-summary">Quota</span>
+        <svg class="icon chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 9l6 6 6-6"/>
+        </svg>
+      </button>
+      <button type="button" id="copy-cid-btn" class="pill-btn mono-btn" disabled title="No active conversation">agy -r</button>
+      <button type="button" id="reset-btn" class="pill-btn" disabled title="Start a new conversation">+ New</button>
+      <button type="button" id="token-btn" class="icon-btn" aria-label="Configure Bearer token" title="Bearer token">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l2 2M14.5 8.5l2 2"/>
+        </svg>
+      </button>
     </div>
   </header>
-  <main id="timeline" class="timeline scroller" aria-label="Conversation">
-    <div id="timeline-inner" class="timeline-inner">
-      <div class="empty-state"><h2>Shared Voice &amp; Text Companion</h2><p>Speak to your glasses or send a message below to share one live session.</p></div>
+
+  <div id="quota-popover" popover="auto" class="popover-panel" aria-label="Quota and session details">
+    <div class="pop-head">
+      <span class="pop-title">Quota Remaining</span>
+      <button type="button" id="quota-refresh-btn" class="mini-btn">Refresh</button>
     </div>
+    <div id="quota-body" class="quota-body"></div>
+    <dl id="quota-meta" class="pop-meta"></dl>
+  </div>
+
+  <main id="timeline" class="timeline scroller" aria-label="Conversation">
+    <div id="timeline-inner" class="timeline-inner"></div>
   </main>
-  <footer>
+
+  <footer class="composer-dock">
     <div class="composer-shell">
       <div id="notice" class="notice" role="alert" hidden></div>
-      <form id="composer-form">
+      <form id="composer-form" class="composer-card">
         <label for="composer" class="visually-hidden">Message</label>
         <div class="growable-textarea" id="composer-wrap" data-replicated-value="">
-          <textarea id="composer" class="scroller" rows="1" placeholder="Message agent… (Enter to send, Shift+Enter for newline)"></textarea>
+          <textarea id="composer" class="scroller" rows="1" placeholder="Ask anything, or speak to your glasses… (Enter to send, Shift+Enter for newline)"></textarea>
         </div>
-        <button type="submit" id="send-btn" class="btn btn-primary">Send</button>
+        <div class="composer-bar">
+          <div class="composer-controls">
+            <label class="select-pill" title="Active model">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z"/>
+              </svg>
+              <select id="model-select" aria-label="Active Model" disabled>
+                <option value="">Default (agy)</option>
+              </select>
+            </label>
+            <label class="select-pill" title="Execution mode">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3v18M4 8h16M4 16h16"/>
+              </svg>
+              <select id="mode-select" aria-label="Execution Mode" disabled>
+                <option value="accept-edits">accept-edits</option>
+                <option value="plan">plan</option>
+                <option value="auto">auto</option>
+              </select>
+            </label>
+            <span id="perm-badge" class="perm-badge" data-perm="review" title="Permission policy">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z"/>
+              </svg>
+              <span id="perm-text">Review</span>
+            </span>
+          </div>
+          <div class="composer-right">
+            <span id="activity-note" class="activity-note" hidden></span>
+            <button type="submit" id="send-btn" class="send-btn" aria-label="Send message">
+              <span id="send-label">Send</span>
+              <svg class="icon send-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 19V5M5 12l7-7 7 7"/>
+              </svg>
+              <svg class="icon stop-svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <rect x="6" y="6" width="12" height="12" rx="2"/>
+              </svg>
+            </button>
+          </div>
+        </div>
       </form>
     </div>
   </footer>
+
   <dialog id="auth-dialog" aria-labelledby="auth-title">
-    <h1 id="auth-title">Connect to OpenRayneo</h1>
-    <p>Paste the Bearer token printed by the local voice agent to authenticate this tab.</p>
+    <h1 id="auth-title">Connect to Antigravity Companion</h1>
+    <p>Paste the Bearer token printed by the local voice agent to authenticate this browser tab.</p>
     <p id="auth-err" class="auth-err" hidden></p>
     <form id="auth-form" method="dialog">
       <label for="token-input" class="visually-hidden">Bearer token</label>
       <input id="token-input" type="password" autocomplete="off" spellcheck="false" placeholder="Bearer token" required autofocus>
       <div class="dialog-actions">
-        <button type="button" id="auth-cancel" class="btn">Cancel</button>
-        <button type="submit" value="connect" class="btn btn-primary">Connect</button>
+        <button type="button" id="auth-cancel" class="pill-btn">Cancel</button>
+        <button type="submit" value="connect" class="pill-btn pill-primary">Connect</button>
       </div>
     </form>
   </dialog>
-  <script nonce="__CSP_NONCE__">
-    (() => {
-      "use strict";
-      const TOKEN_KEY = "openrayneo_ui_token", MAX_TURNS = 200;
-      const LABELS = { idle: "Idle", listening: "Listening", thinking: "Thinking", tool: "Tool", streaming: "Streaming", disconnected: "Disconnected" };
-      const [statusPill, repoBadge, activityNote, modeSelect, copyCidBtn, resetBtn, tokenBtn, timeline, timelineInner, noticeEl, composerForm, composerWrap, composer, sendBtn, authDialog, authErr, tokenInput, authCancel] = [
-        "status-pill", "repo-badge", "activity-note", "mode-select", "copy-cid-btn", "reset-btn", "token-btn",
-        "timeline", "timeline-inner", "notice", "composer-form", "composer-wrap", "composer", "send-btn",
-        "auth-dialog", "auth-err", "token-input", "auth-cancel",
-      ].map((id) => document.getElementById(id));
-      const app = {
-        connected: false, serverId: "", lastRev: -1, state: "disconnected", conversationId: "", cwd: "",
-        repoBranch: "", mode: "accept-edits", modes: ["accept-edits", "plan", "auto"], activeTool: "",
-        subagents: [], busy: false, activeSource: null, activeTargetId: null, activeTurn: null, turns: [],
-      };
-      const turnEls = new Map();
-      let connGen = 0, activeAbort = null, reconnectTimer = null, backoffMs = 500, stickToBottom = true, sending = false, draftGen = 0;
-
-      const mk = (tag, cls, text, attrs) => {
-        const n = document.createElement(tag);
-        if (cls) n.className = cls; if (text != null) n.textContent = text;
-        if (attrs) for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
-        return n;
-      };
-      const getToken = () => sessionStorage.getItem(TOKEN_KEY) || "", setToken = (tok) => sessionStorage.setItem(TOKEN_KEY, tok);
-      const showNotice = (msg) => { noticeEl.textContent = msg || ""; noticeEl.hidden = !msg; };
-      const cidLabel = () => (app.conversationId ? "Copy agy -r " + app.conversationId : "Copy agy -r");
-      const cloneTurn = (t) => (t && typeof t === "object" ? { ...t, tools: Array.isArray(t.tools) ? t.tools.map((x) => ({ ...x })) : [] } : null);
-      const clearIdle = () => { app.busy = false; app.activeSource = app.activeTargetId = null; app.activeTool = ""; app.subagents = []; };
-      const withStick = (fn) => { const stick = stickToBottom; fn(); if (stick) timeline.scrollTop = timeline.scrollHeight; };
-      const syncComposerSize = () => { if (!CSS.supports("field-sizing", "content")) composerWrap.dataset.replicatedValue = composer.value; };
-      const openAuthDialog = (msg) => { authErr.textContent = msg || ""; authErr.hidden = !msg; tokenInput.value = ""; if (!authDialog.open) authDialog.showModal(); };
-      function loadHashToken() {
-        if (location.hash.length <= 1) return;
-        const params = new URLSearchParams(location.hash.slice(1));
-        if (!params.has("token")) return;
-        const tok = (params.get("token") || "").trim();
-        if (tok) setToken(tok);
-        history.replaceState(null, "", location.pathname + location.search);
-      }
-      async function copyText(text, btn, restoreFn) {
-        let ok = false;
-        if (navigator.clipboard && navigator.clipboard.writeText) { try { await navigator.clipboard.writeText(text); ok = true; } catch (_) {} }
-        if (!ok) {
-          const ta = mk("textarea", "visually-hidden", null, { readonly: "" });
-          ta.value = text; document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, text.length);
-          try { ok = document.execCommand("copy"); } catch (_) {} ta.remove();
-        }
-        if (ok && btn) { clearTimeout(btn._copyTimer); btn.textContent = "Copied!"; btn._copyTimer = setTimeout(restoreFn, 1500); }
-      }
-      function renderHeader() {
-        const st = app.connected ? (app.state || "idle") : "disconnected";
-        statusPill.dataset.state = st; statusPill.textContent = LABELS[st] || st;
-        const repoText = app.repoBranch || (app.cwd ? app.cwd.split("/").filter(Boolean).pop() : "") || "—";
-        repoBadge.textContent = repoText; repoBadge.title = app.cwd || repoText;
-        const notes = [...(app.activeTool ? [app.activeTool] : []), ...(app.subagents.length ? ["sub: " + app.subagents.join(", ")] : [])];
-        activityNote.textContent = notes.join(" · "); activityNote.hidden = !notes.length;
-        const modes = app.modes.length ? app.modes : ["accept-edits", "plan", "auto"];
-        if (Array.from(modeSelect.options, (o) => o.value).join("\0") !== modes.join("\0")) {
-          const f = document.createDocumentFragment(); for (const m of modes) f.appendChild(mk("option", "", m, { value: m })); modeSelect.replaceChildren(f);
-        }
-        if (modes.includes(app.mode)) modeSelect.value = app.mode;
-        modeSelect.disabled = resetBtn.disabled = !app.connected || app.busy;
-        copyCidBtn.disabled = !app.conversationId;
-        if (!copyCidBtn._copyTimer) copyCidBtn.textContent = cidLabel();
-        copyCidBtn.title = app.conversationId ? "agy -r " + app.conversationId : "No active conversation";
-        sendBtn.type = app.busy ? "button" : "submit"; sendBtn.textContent = app.busy ? "Stop" : "Send";
-        sendBtn.className = app.busy ? "btn btn-stop" : "btn btn-primary";
-        sendBtn.disabled = !app.connected || (app.busy ? !app.activeTargetId : sending);
-      }
-
-      function appendInline(parent, text) {
-        const re = /`([^`]+)`|\*\*([^\s*](?:[\s\S]*?[^\s*])?)\*\*|\*([^\s*](?:[^*\n]*?[^\s*])?)\*/g;
-        let last = 0, m;
-        while ((m = re.exec(text)) !== null) {
-          if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
-          if (m[1] !== undefined) parent.appendChild(mk("code", "", m[1]));
-          else { const tag = mk(m[2] !== undefined ? "strong" : "em"); appendInline(tag, m[2] ?? m[3]); parent.appendChild(tag); }
-          last = re.lastIndex;
-        }
-        if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
-      }
-
-      function splitRow(l) {
-        const s = l.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, ""), out = [];
-        let cur = "";
-        for (let i = 0; i < s.length; i++) {
-          if (s[i] === "\\" && s[i + 1] === "|") { cur += "|"; i++; }
-          else if (s[i] === "|") { out.push(cur.trim()); cur = ""; }
-          else cur += s[i];
-        }
-        out.push(cur.trim()); return out;
-      }
-      const isTableSep = (l) => l.includes("|") && splitRow(l).every((c) => /^:?-{1,}:?$/.test(c));
-      function buildCodeBlock(lang, codeText) {
-        const wrap = mk("div", "code-block"), head = mk("div", "code-head"), pre = mk("pre", "scroller");
-        const btn = mk("button", "btn copy-btn", "Copy", { type: "button" });
-        btn.addEventListener("click", () => copyText(codeText, btn, () => { btn._copyTimer = null; btn.textContent = "Copy"; }));
-        head.append(mk("span", "", lang || "code"), btn); pre.appendChild(mk("code", "", codeText)); wrap.append(head, pre); return wrap;
-      }
-      function buildTable(headers, rows) {
-        const wrap = mk("div", "table-wrap scroller", null, { role: "region", tabindex: "0", "aria-label": "Table" });
-        const table = mk("table"), thead = mk("thead"), htr = mk("tr"), tbody = mk("tbody");
-        for (const h of headers) { const th = mk("th", "", null, { scope: "col" }); appendInline(th, h); htr.appendChild(th); }
-        thead.appendChild(htr);
-        for (const row of rows) {
-          const tr = mk("tr");
-          for (let c = 0; c < headers.length; c++) { const td = mk("td"); td.dataset.label = headers[c]; appendInline(td, row[c] || ""); tr.appendChild(td); }
-          tbody.appendChild(tr);
-        }
-        table.append(thead, tbody); wrap.appendChild(table); return wrap;
-      }
-      function renderMarkdown(src) {
-        const frag = document.createDocumentFragment(), lines = String(src || "").replace(/\r\n/g, "\n").split("\n");
-        for (let i = 0; i < lines.length;) {
-          const line = lines[i]; if (!line.trim()) { i++; continue; }
-          const fence = /^(`{3,})\s*([^\s`]*)[^`]*$/.exec(line);
-          if (fence) {
-            const closeRe = new RegExp("^`{" + fence[1].length + ",}\\s*$"), body = [];
-            for (i++; i < lines.length && !closeRe.test(lines[i]); i++) body.push(lines[i]);
-            if (i < lines.length) i++; frag.appendChild(buildCodeBlock(fence[2] || "", body.join("\n"))); continue;
-          }
-          const h = /^(#{1,6})\s+(.+?)\s*#*$/.exec(line);
-          if (h) { const el = mk("h" + h[1].length); appendInline(el, h[2]); frag.appendChild(el); i++; continue; }
-          if (line.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
-            const headers = splitRow(line), rows = [];
-            for (i += 2; i < lines.length && lines[i].trim() && lines[i].includes("|") && !/^```/.test(lines[i]); i++) rows.push(splitRow(lines[i]));
-            frag.appendChild(buildTable(headers, rows)); continue;
-          }
-          if (/^>\s?/.test(line)) {
-            const q = []; for (; i < lines.length && /^>\s?/.test(lines[i]); i++) q.push(lines[i].replace(/^>\s?/, ""));
-            const bq = mk("blockquote"); bq.appendChild(renderMarkdown(q.join("\n"))); frag.appendChild(bq); continue;
-          }
-          const listRe = /^\s*[-*]\s+/.test(line) ? /^\s*[-*]\s+/ : (/^\s*\d+\.\s+/.test(line) ? /^\s*\d+\.\s+/ : null);
-          if (listRe) {
-            const listEl = mk(listRe.source.includes("\\d") ? "ol" : "ul");
-            for (; i < lines.length && listRe.test(lines[i]); i++) { const li = mk("li"); appendInline(li, lines[i].replace(listRe, "")); listEl.appendChild(li); }
-            frag.appendChild(listEl); continue;
-          }
-          const p = mk("p");
-          for (let first = true; i < lines.length && (first || (lines[i].trim() && !/^`{3,}|^#{1,6}\s+|^>\s?|^\s*[-*]\s+|^\s*\d+\.\s+/.test(lines[i]) && !(lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])))); i++, first = false) {
-            if (!first) p.appendChild(mk("br")); appendInline(p, lines[i]);
-          }
-          frag.appendChild(p);
-        }
-        return frag;
-      }
-
-      function syncTurnEl(art, turn, only) {
-        art.dataset.status = turn.status || "done";
-        const { tools, reply, banner } = art._refs;
-        if (!only || only === "tools") {
-          const list = Array.isArray(turn.tools) ? turn.tools : [];
-          tools.hidden = !list.length;
-          const f = document.createDocumentFragment();
-          for (const t of list) {
-            const sub = Array.isArray(t.subagents) && t.subagents.length ? " [" + t.subagents.join(", ") + "]" : "";
-            f.appendChild(mk("span", "tool-chip", (t.label || t.tool_name || "tool") + sub + " · " + (t.state || "running"), { "data-state": t.state || "running" }));
-          }
-          tools.replaceChildren(f);
-        }
-        if (!only || only === "reply") {
-          reply.className = turn.reply ? "reply md" : "reply";
-          if (turn.reply) reply.replaceChildren(renderMarkdown(turn.reply));
-          else if (turn.status === "running") reply.replaceChildren(mk("p", "reply-pending", "Working…"));
-          else reply.replaceChildren();
-        }
-        if (!only || only === "banner") {
-          const isErr = turn.status === "error", isCancel = turn.status === "cancelled";
-          banner.hidden = !isErr && !isCancel;
-          banner.dataset.kind = isErr ? "error" : "cancelled";
-          banner.textContent = isErr ? (turn.error ? "Error: " + turn.error : "Turn failed.") : (isCancel ? (turn.error || "Turn cancelled.") : "");
-        }
-      }
-
-      function createTurnEl(turn) {
-        const art = mk("article", "turn", null, { "data-turn-id": turn.id }), head = mk("div", "turn-head"), isVoice = turn.source === "voice";
-        const ts = typeof turn.created_at === "number" && Number.isFinite(turn.created_at) ? new Date(turn.created_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "";
-        head.append(mk("span", "source-tag", isVoice ? "Voice" : "Text", { "data-source": isVoice ? "voice" : "text" }), mk("span", "turn-meta", ts));
-        const tools = mk("div", "tool-list"), reply = mk("div"), banner = mk("div", "turn-banner");
-        art.append(head, mk("p", "prompt-text", turn.prompt || ""), tools, reply, banner);
-        art._refs = { tools, reply, banner }; syncTurnEl(art, turn); return art;
-      }
-      function renderAllTurns() {
-        withStick(() => {
-          turnEls.clear();
-          const combined = [...app.turns, ...(app.activeTurn && !app.turns.some((t) => t.id === app.activeTurn.id) ? [app.activeTurn] : [])];
-          if (!combined.length) {
-            const empty = mk("div", "empty-state");
-            empty.append(mk("h2", "", "Shared Voice & Text Companion"), mk("p", "", "Speak to your glasses or send a message below to share one live session."));
-            timelineInner.replaceChildren(empty); return;
-          }
-          const f = document.createDocumentFragment();
-          for (const t of combined) { const el = createTurnEl(t); turnEls.set(t.id, el); f.appendChild(el); }
-          timelineInner.replaceChildren(f);
-        });
-      }
-      function upsertTurnDom(turn) {
-        withStick(() => {
-          const empty = timelineInner.querySelector(".empty-state"); if (empty) empty.remove();
-          let el = turnEls.get(turn.id);
-          if (el) syncTurnEl(el, turn); else { el = createTurnEl(turn); turnEls.set(turn.id, el); timelineInner.appendChild(el); }
-          while (turnEls.size > MAX_TURNS + (app.activeTurn ? 1 : 0)) {
-            const k = turnEls.keys().next().value, old = turnEls.get(k); turnEls.delete(k); if (old) old.remove();
-          }
-        });
-      }
-      function applyMeta(d) {
-        for (const [k, p] of [["state", "state"], ["conversation_id", "conversationId"], ["cwd", "cwd"], ["repo_branch", "repoBranch"], ["active_tool", "activeTool"]]) if (typeof d[k] === "string") app[p] = d[k];
-        if (typeof d.mode === "string" && d.mode) app.mode = d.mode;
-        if (Array.isArray(d.modes) && d.modes.length) app.modes = d.modes.slice();
-        if (Array.isArray(d.subagents)) app.subagents = d.subagents.slice();
-        if (typeof d.busy === "boolean") app.busy = d.busy;
-        if ("active_source" in d) app.activeSource = d.active_source;
-        if ("active_target_id" in d) app.activeTargetId = d.active_target_id;
-      }
-
-      function handleSseEvent(eventName, rawData, ctx) {
-        let data; try { data = JSON.parse(rawData); } catch (_) { return; }
-        if (!data || typeof data !== "object") return;
-        const rev = typeof data.rev === "number" ? data.rev : null;
-        if (eventName === "state") {
-          const isFull = Array.isArray(data.turns), serverChanged = Boolean(data.server_id && data.server_id !== app.serverId);
-          if (!ctx.hasSnapshot || serverChanged || (isFull && (rev === null || rev >= app.lastRev))) {
-            ctx.hasSnapshot = true; if (data.server_id) app.serverId = data.server_id; if (rev !== null) app.lastRev = rev;
-            applyMeta(data);
-            if (isFull) { const seen = new Set(); app.turns = data.turns.filter((t) => t && t.id && !seen.has(t.id) && seen.add(t.id)).map(cloneTurn).slice(-MAX_TURNS); }
-            if ("active_turn" in data) { app.activeTurn = cloneTurn(data.active_turn); if (app.activeTurn) app.turns = app.turns.filter((t) => t.id !== app.activeTurn.id); }
-            renderHeader(); renderAllTurns(); return;
-          }
-        }
-        if (rev !== null && rev <= app.lastRev) return;
-        if (rev !== null) app.lastRev = rev;
-        if (eventName === "state") { applyMeta(data); renderHeader(); }
-        else if (eventName === "turn_start" && data.turn) {
-          app.activeTurn = cloneTurn(data.turn); app.turns = app.turns.filter((t) => t.id !== app.activeTurn.id);
-          app.busy = true; app.activeSource = app.activeTurn.source || null; app.activeTargetId = app.activeTurn.id || null;
-          if (app.state === "idle") app.state = "thinking";
-          renderHeader(); upsertTurnDom(app.activeTurn);
-        } else if (eventName === "tool" && data.tool) {
-          if (typeof data.active_tool === "string") app.activeTool = data.active_tool;
-          if (Array.isArray(data.subagents)) app.subagents = data.subagents.slice();
-          const target = app.activeTurn && app.activeTurn.id === data.turn_id ? app.activeTurn : app.turns.find((t) => t.id === data.turn_id);
-          if (target) {
-            const idx = target.tools.findIndex((x) => x.step_index === data.tool.step_index);
-            if (idx >= 0) target.tools[idx] = { ...data.tool };
-            else target.tools.push({ ...data.tool });
-            const el = turnEls.get(target.id); if (el) withStick(() => syncTurnEl(el, target, "tools"));
-          }
-          renderHeader();
-        } else if (eventName === "delta" && app.activeTurn && (!data.turn_id || app.activeTurn.id === data.turn_id)) {
-          app.activeTurn.reply = typeof data.reply === "string" ? data.reply : "";
-          const el = turnEls.get(app.activeTurn.id);
-          if (el) withStick(() => syncTurnEl(el, app.activeTurn, "reply")); else upsertTurnDom(app.activeTurn);
-        } else if (eventName === "turn_end" && data.turn) {
-          const doneTurn = cloneTurn(data.turn);
-          if (app.activeTurn && app.activeTurn.id !== doneTurn.id && !app.turns.some((t) => t.id === app.activeTurn.id)) {
-            const stale = turnEls.get(app.activeTurn.id); if (stale) stale.remove(); turnEls.delete(app.activeTurn.id);
-          }
-          app.activeTurn = null;
-          const idx = app.turns.findIndex((t) => t.id === doneTurn.id);
-          if (idx >= 0) app.turns[idx] = doneTurn; else app.turns.push(doneTurn);
-          if (app.turns.length > MAX_TURNS) app.turns = app.turns.slice(-MAX_TURNS);
-          app.activeTool = ""; app.subagents = []; app.activeTargetId = null;
-          if (app.connected) app.state = "idle";
-          renderHeader(); upsertTurnDom(doneTurn);
-        } else if (eventName === "reset") {
-          app.turns = []; app.activeTurn = null; app.conversationId = ""; clearIdle();
-          if (typeof data.mode === "string" && data.mode) app.mode = data.mode;
-          app.state = data.state || "idle";
-          renderHeader(); renderAllTurns();
-        }
-      }
-
-      const disconnectSSE = () => { connGen += 1; if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; } if (activeAbort) { activeAbort.abort(); activeAbort = null; } };
-      const setDisconnected = () => { app.connected = false; app.state = "disconnected"; renderHeader(); };
-      const handleUnauthorized = () => { disconnectSSE(); setDisconnected(); openAuthDialog("Token rejected (401). Please paste a valid Bearer token."); };
-
-      async function connectSSE(resetBackoff) {
-        disconnectSSE(); if (resetBackoff) backoffMs = 500;
-        const tok = getToken(); if (!tok) { setDisconnected(); openAuthDialog(""); return; }
-        const myGen = connGen, controller = new AbortController(), ctx = { hasSnapshot: false };
-        activeAbort = controller;
-        try {
-          const resp = await fetch("/api/events", { headers: { Authorization: "Bearer " + tok }, cache: "no-store", signal: controller.signal });
-          if (myGen !== connGen) return;
-          if (resp.status === 401) { handleUnauthorized(); return; }
-          if (!resp.ok || !resp.body) throw new Error("HTTP " + resp.status);
-          app.connected = true; backoffMs = 500; showNotice(""); renderHeader();
-          const reader = resp.body.getReader(), decoder = new TextDecoder();
-          let buf = "", evName = "", dataLines = [];
-          const flush = () => { if (dataLines.length) handleSseEvent(evName || "message", dataLines.join("\n"), ctx); evName = ""; dataLines = []; };
-          while (true) {
-            const { value, done } = await reader.read();
-            if (myGen !== connGen) { reader.cancel().catch(() => {}); return; }
-            if (done) { buf += decoder.decode(); break; }
-            buf += decoder.decode(value, { stream: true });
-            for (let nl; (nl = buf.indexOf("\n")) !== -1;) {
-              let line = buf.slice(0, nl); buf = buf.slice(nl + 1);
-              if (line.endsWith("\r")) line = line.slice(0, -1);
-              if (!line) { flush(); continue; }
-              if (line.startsWith(":")) continue;
-              const col = line.indexOf(":"), field = col === -1 ? line : line.slice(0, col);
-              const rawVal = col === -1 ? "" : line.slice(col + 1), val = rawVal.startsWith(" ") ? rawVal.slice(1) : rawVal;
-              if (field === "event") evName = val; else if (field === "data") dataLines.push(val);
-            }
-          }
-          flush();
-        } catch (_) { if (myGen !== connGen) return; }
-        if (myGen === connGen) {
-          setDisconnected();
-          const delay = backoffMs; backoffMs = Math.min(backoffMs * 2, 5000);
-          reconnectTimer = setTimeout(() => { if (myGen === connGen) connectSSE(false); }, delay);
-        }
-      }
-      async function apiPost(path, payload) {
-        const tok = getToken(); if (!tok) { handleUnauthorized(); return { ok: false, status: 401, data: null }; }
-        try {
-          const resp = await fetch(path, { method: "POST", headers: { Authorization: "Bearer " + tok, "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-          let data = null; try { data = await resp.json(); } catch (_) {}
-          if (resp.status === 401) { handleUnauthorized(); return { ok: false, status: 401, data }; }
-          return { ok: resp.ok, status: resp.status, data };
-        } catch (err) { return { ok: false, status: 0, data: { message: "Network error: " + err.message } }; }
-      }
-      async function sendMessage() {
-        if (sending || app.busy) return;
-        const content = composer.value, gen = draftGen; if (!content.trim()) return;
-        sending = true; renderHeader();
-        const res = await apiPost("/api/message", { content });
-        sending = false;
-        if (res.ok) { if (draftGen === gen && composer.value === content) { composer.value = ""; syncComposerSize(); } showNotice(""); stickToBottom = true; }
-        else if (res.status === 409) showNotice((res.data && res.data.message) || "Agent is busy (voice turn active). Draft kept.");
-        else if (res.status !== 401) showNotice((res.data && res.data.message) || "Failed to send (" + res.status + ").");
-        renderHeader();
-      }
-      timeline.addEventListener("scroll", () => { stickToBottom = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 48; });
-      composer.addEventListener("input", () => { draftGen += 1; syncComposerSize(); });
-      composer.addEventListener("keydown", (e) => { if (!e.isComposing && e.keyCode !== 229 && e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!app.busy) composerForm.requestSubmit(); } });
-      composerForm.addEventListener("submit", (e) => { e.preventDefault(); sendMessage(); });
-      sendBtn.addEventListener("click", async () => {
-        if (!app.busy || !app.activeTargetId) return;
-        const res = await apiPost("/api/cancel", { target_id: app.activeTargetId });
-        if (!res.ok && res.status !== 401) showNotice((res.data && res.data.message) || "Cancel failed (" + res.status + ").");
-      });
-      modeSelect.addEventListener("change", async () => {
-        const res = await apiPost("/api/mode", { mode: modeSelect.value });
-        if (!res.ok) { modeSelect.value = app.mode; if (res.status !== 401) showNotice((res.data && res.data.message) || "Mode switch failed."); } else showNotice("");
-      });
-      resetBtn.addEventListener("click", async () => {
-        const res = await apiPost("/api/reset", {});
-        if (!res.ok && res.status !== 401) showNotice((res.data && res.data.message) || "Reset failed."); else if (res.ok) showNotice("");
-      });
-      copyCidBtn.addEventListener("click", () => { if (app.conversationId) copyText("agy -r " + app.conversationId, copyCidBtn, () => { copyCidBtn._copyTimer = null; copyCidBtn.textContent = cidLabel(); }); });
-      tokenBtn.addEventListener("click", () => openAuthDialog(""));
-      authCancel.addEventListener("click", () => authDialog.close("cancel"));
-      authDialog.addEventListener("close", () => {
-        const rv = authDialog.returnValue; authDialog.returnValue = "";
-        if (rv === "connect") { const tok = tokenInput.value.trim(); tokenInput.value = ""; if (tok) { setToken(tok); showNotice(""); connectSSE(true); } }
-      });
-      loadHashToken(); syncComposerSize(); renderHeader(); connectSSE(true);
-    })();
-  </script>
 </body>
 </html>

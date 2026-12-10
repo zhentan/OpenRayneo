@@ -201,7 +201,7 @@ class SecurityAuthorityAndHygieneTests(unittest.TestCase):
                                              (200, "DENY", "nosniff", "no-referrer", "no-store"))
                             self.assertIsNotNone(m); nonce = m.group(1)
                             self.assertIn(f"style-src 'nonce-{nonce}'", hi["content-security-policy"])
-                            self.assertIn(f'<script nonce="{nonce}">', html); self.assertNotIn("__CSP_NONCE__", html)
+                            self.assertIn(f'href="/remote_ui.css" nonce="{nonce}"', html); self.assertIn(f'src="/remote_ui.js" nonce="{nonce}"', html); self.assertNotIn("__CSP_NONCE__", html)
                             self.assertNotIn(tok, html); self.assertNotIn(enc, html); nonces.append(nonce)
                         self.assertNotEqual(nonces[0], nonces[1])
                     extra_logs.extend(logs[1:])
@@ -529,15 +529,18 @@ class FormattingModeResetHydrationAndStagingTests(unittest.TestCase):
             (out_dir / "transcript.jsonl").write_text(json.dumps({"type": "USER_INPUT", "content": "leak"}) + "\n", encoding="utf-8")
             sp = brain / "cid-sym" / ".system_generated"; sp.mkdir(parents=True); (sp / "logs").symlink_to(out_dir)
             self.assertEqual(hub_mod.hydrate_transcript("cid-sym", brain_root=brain), [])
-            html = (GLUE_DIR / "remote_ui.html").read_text(encoding="utf-8"); self.assertLessEqual(len(html.splitlines()), 550)
-            for bad_tok in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "http://", "https://"): self.assertNotIn(bad_tok, html, bad_tok)
-            self.assertIn('<style nonce="__CSP_NONCE__">', html); self.assertIn('<script nonce="__CSP_NONCE__">', html)
+            ui_assets = ("remote_ui.html", "remote_ui.css", "remote_ui.js")
+            for fn in ui_assets:
+                txt = (GLUE_DIR / fn).read_text(encoding="utf-8"); self.assertLessEqual(len(txt.splitlines()), 600, fn)
+                for bad_tok in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "http://", "https://"): self.assertNotIn(bad_tok, txt, (fn, bad_tok))
+            html = (GLUE_DIR / "remote_ui.html").read_text(encoding="utf-8")
+            self.assertIn('href="/remote_ui.css" nonce="__CSP_NONCE__"', html); self.assertIn('src="/remote_ui.js" nonce="__CSP_NONCE__"', html)
             unit = (LINUX_DIR / "systemd" / "openrayneo-voice-agent.service").read_text(encoding="utf-8")
             m = re.search(r"linux/contrib/desktop-glue/\{([^}]+)\}\.py", unit); self.assertIsNotNone(m)
             py_mods = [f"{n.strip()}.py" for n in m.group(1).split(",") if n.strip()]
-            self.assertEqual(len(py_mods), 12); self.assertIn("linux/contrib/desktop-glue/remote_ui.html", unit)
+            self.assertEqual(len(py_mods), 13); self.assertIn("linux/contrib/desktop-glue/remote_ui.{html,css,js}", unit)
             stage, ws = root / "staged_glue", root / "ws"; stage.mkdir(); ws.mkdir()
-            for fn in (*py_mods, "remote_ui.html"): shutil.copy2(GLUE_DIR / fn, stage / fn)
+            for fn in (*py_mods, *ui_assets): shutil.copy2(GLUE_DIR / fn, stage / fn)
             bridge = _make_voice_bridge("w-stage"); self.addCleanup(bridge.close)
             env = _isolated_env(root); env.pop("PYTHONPATH", None); tok = "stage+tok%23ok"
             proc = subprocess.Popen(
@@ -550,8 +553,9 @@ class FormattingModeResetHydrationAndStagingTests(unittest.TestCase):
             try:
                 self.assertTrue(_wait_for(lambda: bool(ready_url) or proc.poll() is not None, 8.0), "\n".join(lines)); self.assertIsNone(proc.poll(), "\n".join(lines))
                 u = urlsplit(ready_url[0]); dec = unquote(u.fragment.split("=", 1)[1]); self.assertEqual(dec, tok)
-                si, hi, bi = _raw_http(u.hostname, u.port, "GET", "/"); ss, _, bs = _raw_http(u.hostname, u.port, "GET", "/api/state", {"Authorization": f"Bearer {dec}"})
-                self.assertEqual((si, hi.get("x-frame-options"), ss, json.loads(bs)["state"]), (200, "DENY", 200, "idle")); self.assertNotIn("__CSP_NONCE__", bi.decode("utf-8"))
+                si, hi, bi = _raw_http(u.hostname, u.port, "GET", "/"); sc, _, _ = _raw_http(u.hostname, u.port, "GET", "/remote_ui.css"); sj, _, _ = _raw_http(u.hostname, u.port, "GET", "/remote_ui.js")
+                ss, _, bs = _raw_http(u.hostname, u.port, "GET", "/api/state", {"Authorization": f"Bearer {dec}"})
+                self.assertEqual((si, sc, sj, hi.get("x-frame-options"), ss, json.loads(bs)["state"]), (200, 200, 200, "DENY", 200, "idle")); self.assertNotIn("__CSP_NONCE__", bi.decode("utf-8"))
             finally:
                 proc.send_signal(signal.SIGTERM)
                 try: rc = proc.wait(timeout=5.0)
