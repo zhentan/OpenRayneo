@@ -464,3 +464,21 @@ async fn crown_click_sequence_tracks_live_key_press_without_dismissing_native() 
     c.handle_inbound(InboundEvent::ConnectionLost { generation: 1, reason: "link".into() });
     assert_eq!(c.native_snapshot()["crownClickSequence"], json!(3));
 }
+
+#[tokio::test]
+async fn handoff_stops_active_session_before_releasing_ble_link() {
+    let (c, t, a) = harness(1000);
+    let sid = start_vm(&c, &t).await;
+    assert_eq!(a.mode(), Some(crate::types::AudioMode::Dual48k));
+    t.clear();
+
+    let diag = c.handoff().await;
+    assert!(!diag.data_channel_ready && diag.recovery_suspended);
+    assert_eq!(t.handoffs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!((c.state(), a.mode()), (SessionState::Idle, None));
+    assert!(
+        t.frames().iter().any(|m| m.protocol_id == PR && m.message_type == Some(3)
+            && m.json.as_ref().is_some_and(|j| j["sid"] == json!(sid))),
+        "handoff must send 0x17 exit before disconnecting BLE"
+    );
+}

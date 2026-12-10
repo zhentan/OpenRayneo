@@ -4,8 +4,9 @@
 Routing order:
 
 1. ``GET {primary}/health`` with a 250 ms timeout (primary defaults to the local
-   Linux bridge ``http://127.0.0.1:8765``). When ``dataChannelReady`` or
-   ``rfcommConnected`` is true, ``POST {primary}/v1/notifications``.
+   Linux bridge ``http://127.0.0.1:8765``). When ``dataChannelReady`` is true
+   (or, on older Mac bridges without ``dataChannelReady``, when both
+   ``bleReady`` and ``rfcommConnected`` are true), ``POST {primary}/v1/notifications``.
 2. Otherwise, when BOTH ``OPENRAYNEO_FALLBACK_URL`` and a fallback token are
    configured (typically the macOS ``OpenRayneoBridge`` reached through an SSH
    reverse tunnel on ``http://127.0.0.1:8766``), ``POST`` there with the
@@ -13,8 +14,10 @@ Routing order:
 3. Otherwise drop silently. Every CLI mode exits 0 (fail open) so a missing
    bridge never blocks an agent.
 
-All requests ignore ``http_proxy``/``https_proxy`` and refuse HTTP redirects so
-bearer tokens and hook text never leave the configured loopback endpoint.
+All requests enforce an ``http://`` loopback target (``127.0.0.1``,
+``localhost``, or ``[::1]`` with explicit port and no userinfo/query/path),
+ignore ``http_proxy``/``https_proxy``, and refuse HTTP redirects so bearer
+tokens and hook text never leave loopback (including local SSH tunnels).
 
 Configuration (CLI flags override environment; config directory is
 ``$XDG_CONFIG_HOME/openrayneo``, defaulting to ``~/.config/openrayneo``):
@@ -65,6 +68,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -75,6 +79,7 @@ if _GLUE_DIR not in sys.path:
 from remote_state import canonical_agent_name, record_desktop_hook  # noqa: E402
 
 DEFAULT_PRIMARY_URL = "http://127.0.0.1:8765"
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_NOTIFY_MODE = "prompt"
 DEFAULT_DURATION_MS = 15_000
 MIN_DURATION_MS = 1_000
@@ -90,9 +95,10 @@ REQUEST_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError, Tim
 HELP_EPILOG = """\
 routing:
   local bridge GET /health (250 ms) -> POST /v1/notifications when
-  dataChannelReady or rfcommConnected; else POST to OPENRAYNEO_FALLBACK_URL
-  (1 s) only when a fallback token is also configured; else drop. Always
-  exits 0 (fail open). Proxies and redirects are never followed.
+  dataChannelReady (or bleReady && rfcommConnected on older Mac bridges);
+  else POST to OPENRAYNEO_FALLBACK_URL (1 s) only when a fallback token is
+  also configured; else drop. Always exits 0 (fail open). Non-loopback URLs,
+  proxies, and redirects are refused.
 
 environment ($CONFIG = $XDG_CONFIG_HOME/openrayneo, default ~/.config/openrayneo):
   OPENRAYNEO_PRIMARY_URL         primary bridge (default http://127.0.0.1:8765)
@@ -168,8 +174,29 @@ def build_loopback_opener() -> urllib.request.OpenerDirector:
 _OPENER = build_loopback_opener()
 
 
-def _request_json(method: str, url: str, *, token: str = "", payload: dict | None = None,
-                  timeout_s: float) -> tuple[int, dict]:
+def validate_loopback_url(url: str) -> str:
+    """Validate ``url`` is ``http://`` on loopback with explicit port and no userinfo, query, fragment, or path."""
+    if (not isinstance(url, str) or not url
+            or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url)):
+        raise ValueError(f"bridge URL must be a non-empty http loopback URL without whitespace, got {url!r}")
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "http" or host not in LOOPBACK_HOSTS:
+        raise ValueError(f"bridge URL must use http:// on a loopback host, got {url!r}")
+    if (parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment or "?" in url or "#" in url):
+        raise ValueError(f"bridge URL must not contain credentials, query, or fragment: {url!r}")
+    if parsed.path not in ("", "/"):
+        raise ValueError(f"bridge URL must not contain a base path: {url!r}")
+    port = parsed.port  # raises ValueError on malformed or out-of-range port
+    if port is None or not (1 <= port <= 65535):
+        raise ValueError(f"bridge URL port must be in 1..65535: {url!r}")
+    return url.rstrip("/")
+
+
+def _request_json(method: str, base_url: str, path: str, *, token: str = "",
+                  payload: dict | None = None, timeout_s: float) -> tuple[int, dict]:
+    safe_base = validate_loopback_url(base_url)
     data = None
     headers = {"Accept": "application/json"}
     if payload is not None:
@@ -177,7 +204,7 @@ def _request_json(method: str, url: str, *, token: str = "", payload: dict | Non
         headers["Content-Type"] = "application/json"
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(url, data=data, method=method, headers=headers)
+    request = urllib.request.Request(safe_base + path, data=data, method=method, headers=headers)
     try:
         with _OPENER.open(request, timeout=timeout_s) as response:
             raw = response.read()
@@ -192,17 +219,19 @@ def _request_json(method: str, url: str, *, token: str = "", payload: dict | Non
 def health_ready(base_url: str, timeout_s: float = 0.25) -> bool:
     """Return True when ``GET /health`` reports a usable data channel."""
     try:
-        _, health = _request_json("GET", base_url.rstrip("/") + "/health", timeout_s=timeout_s)
+        _, health = _request_json("GET", base_url, "/health", timeout_s=timeout_s)
     except REQUEST_ERRORS:
         return False
-    return bool(health.get("dataChannelReady") or health.get("rfcommConnected"))
+    if "dataChannelReady" in health:
+        return bool(health["dataChannelReady"])
+    return bool(health.get("bleReady") and health.get("rfcommConnected"))
 
 
 def post_notification(base_url: str, token: str, payload: dict, timeout_s: float) -> bool:
     """POST one notification; True on any 2xx response, False on error."""
     try:
         status, _ = _request_json(
-            "POST", base_url.rstrip("/") + "/v1/notifications",
+            "POST", base_url, "/v1/notifications",
             token=token, payload=payload, timeout_s=timeout_s,
         )
     except REQUEST_ERRORS:

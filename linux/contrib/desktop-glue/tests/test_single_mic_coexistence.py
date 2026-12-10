@@ -62,12 +62,13 @@ class _FakeBridgeClient:
     def __init__(self):
         self.calls: list[tuple] = []
 
-    def start_virtual_mic(self, duration=3600, language="en-US"):
-        self.calls.append(("start_virtual_mic", duration, language))
-        return {"running": True, "sid": "sid-ptt"}
+    def start_virtual_mic(self, duration=3600, language="en-US", sid=None):
+        active_sid = sid or "sid-ptt"
+        self.calls.append(("start_virtual_mic", duration, language, active_sid))
+        return {"running": True, "sid": active_sid}
 
-    def stop_virtual_mic(self):
-        self.calls.append(("stop_virtual_mic",))
+    def stop_virtual_mic(self, sid=None):
+        self.calls.append(("stop_virtual_mic", sid))
         return {"running": False, "sid": None}
 
     def start_native_assistant(self, wake_id, duration=60):

@@ -530,14 +530,16 @@ def _run_live_test(args: argparse.Namespace, detector: SmartTurnDetector | None)
     try:
         while True:
             print(">>> Listening...", flush=True)
+            active_sid = None
             if client is not None:
-                client.start_virtual_mic(duration=120)
+                started = client.start_virtual_mic(duration=120)
+                active_sid = started.get("sid") if isinstance(started, dict) else None
             try:
                 pcm = recorder.record(threading.Event())
             finally:
                 if client is not None:
                     try:
-                        client.stop_virtual_mic()
+                        client.stop_virtual_mic(active_sid)
                     except Exception as err:
                         cleanup_failed = True
                         print(f"[turn_detector] failed to stop glasses virtual mic: {err}", file=sys.stderr, flush=True)

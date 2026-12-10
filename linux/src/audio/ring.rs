@@ -590,9 +590,7 @@ mod tests {
                     last = *s;
                 }
                 skip_fade_in = false;
-            } else if n > 0 {
-                skip_fade_in = true;
-            } else if last >= 0.0 {
+            } else if n > 0 || last >= 0.0 {
                 skip_fade_in = true;
             }
             rounds += 1;

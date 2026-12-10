@@ -530,6 +530,19 @@ impl GlassesTransport for BleTransport {
     fn begin_shutdown_admission(&self) { self.inner.begin_shutdown_admission(); }
     async fn finish_shutdown(&self, deadline: tokio::time::Instant) { self.inner.finish_shutdown(deadline).await; }
     async fn suspend_recovery(&self) { self.inner.supervisor.lock().unwrap().suspend(); self.inner.cancel.notify_waiters(); }
+    async fn handoff_disconnect(&self) {
+        self.inner.supervisor.lock().unwrap().suspend();
+        self.inner.cancel.notify_waiters();
+        let retired = self.inner.retire_active_link(None, "Disconnected for handoff", false);
+        if retired.is_none() {
+            let mut diag = self.inner.diag.lock().unwrap();
+            if !diag.data_channel_ready {
+                diag.ble.phase = "recoverySuspended".into();
+            }
+        }
+        let deadline = tokio::time::Instant::now() + self.inner.retirement_wait_timeout;
+        let _ = self.inner.drain_retirements(deadline).await;
+    }
     fn diagnostics(&self) -> TransportDiagnostics { self.inner.snapshot() }
 }
 

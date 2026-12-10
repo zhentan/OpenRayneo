@@ -178,6 +178,7 @@ async fn dispatch(c: &Arc<SessionCoordinator>, request: &Request) -> Result<(u16
             (202, diagnostics_json(c.recover_data_channel().await))
         }
         ("POST", "/v1/device/recovery/suspend") => (200, diagnostics_json(c.suspend_recovery().await)),
+        ("POST", "/v1/device/handoff") => (200, diagnostics_json(c.handoff().await)),
         ("POST", "/v1/notifications") => {
             let field = |key: &str| body.get(key).and_then(Value::as_str);
             let (Some(title), Some(text)) = (field("title"), field("body")) else {
@@ -216,11 +217,15 @@ async fn dispatch(c: &Arc<SessionCoordinator>, request: &Request) -> Result<(u16
         ("GET", "/v1/virtual-mic/mode") => (200, c.mic_mode_status()),
         ("GET", "/v1/virtual-mic/devices") => (200, json!({ "devices": c.audio_devices() })),
         ("POST", "/v1/virtual-mic/start") => {
-            let (duration, language) = (optional_int(&body, "duration")?, optional_str(&body, "language")?);
-            (200, c.start_virtual_mic(duration, language).await?)
+            let (duration, language, sid) = (
+                optional_int(&body, "duration")?,
+                optional_str(&body, "language")?,
+                optional_str(&body, "sid")?,
+            );
+            (200, c.start_virtual_mic_with_sid(duration, language, sid).await?)
         }
-        ("POST", "/v1/virtual-mic/stop") => c.stop_virtual_mic_http().await?,
-        ("POST", "/v1/prompts/stop") => c.stop_prompts_http().await?,
+        ("POST", "/v1/virtual-mic/stop") => c.stop_virtual_mic_http(optional_str(&body, "sid")?).await?,
+        ("POST", "/v1/prompts/stop") => c.stop_prompts_http(optional_str(&body, "sid")?).await?,
         ("POST", "/v1/prompts/text") => {
             let Some(text) = optional_str(&body, "text")?.filter(|s| !s.is_empty()) else {
                 return Err(BridgeError::bad_request("text must be a non-empty string"));
@@ -239,8 +244,12 @@ async fn dispatch(c: &Arc<SessionCoordinator>, request: &Request) -> Result<(u16
             if body.get("microphone_enabled") != Some(&Value::Bool(true)) {
                 return Err(BridgeError::bad_request("microphone_enabled must be true"));
             }
-            let (duration, language) = (optional_int(&body, "duration")?, optional_str(&body, "language")?);
-            let mut status = c.start_virtual_mic(duration, language).await?;
+            let (duration, language, sid) = (
+                optional_int(&body, "duration")?,
+                optional_str(&body, "language")?,
+                optional_str(&body, "sid")?,
+            );
+            let mut status = c.start_virtual_mic_with_sid(duration, language, sid).await?;
             status["accepted"] = json!(true);
             (200, status)
         }

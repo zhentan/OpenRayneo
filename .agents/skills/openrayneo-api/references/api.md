@@ -4,15 +4,29 @@
 
 所有 `/v1/` 路由都使用 Bearer token。正文是 JSON 对象；无参数 POST 可以不带正文。脚本的 `response` 是下文的接口返回对象。
 
-- `/health` 不鉴权，返回 `ok`、`bleReady`、`rfcommConnected`。
-- `GET /v1/device` 返回 `ble` 诊断及 `rfcommConnected`；`POST /v1/device/connect` 连接并返回诊断。
+- `/health` 不鉴权，返回 `ok`、`bleReady`、`rfcommConnected`；新版本（含 Linux 纯 BLE 桥接）同时返回 `dataChannelReady` 与 `transport`。判断数据通道就绪时优先检查 `dataChannelReady: true`，缺少该字段时再回退检查 `bleReady && rfcommConnected`（Linux 纯 BLE 模式下 `rfcommConnected` 为 `false`）。
+- `GET /v1/device` 返回 `ble` 诊断及 `rfcommConnected`（Linux 同时返回 `dataChannelReady`、`transport: "ble"`、`recoverySuspended` 等）；`POST /v1/device/connect` 连接并返回诊断。
 - `POST /v1/device/pairing/prepare` 仅供桌面新建／重配流程：BLE 应用注册后释放 LE；不创建系统配对、不连接 RFCOMM、不启动收音。普通连接使用 connect，不调用此准备步骤。
 - `GET /v1/device/synchronization` 读取当前连接代次的业务同步结果；`POST /v1/device/synchronize` 重新查询。顶层 `ready`／`partial` 与各模块的 `sent`／`read_back` 分开，断线后缓存标记 `stale`。
-- `POST /v1/device/recover-data-channel` 仅中断当前 SPP 数据通道并验证自动恢复，保留 BLE 和配对；这是诊断操作。`POST /v1/device/recovery/suspend` 暂停后台恢复，显式 connect 可重新启用。
+- `POST /v1/device/recover-data-channel` 仅中断当前数据通道（macOS SPP / Linux BLE）并验证自动恢复，保留配对；这是诊断操作。`POST /v1/device/recovery/suspend` 仅暂停后台自动恢复（不断开已有链路），显式 connect 可重新启用。
+- `POST /v1/device/handoff`（Linux 原生桥接）：用于切回 macOS 或其他主机前移交设备——先优雅停止当前活动会话、暂停后台自动重连，再通过 BlueZ 断开当前 BLE 连接释放眼镜；再次由 Linux 接管时调用 `POST /v1/device/connect`。
 - `202` 通常只确认请求已写出或异步任务已启动；字幕启动即使返回 `200`，也要检查 `accepted` 判断是否成功。原生录音、文件传输、OTA 应继续查询各自状态，不能把已发送当作已完成。
 - `GET /v1/display/events` 是最近 64 条相关回执及丢弃音频计数，可能含私人文字，不是全局活动会话查询。
 - 常见失败：`400` 参数错误，`401` 令牌错误，`403` 权限或所有权限制，`409` 会话冲突，`413` 数据过大，`503`/`504` 连接或传输失败。
-- 没有 HTTP 配对、断开、重启服务、原生导航或视频上传接口；导航/字符视频由调用方生成文本帧，走字幕接口。Mac 的当前位置天气使用系统定位，但没有通用 GPS 或路线 API。恢复出厂现有独立破坏性接口（见维护节），官方账号解绑仍无 HTTP 接口。
+- 没有 HTTP 配对、重启服务、原生导航或视频上传接口（Linux 移交断连可用 `POST /v1/device/handoff`，macOS 仍无通用 HTTP 断连接口）；导航/字符视频由调用方生成文本帧，走字幕接口。Mac 的当前位置天气使用系统定位，但没有通用 GPS 或路线 API。恢复出厂现有独立破坏性接口（见维护节），官方账号解绑仍无 HTTP 接口。
+
+## Linux 纯 BLE 桥接兼容范围
+
+`openrayneo-linux`（`transport: "ble"`）复用同一 `127.0.0.1:8765` Bearer API 与核心契约，已实现以下路由组：
+
+- **健康与设备生命周期**：`GET /health`、`GET /v1/device`、`POST /v1/device/connect`、`POST /v1/device/pairing/prepare`、`POST /v1/device/recover-data-channel`、`POST /v1/device/recovery/suspend`、`POST /v1/device/handoff`。
+- **通知与实时提示**：`POST /v1/notifications`（支持 `mode: "toast"` 与 `mode: "prompt"`）、`POST /v1/prompts/start`（必须显式传 `microphone_enabled: true`，支持可选 `sid`）、`POST /v1/prompts/text`、`POST /v1/prompts/clear`、`POST /v1/prompts/stop`（支持可选 `sid`）。
+- **单麦虚拟麦克风与按需模式**：`GET /v1/virtual-mic`、`GET/POST /v1/virtual-mic/mode`、`GET /v1/virtual-mic/devices`、`POST /v1/virtual-mic/start`（支持可选 `sid`）、`POST /v1/virtual-mic/stop`（支持可选 `sid`）。
+- **原生助手（`0x0d`）**：`GET /v1/assistant/native`、`POST /v1/assistant/native/start`、`POST /v1/assistant/native/stop`、`POST /v1/assistant/native/asr`、`POST /v1/assistant/native/reply`、`POST /v1/assistant/native/exit`。
+- **实时字幕（`0x13`）**：`GET /v1/captions`、`POST /v1/captions/start`、`POST /v1/captions/text`、`POST /v1/captions/clear`、`POST /v1/captions/stop`。
+- **眼镜状态与设置（`0x0f`）**：`GET /v1/glasses/status`、`GET /v1/glasses/settings`、`GET /v1/glasses/changes`、`PATCH /v1/glasses/{brightness,display,wakeup,units,dashboard,control,assistant,focus,focus/enabled}`。
+
+其余 macOS 桌面专属接口（提词器、待办、日程、天气/首页卡片、本地 WAV 录音、Apple ASR、原生录音库、全天智记、文件传输、OTA、手机记录副本同步、`/v1/agent/events`、`/v1/assistant-audio/*`、恢复出厂等）在 Linux 端返回 `404`。
 
 ## 外部 Agent 语音事件
 
@@ -290,8 +304,8 @@ WAV 是单个持续追加的 48 kHz、16-bit 双声道文件，默认在 `~/Musi
 | `GET /v1/virtual-mic/mode` | 返回精确 8 键：`demandMode`（`auto`/`off`/`on`，默认 `auto`）、`sourceMode`（`wearer`/`ambient`/`mix`，默认 `wearer`）、`startDebounceMs`（`0..=5000`，默认 `250`）、`stopGraceMs`（`0..=30000`，默认 `3000`）、`preemptCaptions`（布尔，默认 `true`）、`activeConsumers`、`demandOwned`、`running` |
 | `POST /v1/virtual-mic/mode` | 部分更新上述 5 个可配字段并返回同一精确 8 键。严格校验原始 HTTP JSON：拒绝 query 参数、非对象、显式 `null`、布尔冒充整数、浮点或指数写法（如 `250.0`、`2.5e2`）及越界定时器值，失败返回 `400` 且零部分写入 |
 | `GET /v1/virtual-mic` | 返回共享音频状态（`engine:virtual-microphone`、`recording:null`、`virtualMicrophones`、`virtualMicrophone`）并附加 4 个 GET-only 模式键：`demandMode`、`sourceMode`、`activeConsumers`、`demandOwned`（Linux 共 18 键，macOS 共 32 键） |
-| `POST /v1/virtual-mic/start` | `{}` 或 `{"duration":3600}`（10–21600 秒，默认 3600；Linux 支持可选 `language` 默认 `"en-US"` 并向后兼容忽略 Mac 字段 `deviceUID`/`channel`/`clientOperationID`）；仅返回基础状态，**不含** 4 个 GET-only 模式键（Linux 14 键，macOS 28 键）。若按需会话已就绪，同语言（Linux）或同主目标（macOS）就地升级为手动持有，不同语言或显式其他 `deviceUID` 执行保留替换 |
-| `POST /v1/virtual-mic/stop` | 停止虚拟麦克风会话（返回基础状态，不含 4 个 GET-only 模式键）；若当前为 `demandMode:"on"` 则降级为 `"auto"`，并抑制当前消费者区间直至清零或重连；重复 stop 安全 |
+| `POST /v1/virtual-mic/start` | `{}` 或 `{"duration":3600}`（10–21600 秒，默认 3600；Linux 支持可选 `language` 默认 `"en-US"` 与客户端指定 `sid`（非空且无控制字符，≤128 字符，可用于超时清理归属），并向后兼容忽略 Mac 字段 `deviceUID`/`channel`/`clientOperationID`）；仅返回基础状态，**不含** 4 个 GET-only 模式键（Linux 14 键，macOS 28 键）。若按需会话已就绪，同语言（Linux）或同主目标（macOS）就地升级为手动持有（返回当前活动 `sid`），不同语言或显式其他 `deviceUID` 执行保留替换 |
+| `POST /v1/virtual-mic/stop` | 停止虚拟麦克风会话（返回基础状态，不含 4 个 GET-only 模式键）；可选传 `{"sid":"..."}` 按会话归属停止（不匹配或已过期时返回 `409` 且不干扰当前会话或降级 `demandMode`，空白／非法 `sid` 返回 `400`）；省略 `sid` 沿用旧版幂等停止，若当前为 `demandMode:"on"` 则降级为 `"auto"`，并抑制当前消费者区间直至清零或重连 |
 
 - **`activeConsumers` 平台语义：** Linux 报告 `openrayneo.channel1` 非 monitor 端口上当前活跃且未被排除的独立消费节点精确计数（`0, 1, 2, ...`）；macOS 报告驱动级活跃 I/O 存在指示（空闲为 `0`，有任意客户端占用 I/O 时 `>= 1`；v0.4.0 通过 `'ORCS'` 无损感知 `0->1`/`1->0` 翻转，v0.3.0 回退 `IsRunningSomewhere` 0/1 采样，不承诺精确多进程基数）。
 - **实时音频源切换（`sourceMode`）：** `wearer`（通道 1 骨传导）、`ambient`（通道 2 环境声，单路回退通道 1）、`mix`（`0.5*ch1 + 0.5*ch2` 限幅混音）在下一帧 `0x17` 双路 Opus 包生效，不重启音频设备、不更换 SID，不影响 `0x0d` 原生单路或 WAV 录音。macOS 显式 `{"deviceUID":"...","channel":1|2}` 仍可定向至隐藏的 `com.openrayneo.microphone.channel2` 或第三方虚拟双工设备（非法 `deviceUID`/`channel` 返回 `400` 且零副作用）。
@@ -301,7 +315,7 @@ WAV 是单个持续追加的 48 kHz、16-bit 双声道文件，默认在 `~/Musi
   - `/v1/virtual-mic/stop`：仅停止虚拟麦克风会话（macOS 上遇到 ASR/WAV 或助手收音返回 `409`；Linux 上无目标空闲调用返回 `200` 并保留进行中的 `0x0d` 原生单路收音）。
   - `/v1/assistant-audio/stop`：仅停止 `/v1/assistant-audio/start` 启动的助手收音会话。
   - `/v1/prompts/stop`：停止共享提示音频会话（虚拟麦克风或助手收音）或纯文字提示会话（纯文字提示返回 `202`；macOS 上遇到不匹配或 ASR/WAV 返回 `409`）。
-  - macOS 显式停止携带 `sid` 时必须为非空字符串（否则 `400`），不匹配当前会话返回 `409`。转送不保存 WAV、不执行 ASR、不修改系统默认输入/输出，与 `/v1/prompts/text` 共用实时提示页；短暂无音频或输出重配会保留页面（`audioState` 为 `waiting`/`recovering`），macOS 可用 `POST /v1/virtual-mic/recover` 在同一 SID 内重试输出并重置解码器；独立字幕、提词器与 ASR/录音仍互斥。声道归属取决于会话格式和 decoder 输出，单声道来源不能仅靠复制成双路就获得两种身份。
+  - 显式停止携带 `sid` 时（macOS 与 Linux 均支持）必须为非空字符串且不含控制字符（否则 `400`），不匹配当前会话返回 `409` 且不误停其他客户端会话；省略 `sid` 时保留旧版兼容行为。转送不保存 WAV、不执行 ASR、不修改系统默认输入/输出，与 `/v1/prompts/text` 共用实时提示页；短暂无音频或输出重配会保留页面（`audioState` 为 `waiting`/`recovering`），macOS 可用 `POST /v1/virtual-mic/recover` 在同一 SID 内重试输出并重置解码器；独立字幕、提词器与 ASR/录音仍互斥。声道归属取决于会话格式和 decoder 输出，单声道来源不能仅靠复制成双路就获得两种身份。
 
 ## 全天智记诊断（仅按要求使用）
 

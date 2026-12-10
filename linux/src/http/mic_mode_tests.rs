@@ -404,3 +404,69 @@ async fn stop_endpoints_return_504_on_exit_timeout_and_on_admission_timeout_with
     assert_eq!((st, disc_body["running"].clone()), (200, json!(false)));
     inbound_loop.abort();
 }
+
+#[tokio::test]
+async fn sid_scoped_virtual_mic_and_prompts_stop_and_device_handoff() {
+    use crate::session::MicModePatch;
+    use crate::types::DemandMode;
+
+    let (server, c, t, a) = serve().await;
+    let addr = server.addr;
+
+    // Invalid SID validation -> 400.
+    for path in ["/v1/virtual-mic/start", "/v1/virtual-mic/stop", "/v1/prompts/stop"] {
+        assert_eq!(post_raw_body(addr, path, br#"{"sid":""}"#).await.0, 400);
+        assert_eq!(post_raw_body(addr, path, br#"{"sid":"   "}"#).await.0, 400);
+        assert_eq!(post_raw_body(addr, path, br#"{"sid":"bad\nid"}"#).await.0, 400);
+        assert_eq!(post_raw_body(addr, path, br#"{"sid":123}"#).await.0, 400);
+    }
+    assert_eq!(post_raw_body(addr, "/v1/virtual-mic/stop", br#"{"sid":"idle-sid"}"#).await.0, 409);
+
+    // Client-supplied SID start + stale SID 409 preserves active session & demandMode=on.
+    c.set_mic_mode(MicModePatch { demand_mode: Some(DemandMode::On), ..Default::default() }).await;
+    t.clear();
+    let start_task = tokio::spawn(async move {
+        post_raw_body(addr, "/v1/virtual-mic/start", br#"{"sid":"client-sid-1","duration":60}"#).await
+    });
+    assert_eq!(t.wait_frame(PR, 1).await.json.unwrap()["sid"], json!("client-sid-1"));
+    c.handle_inbound(inbound(PR, 2, Some(json!({"sid": "client-sid-1", "code": 1})), None));
+    let (st, vm) = start_task.await.unwrap();
+    assert_eq!((st, vm["sid"].clone()), (200, json!("client-sid-1")));
+
+    assert_eq!(post_raw_body(addr, "/v1/virtual-mic/stop", br#"{"sid":"stale-sid"}"#).await.0, 409);
+    assert_eq!(post_raw_body(addr, "/v1/prompts/stop", br#"{"sid":"stale-sid"}"#).await.0, 409);
+    assert_eq!(c.mic_mode_status()["demandMode"], "on", "stale sid 409 must not downgrade demandMode");
+    assert_eq!(c.virtual_mic_status()["running"], json!(true));
+
+    let (st, stopped) = post_raw_body(addr, "/v1/virtual-mic/stop", br#"{"sid":"client-sid-1"}"#).await;
+    assert_eq!((st, stopped["running"].clone(), stopped["sid"].clone()), (200, json!(false), Value::Null));
+    assert_eq!(post_raw_body(addr, "/v1/virtual-mic/stop", br#"{"sid":"client-sid-1"}"#).await.0, 409);
+
+    // Scoped /v1/prompts/stop also closes a matching PromptAlert and rejects mismatched SID.
+    t.clear();
+    let alert_task = tokio::spawn(async move {
+        post_raw_body(addr, "/v1/notifications", br#"{"title":"Hi","body":"Alert","mode":"prompt"}"#).await
+    });
+    let alert_sid = t.wait_frame(PR, 1).await.json.unwrap()["sid"].as_str().unwrap().to_string();
+    c.handle_inbound(inbound(PR, 2, Some(json!({"sid": alert_sid, "code": 1})), None));
+    assert_eq!(alert_task.await.unwrap().0, 202);
+    assert_eq!(post_raw_body(addr, "/v1/prompts/stop", br#"{"sid":"wrong-alert"}"#).await.0, 409);
+    let body = serde_json::to_vec(&json!({"sid": alert_sid})).unwrap();
+    assert_eq!(post_raw_body(addr, "/v1/prompts/stop", &body).await.0, 200);
+
+    // POST /v1/device/handoff stops an active session, suspends recovery, and releases the link.
+    t.clear();
+    let s2 = tokio::spawn(async move {
+        post_raw_body(addr, "/v1/prompts/start", br#"{"microphone_enabled":true,"sid":"handoff-sid"}"#).await
+    });
+    assert_eq!(t.wait_frame(PR, 1).await.json.unwrap()["sid"], json!("handoff-sid"));
+    c.handle_inbound(inbound(PR, 2, Some(json!({"sid": "handoff-sid", "code": 1})), None));
+    assert_eq!(s2.await.unwrap().0, 200);
+    t.clear();
+    let (st, diag) = post_raw_body(addr, "/v1/device/handoff", b"").await;
+    assert_eq!(st, 200);
+    assert_eq!((diag["dataChannelReady"].clone(), diag["recoverySuspended"].clone()), (json!(false), json!(true)));
+    assert_eq!(t.handoffs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(a.mode(), None);
+    assert!(t.frames().iter().any(|m| m.protocol_id == PR && m.message_type == Some(3)));
+}

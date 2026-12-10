@@ -330,6 +330,20 @@ impl SessionCoordinator {
         self.transport.diagnostics()
     }
 
+    /// Gracefully stops any active session, suspends background recovery, and drops
+    /// the active BLE link so another host (e.g. macOS) can connect immediately.
+    pub async fn handoff(&self) -> TransportDiagnostics {
+        self.transport.suspend_recovery().await;
+        let _ = tokio::time::timeout(self.stop_admission_timeout, async {
+            let _ = self.stop_prompts_http(None).await;
+            let _ = self.stop_native(None).await;
+            self.stop_captions_any().await;
+        })
+        .await;
+        self.transport.handoff_disconnect().await;
+        self.transport.diagnostics()
+    }
+
     /// `0x15` HUD notification; allowed in every connected state (non-exclusive).
     pub async fn post_notification(
         &self,
