@@ -13,7 +13,13 @@ from agy_session import AGY_MODES
 
 DEFAULT_UI_HOST, DEFAULT_UI_PORT, MAX_BODY_BYTES, DEFAULT_SSE_KEEPALIVE_S = "127.0.0.1", 8766, 262_144, 15.0
 _HTML_FILENAME, _NONCE_PLACEHOLDER, _CLOSING = "remote_ui.html", "__CSP_NONCE__", (503, "closing", "server shutting down")
-_ROUTES = {"/": ("GET",), "/api/state": ("GET",), "/api/events": ("GET",), "/api/message": ("POST",), "/api/cancel": ("POST",), "/api/reset": ("POST",), "/api/mode": ("POST",)}
+_ASSETS = {"/remote_ui.css": ("remote_ui.css", "text/css; charset=utf-8"), "/remote_ui.js": ("remote_ui.js", "text/javascript; charset=utf-8")}
+_ROUTES = {
+    "/": ("GET",), "/remote_ui.css": ("GET",), "/remote_ui.js": ("GET",),
+    "/api/state": ("GET",), "/api/events": ("GET",), "/api/message": ("POST",),
+    "/api/cancel": ("POST",), "/api/reset": ("POST",), "/api/mode": ("POST",),
+    "/api/model": ("POST",), "/api/usage/refresh": ("POST",),
+}
 _BASE_HDRS = (("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"))
 _SSE_HDRS = (("Content-Type", "text/event-stream; charset=utf-8"), ("Cache-Control", "no-cache, no-store"), ("X-Accel-Buffering", "no"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"))
 __all__ = ["DEFAULT_SSE_KEEPALIVE_S", "DEFAULT_UI_HOST", "DEFAULT_UI_PORT", "MAX_BODY_BYTES", "RemoteUIServer", "StagedUI", "activate_companion_ui", "add_ui_flags", "prepare_companion_ui", "shutdown_companion_ui", "validate_loopback_host", "validate_ui_args", "validate_ui_token"]
@@ -185,10 +191,15 @@ class _CompanionUIHandler(BaseHTTPRequestHandler):
         if (allowed := _ROUTES.get(path)) is None: return self._send_err(404, "not_found", "endpoint not found")
         if self.command not in allowed: return self._send_err(405, "method_not_allowed", "method not allowed", {"Allow": ", ".join(allowed)})
         if path == "/": self._handle_index()
+        elif path in _ASSETS: self._handle_asset(*_ASSETS[path])
         elif path == "/api/state": self._send_json(200, self.server.hub.snapshot())
         elif path == "/api/events": self._handle_events()
         else: self._handle_post(path)
     do_GET = do_POST = do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _dispatch
+    def _handle_asset(self, filename: str, ctype: str) -> None:
+        try: data = self.server._html_path.with_name(filename).read_bytes()
+        except OSError: return self._send_err(500, "ui_unavailable", "companion UI asset not found")
+        self._send_bytes(200, data, ctype)
     def _handle_index(self) -> None:
         try: template = self.server._html_path.read_text(encoding="utf-8")
         except OSError: return self._send_err(500, "ui_unavailable", "companion UI asset not found")
@@ -227,7 +238,7 @@ class _CompanionUIHandler(BaseHTTPRequestHandler):
             if q is not None: _call_quiet(srv.hub.unsubscribe, q)
             with srv._sse_lock: srv._sse_clients.pop(self.connection, None); srv._sse_threads.discard(thread)
     def _handle_post(self, path: str) -> None:
-        body, err = self._read_json_body(allow_empty=path in ("/api/cancel", "/api/reset"))
+        body, err = self._read_json_body(allow_empty=path in ("/api/cancel", "/api/reset", "/api/usage/refresh"))
         if err is not None: return self._send_err(*err)
         assert body is not None
         try:
@@ -242,6 +253,11 @@ class _CompanionUIHandler(BaseHTTPRequestHandler):
             elif path == "/api/mode":
                 if not isinstance(mode := body.get("mode"), str) or mode not in AGY_MODES: return self._send_err(400, "invalid_request", f"mode must be one of {', '.join(AGY_MODES)}")
                 self._send_json(200, self.server.hub.set_mode(mode))
+            elif path == "/api/model":
+                if not isinstance(model := body.get("model"), str): return self._send_err(400, "invalid_request", "model must be a string")
+                self._send_json(200, self.server.hub.set_model(model))
+            elif path == "/api/usage/refresh":
+                self._send_json(200, self.server.hub.refresh_usage(force=True))
         except ValueError as exc: self._send_err(400, "invalid_request", str(exc) or "invalid request")
         except Exception as exc:
             if (kind := _hub_error_kind(exc)) == "busy": self._send_err(409, "busy", str(exc) or "hub is busy")

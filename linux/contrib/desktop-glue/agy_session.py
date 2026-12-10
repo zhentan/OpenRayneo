@@ -6,25 +6,20 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, replace
-import ctypes, json, math, os, queue, select, shlex, signal, subprocess, sys, threading, time
+import json, math, os, queue, select, shlex, subprocess, sys, threading, time
 from typing import Any, Callable, Sequence
+from agy_meta import (_disarm_watchdog, _linux_pdeathsig_preexec, _start_pgid_watchdog,
+                      extract_turn_metrics, validate_model_id)
 from voice_agent_responder import (AGENT_POLL_S, AgentCommandError, AgentTimeoutError, TurnCancelledError,
                                    _child_env, _close_pipes, _decode, _stop_process_group)
 
 AGY_MODES: tuple[str, ...] = ("accept-edits", "plan", "auto")
 DEFAULT_AGY_MODE, DEFAULT_AGY_TIMEOUT_S = "accept-edits", 180.0
-_NON_TOOL = frozenset({"agent_response", "thinking", "thought", "reasoning", "user", "system", "plan"})
+_NON_TOOL = frozenset({"agent_response", "thinking", "thought", "reasoning", "user", "system", "plan", "user_input", "system_message", "checkpoint", "ephemeral_message", "conversation_history"})
 _TERMINAL = frozenset({"done", "completed", "complete", "finished", "succeeded", "success", "failed", "failure", "error", "cancelled", "canceled", "denied", "skipped", "aborted"})
 _STATE_ALIAS = {"completed": "done", "complete": "done", "finished": "done", "succeeded": "done", "success": "done", "failed": "error", "failure": "error", "cancelled": "canceled"}
 _DETAIL_KEYS = ("CommandLine", "command", "cmd", "Path", "AbsolutePath", "TargetFile", "SearchPath", "DirectoryPath", "file_path", "path", "Query", "query", "Pattern", "pattern", "Url", "url", "Role", "TypeName", "Description", "description", "summary", "title")
 _SUB_KEYS = ("Role", "role", "name", "subagent_name", "agent_name", "agent", "agent_type", "TypeName", "type_name", "type", "id")
-_PR_SET_PDEATHSIG = 1
-_PGID_WATCHDOG_SH = (
-    'IFS= read -r m || true; [ "$m" = "ok" ] && exit 0; '
-    'kill -TERM -"$1" 2>/dev/null || true; '
-    'i=0; while [ "$i" -lt 6 ] && kill -0 -"$1" 2>/dev/null; do sleep 0.05; i=$((i+1)); done; '
-    'kill -KILL -"$1" 2>/dev/null || true'
-)
 __all__ = ["AGY_MODES", "DEFAULT_AGY_MODE", "DEFAULT_AGY_TIMEOUT_S", "SessionBusyError", "AgySessionInfo", "ToolActivity", "parse_stream_event", "format_tool_status", "format_handoff_banner", "AgySession"]
 
 
@@ -39,26 +34,6 @@ def _compact(text: str, limit: int = 48) -> str:
     return s if len(s) <= limit else s[: max(1, limit - 3)].rstrip() + "..."
 def _cid(obj: dict[str, Any], payload: Any = None) -> str:
     return _first_str(payload, ("conversation_id", "conversationId")) or _first_str(obj, ("conversation_id", "conversationId"))
-def _start_pgid_watchdog(pgid: int) -> tuple[Any, int] | None:
-    if not sys.platform.startswith("linux") or pgid <= 0: return None
-    r_fd, w_fd = os.pipe()
-    try:
-        wd = subprocess.Popen(["/bin/sh", "-c", _PGID_WATCHDOG_SH, "_", str(pgid)], stdin=r_fd,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True, env=_child_env())
-    except OSError:
-        os.close(r_fd); os.close(w_fd); return None
-    os.close(r_fd)
-    return wd, w_fd
-def _disarm_watchdog(wd: tuple[Any, int] | None) -> None:
-    if wd is None: return
-    proc, w_fd = wd
-    for op in (lambda: os.write(w_fd, b"ok\n"), lambda: os.close(w_fd)):
-        try: op()
-        except OSError: pass
-    try: proc.wait(timeout=1.0)
-    except (OSError, subprocess.TimeoutExpired):
-        try: proc.kill(); proc.wait(timeout=0.5)
-        except OSError: pass
 def _reap(proc: Any, err_t: threading.Thread | None = None, wd: tuple[Any, int] | None = None) -> None:
     if proc is not None:
         _stop_process_group(proc); _close_pipes(proc)
@@ -75,20 +50,6 @@ def _drain_stderr(proc: Any, err_buf: deque[str], on_eof: Callable[[Any], None] 
         pass
     finally:
         if on_eof is not None: on_eof(proc)
-
-def _linux_pdeathsig_preexec(parent_pid: int) -> Callable[[], None] | None:
-    if not sys.platform.startswith("linux"): return None
-    try:
-        prctl = ctypes.CDLL(None).prctl
-        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
-        prctl.restype = ctypes.c_int
-    except (OSError, AttributeError):
-        return None
-    def _preexec() -> None:
-        os.setsid()
-        prctl(_PR_SET_PDEATHSIG, int(signal.SIGTERM), 0, 0, 0)
-        if os.getppid() != parent_pid: os.kill(os.getpid(), signal.SIGTERM)
-    return _preexec
 def _read_chunk(fd: int) -> bytes:
     try: return os.read(fd, 4096)
     except OSError: return b""
@@ -107,6 +68,7 @@ class AgySessionInfo:
     num_turns: int = 0; active_tool: str = ""; subagents: tuple[str, ...] = ()
     needs_initial_system_prompt: bool = True; last_error: str = ""
     last_tool_activity: ToolActivity | None = None
+    permission_mode: str = ""; skip_permissions: bool = False; last_turn_metrics: dict[str, Any] | None = None
 
 def parse_stream_event(line: str) -> dict[str, Any] | None:
     """Parse one NDJSON line emitted by ``agy --output-format stream-json``."""
@@ -204,8 +166,7 @@ def _assemble_result_answer(res: dict[str, Any], step_texts: list[str]) -> str:
     return answer
 
 def _canonical_delta(step_texts: list[str]) -> str:
-    if not step_texts:
-        return ""
+    if not step_texts: return ""
     prior, active = "\n".join(s.rstrip() for s in step_texts[:-1] if s.strip()), step_texts[-1].rstrip()
     return f"{prior}\n{active}" if (prior and active) else (active or prior)
 
@@ -232,8 +193,10 @@ class AgySession:
         if not math.isfinite(timeout) or timeout <= 0: raise ValueError("timeout_s must be finite and positive")
         self._agy_cmd, self.cwd, self.mode, self.timeout_s = tuple(cmd), (os.fspath(cwd) if cwd is not None else os.getcwd()), mode, timeout
         self._project = project.strip() if isinstance(project, str) and project.strip() else None
-        self._model = model.strip() if isinstance(model, str) and model.strip() else None
+        self._model = validate_model_id(model)
+        self._detected_model: str | None = None
         self._resume_id, self._continue_last, self._skip_permissions = clean_resume, bool(continue_last), bool(skip_permissions)
+        self._permission_mode, self._last_turn_metrics = ("always-proceed" if self._skip_permissions else ""), None
         self._on_state, self._on_activity, self._popen = on_state, on_activity, popen
         self._log_fn = log_fn if log_fn is not None else (lambda m: print(f"[agy_session] {m}", file=sys.stderr, flush=True))
         self._turn_lock, self._proc_lock = threading.Lock(), threading.Lock()
@@ -252,6 +215,10 @@ class AgySession:
     def needs_initial_system_prompt(self) -> bool: return self.snapshot().needs_initial_system_prompt
     @property
     def pid(self) -> int | None: return self.snapshot().pid
+    @property
+    def agy_cmd(self) -> tuple[str, ...]: return self._agy_cmd
+    @property
+    def skip_permissions(self) -> bool: return self._skip_permissions
 
     def _clear_proc_locked(self) -> tuple[Any, threading.Thread | None, tuple[Any, int] | None]:
         proc, err_t, wd = self._proc, self._stderr_thread, self._watchdog
@@ -266,10 +233,11 @@ class AgySession:
         alive = self._proc is not None and self._proc.poll() is None
         sub_flat = tuple(dict.fromkeys(w for ws in self._active_subagents.values() for w in ws))
         return AgySessionInfo(
-            self._state, self._conversation_id, self.cwd, self.mode, self._model, self._project,
+            self._state, self._conversation_id, self.cwd, self.mode, self._model or self._detected_model, self._project,
             getattr(self._proc, "pid", None) if alive else None, alive, self._num_turns,
-            next(reversed(self._active_tools.values()), ""), sub_flat,
-            self._needs_initial_system_prompt, self._last_error, last_tool_activity,
+            next(reversed(self._active_tools.values()), ""), sub_flat, self._needs_initial_system_prompt,
+            self._last_error, last_tool_activity, self._permission_mode, self._skip_permissions,
+            dict(self._last_turn_metrics) if self._last_turn_metrics else None,
         )
     def snapshot(self) -> AgySessionInfo:
         with self._proc_lock: return self._snapshot_locked()
@@ -279,16 +247,18 @@ class AgySession:
         for flag, val in (("--project", self._project), ("--model", self._model), ("--resume", resume_id)):
             if val: argv.extend((flag, val))
         return [*argv, "--continue"] if (not resume_id and continue_last) else argv
-    def _record_cid(self, cid: str, *, always_snap: bool = False) -> AgySessionInfo | None:
+    def _record_cid(self, cid: str, *, always_snap: bool = False, init_obj: Any = None) -> AgySessionInfo | None:
         with self._proc_lock:
             banner, changed = None, False
             if always_snap: self._needs_initial_system_prompt = False
+            if isinstance(init_obj, dict):
+                if pm := _first_str(init_obj, ("permission_mode", "permissionMode")): self._permission_mode = pm
+                if dm := _first_str(init_obj, ("model", "model_id", "modelId")): self._detected_model = dm
             if cid:
                 changed = (self._conversation_id != cid) or self._needs_initial_system_prompt
                 self._conversation_id, self._needs_initial_system_prompt = cid, False
                 if cid not in self._announced_cids:
-                    self._announced_cids.add(cid)
-                    banner = format_handoff_banner(cid)
+                    self._announced_cids.add(cid); banner = format_handoff_banner(cid)
             snap = self._snapshot_locked() if (always_snap or changed) else None
         if banner: self._log_fn(banner)
         return snap
@@ -368,24 +338,31 @@ class AgySession:
             return self._finish_locked(last_error=last_error)
     def start(self) -> int | None:
         with self._turn_lock: return getattr(self._spawn_if_needed()[0], "pid", None)
-    def set_mode(self, mode: str) -> AgySessionInfo:
-        """Switch ``agy`` permission mode while idle; detaches & reaps idle warm child, keeping cid."""
-        if mode not in AGY_MODES:
-            raise ValueError(f"invalid agy mode {mode!r}; expected one of {', '.join(AGY_MODES)}")
-        if not self._turn_lock.acquire(blocking=False):
-            raise SessionBusyError("cannot change mode while a turn is active")
+    def _reconfigure_idle(self, busy_msg: str, update_locked: Callable[[], bool]) -> AgySessionInfo:
+        if not self._turn_lock.acquire(blocking=False): raise SessionBusyError(busy_msg)
         try:
             with self._proc_lock:
-                if self.mode == mode:
-                    return self._snapshot_locked()
-                self.mode = mode
+                if not update_locked(): return self._snapshot_locked()
                 proc, err_t, wd = self._clear_proc_locked()
                 snap = self._snapshot_locked()
             _reap(proc, err_t, wd)
         finally:
             self._turn_lock.release()
-        _emit(self._on_state, None, snap)
-        return snap
+        _emit(self._on_state, None, snap); return snap
+    def set_mode(self, mode: str) -> AgySessionInfo:
+        """Switch ``agy`` permission mode while idle; detaches & reaps idle warm child, keeping cid."""
+        if mode not in AGY_MODES: raise ValueError(f"invalid agy mode {mode!r}; expected one of {', '.join(AGY_MODES)}")
+        def _upd() -> bool:
+            if self.mode == mode: return False
+            self.mode = mode; return True
+        return self._reconfigure_idle("cannot change mode while a turn is active", _upd)
+    def set_model(self, model: str | None) -> AgySessionInfo:
+        """Switch ``agy --model`` while idle; detaches & reaps idle warm child, keeping cid."""
+        clean = validate_model_id(model)
+        def _upd() -> bool:
+            if self._model == clean: return False
+            self._model, self._detected_model = clean, None; return True
+        return self._reconfigure_idle("cannot change model while a turn is active", _upd)
     def cancel(self, *, cancel_event: threading.Event | None = None) -> bool:
         """Cancel active turn (optionally scoped to ``cancel_event``); retires proc before unlock."""
         snap = None
@@ -416,7 +393,7 @@ class AgySession:
             with self._proc_lock:
                 proc, err_t, wd = self._clear_proc_locked()
                 if clear_meta:
-                    self._conversation_id = self._resume_id = None
+                    self._conversation_id = self._resume_id = self._last_turn_metrics = None
                     self._continue_last, self._num_turns, self._needs_initial_system_prompt = False, 0, True
                     self._announced_cids.clear()
                 snap = self._finish_locked()
@@ -446,7 +423,7 @@ class AgySession:
             if is_cancelled(): raise TurnCancelledError("turn cancelled before start")
             with self._proc_lock:
                 self._turn_active, self._turn_cancel, self._active_cancel_event = True, turn_cancel, cancel_event
-                self._state, self._last_error, self._active_tools, self._active_subagents = "thinking", "", {}, {}
+                self._state, self._last_error, self._active_tools, self._active_subagents, self._last_turn_metrics = "thinking", "", {}, {}, None
             try:
                 try:
                     proc, buf, err_buf, err_t = self._spawn_if_needed()
@@ -497,7 +474,7 @@ class AgySession:
             if is_cancelled() or (ev := parse_stream_event(line)) is None: return False, ""
             kind = ev["event"]
             if kind == "init":
-                _emit(self._on_state, on_state, self._record_cid(_cid(ev, ev.get("init")), always_snap=True))
+                _emit(self._on_state, on_state, self._record_cid(_cid(ev, ev.get("init")), always_snap=True, init_obj=ev.get("init")))
             elif kind == "step_update" and isinstance(upd := ev.get("step_update"), dict):
                 snap = self._record_cid(_cid(ev, upd))
                 if upd.get("step_type") == "agent_response" and isinstance(delta := upd.get("text_delta"), str) and delta:
@@ -560,7 +537,9 @@ class AgySession:
                 self._record_cid(_cid(ev, res))
                 try: answer = _assemble_result_answer(res, step_texts)
                 except AgentCommandError as err: _abort(AgentCommandError, str(err), reap=False, err_text=str(err))
-                with self._proc_lock: snap = self._finish_locked(bump_turns=True)
+                with self._proc_lock:
+                    self._last_turn_metrics = extract_turn_metrics(res)
+                    snap = self._finish_locked(bump_turns=True)
                 _emit(self._on_state, on_state, snap)
                 return True, answer
             return False, ""
