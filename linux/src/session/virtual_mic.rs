@@ -285,6 +285,7 @@ impl SessionCoordinator {
         snap: &ConsumerSnapshot, pending_tx: &mut Option<oneshot::Sender<AcceptResult>>,
     ) -> Result<ClaimDecision, BridgeError> {
         if inner.shutting_down { return Err(BridgeError::service_unavailable("daemon is shutting down")); }
+        if inner.handoff_depth > 0 { return Err(BridgeError::service_unavailable("Disconnected for handoff")); }
         if !inner.coord_ready { return Err(BridgeError::service_unavailable("glasses data channel is not ready")); }
         match origin {
             StartOrigin::Manual | StartOrigin::ManualReplacement { .. } => {

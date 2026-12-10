@@ -220,8 +220,14 @@ impl SessionCoordinator {
     }
 
     pub(super) fn require_connected(&self) -> Result<(), BridgeError> {
-        if self.lock().shutting_down {
-            return Err(BridgeError::service_unavailable("daemon is shutting down"));
+        {
+            let inner = self.lock();
+            if inner.shutting_down {
+                return Err(BridgeError::service_unavailable("daemon is shutting down"));
+            }
+            if inner.handoff_depth > 0 {
+                return Err(BridgeError::service_unavailable("Disconnected for handoff"));
+            }
         }
         if self.transport.diagnostics().data_channel_ready {
             Ok(())
@@ -338,8 +344,14 @@ impl SessionCoordinator {
         struct HandoffGuard<'a>(&'a SessionCoordinator);
         impl Drop for HandoffGuard<'_> {
             fn drop(&mut self) {
-                let mut inner = self.0.lock();
-                inner.handoff_depth = inner.handoff_depth.saturating_sub(1);
+                let done = {
+                    let mut inner = self.0.lock();
+                    inner.handoff_depth = inner.handoff_depth.saturating_sub(1);
+                    inner.handoff_depth == 0
+                };
+                if done {
+                    self.0.demand_notify.notify_one();
+                }
             }
         }
         {
@@ -363,7 +375,8 @@ impl SessionCoordinator {
         if !diag.data_channel_ready {
             let sync_gen = {
                 let inner = self.lock();
-                (inner.coord_ready || inner.state != SessionState::Idle || inner.native.active)
+                (inner.coord_generation <= diag.connection_generation
+                    && (inner.coord_ready || inner.state != SessionState::Idle || inner.native.active))
                     .then_some(inner.coord_generation)
             };
             if let Some(gen) = sync_gen {

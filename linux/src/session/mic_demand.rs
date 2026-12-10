@@ -234,6 +234,9 @@ pub(super) fn check_submit_pre_audio(
     if inner.shutting_down {
         return Err(BridgeError::service_unavailable("daemon is shutting down"));
     }
+    if inner.handoff_depth > 0 {
+        return Err(BridgeError::service_unavailable("Disconnected for handoff"));
+    }
     if inner.state != SessionState::VirtualMic(sid.to_string())
         || inner.vm.reservation_id != my_res_id
         || inner.vm.connection_generation != expected_gen

@@ -149,6 +149,7 @@ async fn wait_discovery_stopped(adapter: &bluer::Adapter) {
 pub(crate) async fn locate_device(
     adapter: &bluer::Adapter,
     config: &BleTransportConfig,
+    abort: Option<(&tokio::sync::Notify, &(dyn Fn() -> bool + Sync))>,
 ) -> Result<Device, BridgeError> {
     let mac_filter = config.mac_filter.as_deref().map(str::trim);
     let known_addrs = adapter
@@ -184,6 +185,10 @@ pub(crate) async fn locate_device(
         }
     }
 
+    if abort.is_some_and(|(_, f)| f()) {
+        return Err(BridgeError::service_unavailable("Recovery suspended"));
+    }
+
     let found = {
         let events = adapter
             .discover_devices_with_changes()
@@ -202,13 +207,15 @@ pub(crate) async fn locate_device(
             }
             Err(BridgeError::service_unavailable("BLE scan ended"))
         };
-        tokio::time::timeout(Duration::from_secs(8), scan)
-            .await
-            .unwrap_or_else(|_| {
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(abort) => Err(BridgeError::service_unavailable("Recovery suspended")),
+            res = tokio::time::timeout(Duration::from_secs(8), scan) => res.unwrap_or_else(|_| {
                 Err(BridgeError::service_unavailable(
                     "No RayNeo iO BLE peripheral found. Check glasses are unfolded and disconnected from phone.",
                 ))
-            })
+            }),
+        }
     };
     wait_discovery_stopped(adapter).await;
     found
@@ -515,13 +522,7 @@ pub(crate) async fn establish(
     };
     let local_addr = adapter.address().await.map_err(bt_err("Adapter address"))?;
     phase("discovering");
-    let device = tokio::select! {
-        biased;
-        _ = wait_cancelled(abort) => {
-            return Err(BridgeError::service_unavailable("Recovery suspended"));
-        }
-        res = locate_device(&adapter, config) => res?,
-    };
+    let device = locate_device(&adapter, config, abort).await?;
     if abort.is_some_and(|(_, f)| f()) {
         return Err(BridgeError::service_unavailable("Recovery suspended"));
     }

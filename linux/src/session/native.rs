@@ -187,6 +187,9 @@ impl SessionCoordinator {
             if inner.shutting_down {
                 return Err(BridgeError::service_unavailable("daemon is shutting down"));
             }
+            if inner.handoff_depth > 0 {
+                return Err(BridgeError::service_unavailable("Disconnected for handoff"));
+            }
             let id = match (&inner.state, wake_id) {
                 (SessionState::NativeWakeReady(id), Some(w)) if id == w => id.clone(),
                 _ => {
@@ -234,6 +237,7 @@ impl SessionCoordinator {
         let owner_id = {
             let mut inner = self.lock();
             if inner.shutting_down
+                || inner.handoff_depth > 0
                 || inner.state != SessionState::NativeCapturing(id.clone())
                 || inner.native.capture_gen != capture_gen
             {

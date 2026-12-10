@@ -488,13 +488,21 @@ async fn handoff_stops_active_session_before_releasing_ble_link() {
         "handoff must send 0x17 exit before disconnecting BLE"
     );
 
-    // Reconnect + NativeWakeReady -> handoff synchronously clears native wake before returning.
+    // Reconnect + NativeWakeReady -> manual starts blocked while handoff_depth > 0,
+    // and handoff synchronously clears native wake before returning.
     t.bump_generation();
     c.handle_inbound(InboundEvent::LinkReady { generation: 2, handshake: vec![] });
     c.handle_inbound(crate::http::test_support::inbound_gen(
         2, NA, 1, Some(json!({"rc": 1, "mode": 1})), None,
     ));
+    let id = c.native_snapshot()["wakeID"].as_str().unwrap().to_string();
     assert_eq!(c.native_snapshot()["active"], json!(true));
+    c.lock().handoff_depth = 1;
+    assert_eq!(c.start_virtual_mic(None, None).await.unwrap_err().status, 503);
+    assert_eq!(c.start_native(Some(&id), None).await.unwrap_err().status, 503);
+    assert_eq!(c.start_captions(&Map::new()).await.unwrap_err().status, 503);
+    c.lock().handoff_depth = 0;
+
     let diag2 = c.handoff().await;
     assert!(!diag2.data_channel_ready);
     assert_eq!((c.state(), c.native_snapshot()["active"].clone()), (SessionState::Idle, json!(false)));
