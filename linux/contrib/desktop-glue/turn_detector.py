@@ -27,6 +27,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from typing import Callable
 
 SMART_TURN_REPO_ID = "pipecat-ai/smart-turn-v3"
@@ -530,14 +531,18 @@ def _run_live_test(args: argparse.Namespace, detector: SmartTurnDetector | None)
     try:
         while True:
             print(">>> Listening...", flush=True)
+            active_sid = None
             if client is not None:
-                client.start_virtual_mic(duration=120)
+                turn_sid = str(uuid.uuid4())
+                started = client.start_virtual_mic(duration=120, sid=turn_sid)
+                returned_sid = started.get("sid") if isinstance(started, dict) else None
+                active_sid = returned_sid if isinstance(returned_sid, str) and returned_sid else turn_sid
             try:
                 pcm = recorder.record(threading.Event())
             finally:
-                if client is not None:
+                if client is not None and active_sid:
                     try:
-                        client.stop_virtual_mic()
+                        client.stop_virtual_mic(active_sid)
                     except Exception as err:
                         cleanup_failed = True
                         print(f"[turn_detector] failed to stop glasses virtual mic: {err}", file=sys.stderr, flush=True)

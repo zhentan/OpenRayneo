@@ -281,6 +281,9 @@ impl SessionCoordinator {
                 if inner.shutting_down {
                     return Err(BridgeError::service_unavailable("daemon is shutting down"));
                 }
+                if inner.handoff_depth > 0 {
+                    return Err(BridgeError::service_unavailable("Disconnected for handoff"));
+                }
                 match &inner.state {
                     SessionState::PromptAlert(_) => true,
                     SessionState::Idle | SessionState::NativeWakeReady(_) => {
@@ -334,6 +337,9 @@ impl SessionCoordinator {
                 if inner.state == SessionState::Captions(sid.to_string()) && inner.caption.gen == my_gen {
                     if inner.shutting_down {
                         return Err(BridgeError::service_unavailable("daemon is shutting down"));
+                    }
+                    if inner.handoff_depth > 0 {
+                        return Err(BridgeError::service_unavailable("Disconnected for handoff"));
                     }
                     inner.caption.start_sent = true;
                     true

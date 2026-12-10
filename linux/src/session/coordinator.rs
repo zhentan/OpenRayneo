@@ -220,8 +220,14 @@ impl SessionCoordinator {
     }
 
     pub(super) fn require_connected(&self) -> Result<(), BridgeError> {
-        if self.lock().shutting_down {
-            return Err(BridgeError::service_unavailable("daemon is shutting down"));
+        {
+            let inner = self.lock();
+            if inner.shutting_down {
+                return Err(BridgeError::service_unavailable("daemon is shutting down"));
+            }
+            if inner.handoff_depth > 0 {
+                return Err(BridgeError::service_unavailable("Disconnected for handoff"));
+            }
         }
         if self.transport.diagnostics().data_channel_ready {
             Ok(())
@@ -328,6 +334,56 @@ impl SessionCoordinator {
     pub async fn suspend_recovery(&self) -> TransportDiagnostics {
         self.transport.suspend_recovery().await;
         self.transport.diagnostics()
+    }
+
+    /// Gracefully stops any active session, suspends background recovery, and drops
+    /// the active BLE link so another host (e.g. macOS) can connect immediately.
+    ///
+    /// Preserves `demandMode` and `DemandAuto` suppression state across reconnects.
+    pub async fn handoff(&self) -> TransportDiagnostics {
+        struct HandoffGuard<'a>(&'a SessionCoordinator);
+        impl Drop for HandoffGuard<'_> {
+            fn drop(&mut self) {
+                let done = {
+                    let mut inner = self.0.lock();
+                    inner.handoff_depth = inner.handoff_depth.saturating_sub(1);
+                    inner.handoff_depth == 0
+                };
+                if done {
+                    self.0.demand_notify.notify_one();
+                }
+            }
+        }
+        {
+            let mut inner = self.lock();
+            inner.handoff_depth = inner.handoff_depth.saturating_add(1);
+            if inner.replacement_token.is_some() {
+                inner.replacement_cancelled = true;
+            }
+        }
+        let _guard = HandoffGuard(self);
+        self.transport.suspend_recovery().await;
+        let _ = tokio::time::timeout(self.stop_admission_timeout, async {
+            self.stop_virtual_mic_with_reason(StopReason::Shutdown).await;
+            let _ = self.stop_prompt_alert().await;
+            self.stop_captions_any().await;
+            let _ = self.stop_native(None).await;
+        })
+        .await;
+        self.transport.handoff_disconnect().await;
+        let diag = self.transport.diagnostics();
+        if !diag.data_channel_ready {
+            let sync_gen = {
+                let inner = self.lock();
+                (inner.coord_generation <= diag.connection_generation
+                    && (inner.coord_ready || inner.state != SessionState::Idle || inner.native.active))
+                    .then_some(inner.coord_generation)
+            };
+            if let Some(gen) = sync_gen {
+                self.connection_lost(gen, "Disconnected for handoff");
+            }
+        }
+        diag
     }
 
     /// `0x15` HUD notification; allowed in every connected state (non-exclusive).

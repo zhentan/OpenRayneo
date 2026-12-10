@@ -577,3 +577,72 @@ async fn pairing_handoff_timeout_returns_503_and_sigterm_sends_exit_within_deadl
     assert!(t0.elapsed() < Duration::from_millis(180), "finish_shutdown must not overrun deadline");
     stuck.gate.notify_one();
 }
+
+#[tokio::test]
+async fn handoff_disconnect_suspends_recovery_and_releases_active_ble_link() {
+    let recovery_calls = Arc::new(AtomicU32::new(0));
+    let calls = recovery_calls.clone();
+    let t = BleTransport::with_recovery_attempt(
+        BleTransportConfig::default(),
+        Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(BridgeError::service_unavailable("unexpected recovery")) })
+        }),
+    );
+    *t.inner.supervisor.lock().unwrap() = RecoverySupervisor::new(fast_policy());
+    let mut rx = t.subscribe_inbound();
+    let sink = Arc::new(RecordingSink::default());
+    let _feed = install_fake_link(&t, sink.clone());
+    assert!(matches!(next_event(&mut rx).await, InboundEvent::LinkReady { generation: 1, .. }));
+
+    // suspend_recovery keeps the live BLE link connected.
+    t.suspend_recovery().await;
+    assert!(t.diagnostics().data_channel_ready);
+    assert!(!sink.released.load(Ordering::SeqCst));
+
+    // handoff_disconnect retires and releases the active BLE link without spawning recovery.
+    t.handoff_disconnect().await;
+    match next_event(&mut rx).await {
+        InboundEvent::ConnectionLost { generation: 1, reason } => assert!(reason.contains("handoff")),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(sink.released.load(Ordering::SeqCst), "handoff must release active BLE sink");
+    let d = t.diagnostics();
+    assert!(!d.data_channel_ready && !d.ble_ready && d.recovery_suspended);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(recovery_calls.load(Ordering::SeqCst), 0, "handoff must not spawn recovery");
+
+    // Calling handoff_disconnect again while disconnected keeps recoverySuspended phase.
+    t.handoff_disconnect().await;
+    assert_eq!(t.diagnostics().ble.phase, "recoverySuspended");
+
+    // In-flight Explicit connect (holding connect_lock + kick flag) is aborted by handoff_disconnect
+    // and cannot install its provisional link after handoff returns.
+    let t_handoff = Arc::new(t);
+    let start_epoch = {
+        let mut sup = t_handoff.inner.supervisor.lock().unwrap();
+        sup.resume_explicit();
+        t_handoff.inner.handoff_epoch.load(Ordering::SeqCst)
+    };
+    let kick_flag = t_handoff.inner.register_kick_cancel_for_epoch(Some(start_epoch)).unwrap();
+    let held_guard = t_handoff.inner.connect_lock.lock().await;
+    let h_task = tokio::spawn({
+        let t = t_handoff.clone();
+        async move { t.handoff_disconnect().await }
+    });
+    wait_until("handoff cancels kick flag", || kick_flag.load(Ordering::SeqCst)).await;
+    assert!(!h_task.is_finished(), "handoff must wait for connect_lock holder to exit");
+    let stale_sink = Arc::new(RecordingSink::default());
+    let stale_est = fake_established(stale_sink.clone(), Box::pin(futures::stream::pending()));
+    let err = t_handoff
+        .inner
+        .install_epoch(stale_est, ConnectMode::Explicit, Some(start_epoch), tokio::time::Instant::now() + Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 503);
+    assert!(stale_sink.released.load(Ordering::SeqCst), "stale explicit connect sink must be released");
+    drop(held_guard);
+    h_task.await.unwrap();
+    let d = t_handoff.diagnostics();
+    assert!(!d.data_channel_ready && d.recovery_suspended);
+}

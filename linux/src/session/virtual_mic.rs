@@ -37,6 +37,7 @@ enum ClaimDecision {
 #[derive(Default)]
 struct StopFilter<'a> {
     sid: Option<&'a str>,
+    strict_sid: bool,
     res_id: Option<u64>,
     owner: Option<u64>,
     own_rev: Option<u64>,
@@ -102,23 +103,55 @@ impl Drop for VmStartGuard {
     }
 }
 
+fn validate_sid(raw: &str) -> Result<String, BridgeError> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(BridgeError::bad_request(
+            "sid must be a non-empty string without control characters (max 128 chars)",
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(BridgeError::bad_request(
+            "sid must be a non-empty string without control characters (max 128 chars)",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 impl SessionCoordinator {
     /// Manual `0x17` virtual-mic start (`POST /v1/virtual-mic/start` and `/v1/prompts/start`).
     pub async fn start_virtual_mic(
         self: &Arc<Self>, duration: Option<i64>, language: Option<&str>,
     ) -> Result<Value, BridgeError> {
-        self.start_virtual_mic_with_origin(StartOrigin::Manual, duration, language).await
+        self.start_virtual_mic_with_sid(duration, language, None).await
+    }
+
+    /// Manual `0x17` virtual-mic start accepting an optional client-supplied `sid`.
+    pub async fn start_virtual_mic_with_sid(
+        self: &Arc<Self>, duration: Option<i64>, language: Option<&str>, requested_sid: Option<&str>,
+    ) -> Result<Value, BridgeError> {
+        self.start_virtual_mic_with_origin_and_sid(StartOrigin::Manual, duration, language, requested_sid).await
     }
 
     pub(super) async fn start_virtual_mic_with_origin(
+        self: &Arc<Self>, origin: StartOrigin, duration: Option<i64>, language: Option<&str>,
+    ) -> Result<Value, BridgeError> {
+        self.start_virtual_mic_with_origin_and_sid(origin, duration, language, None).await
+    }
+
+    async fn start_virtual_mic_with_origin_and_sid(
         self: &Arc<Self>, mut origin: StartOrigin, duration: Option<i64>, language: Option<&str>,
+        requested_sid: Option<&str>,
     ) -> Result<Value, BridgeError> {
         self.require_connected()?;
         let duration = duration.unwrap_or(3_600);
         if !(10..=21_600).contains(&duration) {
             return Err(BridgeError::bad_request("duration must be between 10 and 21600 seconds"));
         }
-        let sid = uuid::Uuid::new_v4().to_string();
+        let sid = match requested_sid {
+            Some(raw) => validate_sid(raw)?,
+            None => uuid::Uuid::new_v4().to_string(),
+        };
         let req_lang = language.unwrap_or("en-US");
         // Pre-destructive wire-frame validation BEFORE touching any session state!
         build_prompt_start_frame(0, &sid, req_lang)?;
@@ -252,6 +285,7 @@ impl SessionCoordinator {
         snap: &ConsumerSnapshot, pending_tx: &mut Option<oneshot::Sender<AcceptResult>>,
     ) -> Result<ClaimDecision, BridgeError> {
         if inner.shutting_down { return Err(BridgeError::service_unavailable("daemon is shutting down")); }
+        if inner.handoff_depth > 0 { return Err(BridgeError::service_unavailable("Disconnected for handoff")); }
         if !inner.coord_ready { return Err(BridgeError::service_unavailable("glasses data channel is not ready")); }
         match origin {
             StartOrigin::Manual | StartOrigin::ManualReplacement { .. } => {
@@ -381,7 +415,7 @@ impl SessionCoordinator {
             tokio::time::sleep(delay).await;
             if let Some(me) = Weak::upgrade(&weak) {
                 let filter = StopFilter {
-                    sid: Some(&expected), res_id: Some(res_id), owner: owner_id,
+                    sid: Some(&expected), strict_sid: false, res_id: Some(res_id), owner: owner_id,
                     own_rev: Some(ownership_rev), demand_only: false, from_timer: true,
                 };
                 let _ = me.stop_virtual_mic_inner(filter, StopReason::DurationExpiry).await;
@@ -472,19 +506,56 @@ impl SessionCoordinator {
     }
 
     /// Bounded explicit HTTP `0x17` stop (`POST /v1/virtual-mic/stop`).
-    pub async fn stop_virtual_mic_http(&self) -> Result<(u16, Value), BridgeError> {
+    ///
+    /// When `expected_sid` is `Some`, rejects stale or mismatched SIDs with `409` without
+    /// interrupting any active session or downgrading demand mode. When `None`, preserves
+    /// legacy idempotent stop semantics.
+    pub async fn stop_virtual_mic_http(&self, expected_sid: Option<&str>) -> Result<(u16, Value), BridgeError> {
+        let validated = match expected_sid {
+            Some(raw) => Some(validate_sid(raw)?),
+            None => None,
+        };
         let deadline = tokio::time::Instant::now() + self.stop_admission_timeout;
         let _wire_guard = self.lock_wire_for_http_stop(deadline).await?;
-        Ok(self.stop_virtual_mic_locked(StopFilter::default(), StopReason::ExplicitHttp, Some(deadline)).await)
+        let filter = StopFilter {
+            sid: validated.as_deref(),
+            strict_sid: validated.is_some(),
+            ..StopFilter::default()
+        };
+        self.stop_virtual_mic_locked(filter, StopReason::ExplicitHttp, Some(deadline)).await
     }
 
     /// Bounded explicit HTTP prompt/virtual-mic stop (`POST /v1/prompts/stop`).
-    pub async fn stop_prompts_http(&self) -> Result<(u16, Value), BridgeError> {
+    pub async fn stop_prompts_http(&self, expected_sid: Option<&str>) -> Result<(u16, Value), BridgeError> {
+        let validated = match expected_sid {
+            Some(raw) => Some(validate_sid(raw)?),
+            None => None,
+        };
         let deadline = tokio::time::Instant::now() + self.stop_admission_timeout;
         let _wire_guard = self.lock_wire_for_http_stop(deadline).await?;
+        if let Some(ref req_sid) = validated {
+            let (alert_closed, alert_err) =
+                self.close_prompt_alert_locked(Some(req_sid), None, false, Some(deadline)).await;
+            if alert_closed {
+                let mut body = self.lock().last_vm_terminal_json.clone()
+                    .unwrap_or_else(|| stopped_vm_json_from_devices(&self.audio.devices()));
+                let mut status = 200;
+                if let Some(err) = alert_err.filter(|e| e.status == 504) {
+                    status = 504;
+                    body["error"] = serde_json::json!(err.message);
+                }
+                return Ok((status, body));
+            }
+            let filter = StopFilter {
+                sid: Some(req_sid.as_str()),
+                strict_sid: true,
+                ..StopFilter::default()
+            };
+            return self.stop_virtual_mic_locked(filter, StopReason::ExplicitHttp, Some(deadline)).await;
+        }
         let (alert_closed, alert_err) = self.close_prompt_alert_locked(None, None, false, Some(deadline)).await;
         let (mut status, mut body) =
-            self.stop_virtual_mic_locked(StopFilter::default(), StopReason::ExplicitHttp, Some(deadline)).await;
+            self.stop_virtual_mic_locked(StopFilter::default(), StopReason::ExplicitHttp, Some(deadline)).await?;
         if alert_closed {
             if let Some(err) = alert_err.filter(|e| e.status == 504) {
                 status = 504;
@@ -496,7 +567,7 @@ impl SessionCoordinator {
 
     /// Idempotent explicit `0x17` stop helper returning the JSON body.
     pub async fn stop_virtual_mic(&self) -> Value {
-        self.stop_virtual_mic_http().await.map_or_else(|e| serde_json::json!({ "error": e.message }), |(_, b)| b)
+        self.stop_virtual_mic_http(None).await.map_or_else(|e| serde_json::json!({ "error": e.message }), |(_, b)| b)
     }
 
     pub(super) async fn stop_virtual_mic_with_reason(&self, reason: StopReason) -> Value {
@@ -507,7 +578,7 @@ impl SessionCoordinator {
         &self, sid: &str, res_id: u64, ownership_rev: u64, demand_only: bool, reason: StopReason,
     ) -> Value {
         let filter = StopFilter {
-            sid: Some(sid), res_id: Some(res_id), owner: None,
+            sid: Some(sid), strict_sid: false, res_id: Some(res_id), owner: None,
             own_rev: Some(ownership_rev), demand_only, from_timer: false,
         };
         self.stop_virtual_mic_inner(filter, reason).await.1
@@ -515,14 +586,24 @@ impl SessionCoordinator {
 
     async fn stop_virtual_mic_inner(&self, f: StopFilter<'_>, reason: StopReason) -> (u16, Value) {
         let _wire_guard = self.wire_op_lock.lock().await;
-        self.stop_virtual_mic_locked(f, reason, None).await
+        self.stop_virtual_mic_locked(f, reason, None)
+            .await
+            .unwrap_or_else(|e| (e.status, serde_json::json!({ "error": e.message })))
     }
 
     async fn stop_virtual_mic_locked(
         &self, f: StopFilter<'_>, reason: StopReason, deadline: Option<tokio::time::Instant>,
-    ) -> (u16, Value) {
+    ) -> Result<(u16, Value), BridgeError> {
         let (stop_target, result_slot, fallback_json) = {
             let mut inner = self.lock();
+            if f.strict_sid {
+                let matches_active = matches!(&inner.state, SessionState::VirtualMic(s) if f.sid == Some(s.as_str()));
+                if !matches_active {
+                    return Err(BridgeError::conflict(
+                        "virtual microphone session sid does not match active session",
+                    ));
+                }
+            }
             let snap = self.audio.consumer_snapshot();
             if reason == StopReason::ExplicitHttp {
                 inner.apply_user_dismissal_downgrade(snap);
@@ -578,10 +659,10 @@ impl SessionCoordinator {
         self.demand_notify.notify_one();
         if let Some(slot) = result_slot {
             if let StopResultSlot::Finalized(status, ref frozen) = *slot.lock().expect("vm stop slot lock") {
-                return (status, frozen.clone());
+                return Ok((status, frozen.clone()));
             }
         }
-        (200, fallback_json.unwrap_or_else(|| stopped_vm_json_from_devices(&self.audio.devices())))
+        Ok((200, fallback_json.unwrap_or_else(|| stopped_vm_json_from_devices(&self.audio.devices()))))
     }
 
     /// Exact 18-key `GET /v1/virtual-mic` snapshot.

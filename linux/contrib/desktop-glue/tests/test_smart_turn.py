@@ -371,11 +371,13 @@ class EndpointFlagTests(unittest.TestCase):
             def __init__(self, fail_stop=False):
                 self.fail_stop = fail_stop
 
-            def start_virtual_mic(self, duration=120):
-                calls.append(("start", duration))
+            def start_virtual_mic(self, duration=120, sid=None):
+                active_sid = sid or "sid-turn"
+                calls.append(("start", duration, active_sid))
+                return {"running": True, "sid": active_sid}
 
-            def stop_virtual_mic(self):
-                calls.append(("stop",))
+            def stop_virtual_mic(self, sid=None):
+                calls.append(("stop", sid))
                 if self.fail_stop:
                     raise OSError("bridge offline")
 
@@ -403,7 +405,10 @@ class EndpointFlagTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_buf):
             rc = turn_detector.main(["--live-test", "--endpoint-mode", "timer", "--open-glasses-mic", "--no-whisper", "--once"])
         self.assertEqual(rc, 1)
-        self.assertEqual(calls, [("start", 120), ("stop",)])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][:2], ("start", 120))
+        self.assertTrue(isinstance(calls[0][2], str) and calls[0][2])
+        self.assertEqual(calls[1], ("stop", calls[0][2]))
         self.assertIn("failed to stop glasses virtual mic", err_buf.getvalue())
 
     def test_voice_agent_smart_turn_defaults_env_override_and_preload_fallback(self):

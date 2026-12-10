@@ -430,6 +430,10 @@ pub trait GlassesTransport: Send + Sync {
     /// Poisons/detaches the live link and drains pending retirements within `deadline`.
     async fn finish_shutdown(&self, _deadline: tokio::time::Instant) {}
     async fn suspend_recovery(&self);
+    /// Suspends background recovery and releases any active BLE link for host handoff.
+    async fn handoff_disconnect(&self) {
+        self.suspend_recovery().await;
+    }
     fn diagnostics(&self) -> TransportDiagnostics;
 }
 

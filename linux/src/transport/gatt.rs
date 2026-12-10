@@ -133,33 +133,92 @@ async fn is_rayneo(device: &Device, mac_filter: Option<&str>) -> bool {
     name.to_ascii_lowercase().contains("rayneo io") || has_service || has_mfg
 }
 
-pub(crate) async fn locate_device(adapter: &bluer::Adapter, config: &BleTransportConfig) -> Result<Device, BridgeError> {
+async fn wait_discovery_stopped(adapter: &bluer::Adapter) {
+    // Allow bluer's SingleSessionToken drop task to complete StopDiscovery before LE connect;
+    // otherwise BlueZ can reject StopDiscovery with InProgress and leave active BLE scanning
+    // running permanently, periodically halving BLE audio throughput.
+    for _ in 0..20 {
+        if !adapter.is_discovering().await.unwrap_or(false) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tracing::warn!("BlueZ adapter still reporting Discovering=true after BLE scan stop");
+}
+
+pub(crate) async fn locate_device(
+    adapter: &bluer::Adapter,
+    config: &BleTransportConfig,
+    abort: Option<(&tokio::sync::Notify, &(dyn Fn() -> bool + Sync))>,
+) -> Result<Device, BridgeError> {
     let mac_filter = config.mac_filter.as_deref().map(str::trim);
+    let known_addrs = adapter
+        .device_addresses()
+        .await
+        .map_err(bt_err("BlueZ device list"))?;
     if let Some(mac) = mac_filter {
-        let addr: Address = mac.parse().map_err(|_| BridgeError::bad_request(format!("Invalid --mac {mac}")))?;
-        if adapter.device_addresses().await.map_err(bt_err("BlueZ device list"))?.contains(&addr) {
+        let addr: Address = mac
+            .parse()
+            .map_err(|_| BridgeError::bad_request(format!("Invalid --mac {mac}")))?;
+        if known_addrs.contains(&addr) {
             return adapter.device(addr).map_err(bt_err("BlueZ device"));
         }
-    }
-    let events = adapter.discover_devices_with_changes().await.map_err(bt_err("BLE scan failed"))?;
-    tokio::pin!(events);
-    let scan = async {
-        while let Some(event) = events.next().await {
-            if let AdapterEvent::DeviceAdded(addr) = event {
-                let device = adapter.device(addr).map_err(bt_err("BlueZ device"))?;
-                if is_rayneo(&device, mac_filter).await {
-                    tracing::info!(%addr, "found RayNeo iO BLE candidate");
-                    return Ok(device);
+    } else {
+        // Check already-known BlueZ devices first so starts/reconnects avoid StartDiscovery.
+        let mut fallback: Option<Device> = None;
+        for addr in known_addrs {
+            if let Ok(device) = adapter.device(addr) {
+                if is_rayneo(&device, None).await {
+                    if device.is_connected().await.unwrap_or(false) {
+                        tracing::info!(%addr, "reusing connected RayNeo iO BLE device");
+                        return Ok(device);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(device);
+                    }
                 }
             }
         }
-        Err(BridgeError::service_unavailable("BLE scan ended"))
+        if let Some(device) = fallback {
+            tracing::info!(addr = %device.address(), "reusing known RayNeo iO BLE device");
+            return Ok(device);
+        }
+    }
+
+    if abort.is_some_and(|(_, f)| f()) {
+        return Err(BridgeError::service_unavailable("Recovery suspended"));
+    }
+
+    let found = {
+        let events = adapter
+            .discover_devices_with_changes()
+            .await
+            .map_err(bt_err("BLE scan failed"))?;
+        tokio::pin!(events);
+        let scan = async {
+            while let Some(event) = events.next().await {
+                if let AdapterEvent::DeviceAdded(addr) = event {
+                    let device = adapter.device(addr).map_err(bt_err("BlueZ device"))?;
+                    if is_rayneo(&device, mac_filter).await {
+                        tracing::info!(%addr, "found RayNeo iO BLE candidate");
+                        return Ok(device);
+                    }
+                }
+            }
+            Err(BridgeError::service_unavailable("BLE scan ended"))
+        };
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(abort) => Err(BridgeError::service_unavailable("Recovery suspended")),
+            res = tokio::time::timeout(Duration::from_secs(8), scan) => res.unwrap_or_else(|_| {
+                Err(BridgeError::service_unavailable(
+                    "No RayNeo iO BLE peripheral found. Check glasses are unfolded and disconnected from phone.",
+                ))
+            }),
+        }
     };
-    tokio::time::timeout(Duration::from_secs(8), scan).await.map_err(|_| {
-        BridgeError::service_unavailable(
-            "No RayNeo iO BLE peripheral found. Check glasses are unfolded and disconnected from phone.",
-        )
-    })?
+    wait_discovery_stopped(adapter).await;
+    found
 }
 
 async fn find_chars(device: &Device) -> Result<Option<GattChars>, bluer::Error> {
@@ -463,13 +522,7 @@ pub(crate) async fn establish(
     };
     let local_addr = adapter.address().await.map_err(bt_err("Adapter address"))?;
     phase("discovering");
-    let device = tokio::select! {
-        biased;
-        _ = wait_cancelled(abort) => {
-            return Err(BridgeError::service_unavailable("Recovery suspended"));
-        }
-        res = locate_device(&adapter, config) => res?,
-    };
+    let device = locate_device(&adapter, config, abort).await?;
     if abort.is_some_and(|(_, f)| f()) {
         return Err(BridgeError::service_unavailable("Recovery suspended"));
     }

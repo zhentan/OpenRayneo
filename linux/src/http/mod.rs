@@ -34,6 +34,8 @@ pub(crate) mod test_support {
         pub connects: AtomicU64,
         pub interrupts: AtomicU64,
         pub suspends: AtomicU64,
+        pub handoffs: AtomicU64,
+        suspended: AtomicBool,
     }
 
     impl TestTransport {
@@ -49,6 +51,8 @@ pub(crate) mod test_support {
                 connects: AtomicU64::new(0),
                 interrupts: AtomicU64::new(0),
                 suspends: AtomicU64::new(0),
+                handoffs: AtomicU64::new(0),
+                suspended: AtomicBool::new(false),
             })
         }
         pub fn bump_generation(&self) -> u64 {
@@ -123,13 +127,22 @@ pub(crate) mod test_support {
         }
         fn subscribe_inbound(&self) -> broadcast::Receiver<InboundEvent> { self.tx.subscribe() }
         async fn interrupt_data_channel(&self) { self.interrupts.fetch_add(1, Ordering::SeqCst); }
-        async fn suspend_recovery(&self) { self.suspends.fetch_add(1, Ordering::SeqCst); }
+        async fn suspend_recovery(&self) {
+            self.suspends.fetch_add(1, Ordering::SeqCst);
+            self.suspended.store(true, Ordering::SeqCst);
+        }
+        async fn handoff_disconnect(&self) {
+            self.handoffs.fetch_add(1, Ordering::SeqCst);
+            self.suspended.store(true, Ordering::SeqCst);
+            self.ready.store(false, Ordering::SeqCst);
+        }
         fn diagnostics(&self) -> TransportDiagnostics {
             let ready = self.ready.load(Ordering::SeqCst);
             TransportDiagnostics {
                 ble_ready: ready,
                 data_channel_ready: ready,
                 connection_generation: self.generation.load(Ordering::SeqCst),
+                recovery_suspended: self.suspended.load(Ordering::SeqCst),
                 ..TransportDiagnostics::default()
             }
         }

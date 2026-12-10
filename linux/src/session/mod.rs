@@ -154,6 +154,7 @@ impl Default for CaptionData {
 pub(super) struct Inner {
     pub(super) state: SessionState,
     pub(super) shutting_down: bool,
+    pub(super) handoff_depth: usize,
     pub(super) coord_ready: bool,
     pub(super) coord_generation: u64,
     pub(super) peer_state: PeerState,

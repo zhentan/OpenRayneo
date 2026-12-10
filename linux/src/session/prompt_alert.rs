@@ -182,6 +182,9 @@ impl SessionCoordinator {
             if inner.shutting_down {
                 return Err(BridgeError::service_unavailable("daemon is shutting down"));
             }
+            if inner.handoff_depth > 0 {
+                return Err(BridgeError::service_unavailable("Disconnected for handoff"));
+            }
             if inner.state != SessionState::Idle {
                 None
             } else {
@@ -217,7 +220,9 @@ impl SessionCoordinator {
             let _wire_guard = self.wire_op_lock.lock().await;
             let still_ours = {
                 let mut inner = self.lock();
-                let ok = inner.state == SessionState::PromptAlert(sid.clone())
+                let ok = !inner.shutting_down
+                    && inner.handoff_depth == 0
+                    && inner.state == SessionState::PromptAlert(sid.clone())
                     && inner.alert.gen == my_gen;
                 if ok {
                     inner.alert.start_sent = true;

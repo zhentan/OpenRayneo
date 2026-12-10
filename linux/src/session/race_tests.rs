@@ -371,7 +371,7 @@ async fn timed_out_stop_with_concurrent_connection_loss_freezes_identical_body_f
     let gate = t.gate_protocol(PR);
     let stop_task = tokio::spawn({
         let c = c.clone();
-        async move { c.stop_virtual_mic_http().await }
+        async move { c.stop_virtual_mic_http(None).await }
     });
     t.wait_frame(PR, 3).await;
     assert_eq!(c.state(), SessionState::Stopping);
@@ -389,7 +389,7 @@ async fn timed_out_stop_with_concurrent_connection_loss_freezes_identical_body_f
     assert!(body1["error"].as_str().is_some_and(|e| e.contains("timed out")));
 
     // Idle retry MUST return the exact same frozen terminal JSON (including error & counters)!
-    let (status2, body2) = c.stop_virtual_mic_http().await.unwrap();
+    let (status2, body2) = c.stop_virtual_mic_http(None).await.unwrap();
     assert_eq!(status2, 200);
     assert_eq!(body2, body1, "idle retry after timed-out stop must return identical frozen terminal body");
 }
@@ -414,7 +414,7 @@ async fn http_stop_endpoints_share_single_deadline_across_admission_and_exit_wri
     let wire_guard = c.hold_wire_ops().await;
     let exit_gate = t.gate_protocol(PR);
     let started = std::time::Instant::now();
-    let stop_vm = tokio::spawn({ let c = c.clone(); async move { c.stop_virtual_mic_http().await } });
+    let stop_vm = tokio::spawn({ let c = c.clone(); async move { c.stop_virtual_mic_http(None).await } });
     tokio::time::sleep(Duration::from_millis(55)).await;
     drop(wire_guard);
     let (st, body) = stop_vm.await.unwrap().unwrap();
@@ -432,7 +432,7 @@ async fn http_stop_endpoints_share_single_deadline_across_admission_and_exit_wri
     let wire_guard = c.hold_wire_ops().await;
     let exit_gate = t.gate_protocol(PR);
     let started = std::time::Instant::now();
-    let stop_pr = tokio::spawn({ let c = c.clone(); async move { c.stop_prompts_http().await } });
+    let stop_pr = tokio::spawn({ let c = c.clone(); async move { c.stop_prompts_http(None).await } });
     tokio::time::sleep(Duration::from_millis(55)).await;
     drop(wire_guard);
     let (st, body) = stop_pr.await.unwrap().unwrap();
@@ -456,7 +456,7 @@ async fn http_stop_endpoints_share_single_deadline_across_admission_and_exit_wri
     let wire_guard = c.hold_wire_ops().await;
     let exit_gate = t.gate_protocol(PR);
     let started = std::time::Instant::now();
-    let stop_alert = tokio::spawn({ let c = c.clone(); async move { c.stop_prompts_http().await } });
+    let stop_alert = tokio::spawn({ let c = c.clone(); async move { c.stop_prompts_http(None).await } });
     tokio::time::sleep(Duration::from_millis(55)).await;
     drop(wire_guard);
     let (st, body) = stop_alert.await.unwrap().unwrap();
@@ -491,7 +491,7 @@ async fn link_loss_during_admitted_stop_then_abort_preserves_vm_terminal_body() 
     t.clear();
 
     let gate = t.gate_protocol(PR);
-    let stop_task = tokio::spawn({ let c = c.clone(); async move { c.stop_virtual_mic_http().await } });
+    let stop_task = tokio::spawn({ let c = c.clone(); async move { c.stop_virtual_mic_http(None).await } });
     t.wait_frame(PR, 3).await;
     assert_eq!(c.state(), SessionState::Stopping);
 
@@ -503,7 +503,7 @@ async fn link_loss_during_admitted_stop_then_abort_preserves_vm_terminal_body() 
     t.clear_gate();
     gate.add_permits(2);
 
-    let (status, body) = c.stop_virtual_mic_http().await.unwrap();
+    let (status, body) = c.stop_virtual_mic_http(None).await.unwrap();
     assert_eq!(status, 200);
     assert_eq!(body["audioPackets"], json!(1), "captured base body must survive cancelled stop: {body}");
     assert!(body["decodedSeconds"].as_f64().unwrap() > 0.0);

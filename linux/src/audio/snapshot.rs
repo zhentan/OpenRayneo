@@ -1,8 +1,8 @@
 // Copyright 2026 OpenRayneo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Wait-free triple buffer carrying the newest 250 ms window from a stalled ring producer to the
-//! PipeWire RT consumer.
+//! Wait-free triple buffer carrying the newest `RING_MAX_SAMPLES` window from a stalled ring
+//! producer to the PipeWire RT consumer.
 //!
 //! Three snapshot slots are allocated once. The writer owns `back`, the reader owns `front`, and
 //! `state` holds the `middle` index plus a FRESH bit. Publishing and taking are a single atomic

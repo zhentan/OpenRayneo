@@ -58,6 +58,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Callable
 
@@ -115,7 +116,10 @@ _OPENER = build_loopback_opener()
 
 
 def validate_loopback_url(url: str) -> str:
-    """Validate ``url`` is ``http://`` on loopback with no userinfo, query, fragment, or path."""
+    """Validate ``url`` is ``http://`` on loopback with explicit port and no userinfo, query, fragment, or path."""
+    if (not isinstance(url, str) or not url
+            or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url)):
+        raise ValueError(f"bridge URL must be a non-empty http loopback URL without whitespace, got {url!r}")
     parsed = urllib.parse.urlsplit(url)
     host = (parsed.hostname or "").lower()
     if parsed.scheme != "http" or host not in LOOPBACK_HOSTS:
@@ -126,7 +130,7 @@ def validate_loopback_url(url: str) -> str:
     if parsed.path not in ("", "/"):
         raise ValueError(f"bridge URL must not contain a base path: {url!r}")
     port = parsed.port  # raises ValueError on malformed or out-of-range port
-    if port == 0:
+    if port is None or not (1 <= port <= 65535):
         raise ValueError(f"bridge URL port must be in 1..65535: {url!r}")
     return url.rstrip("/")
 
@@ -157,6 +161,7 @@ class BridgeClient:
         self.timeout_s = timeout_s
 
     def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
+        base_url = validate_loopback_url(self.base_url)
         headers = {"Accept": "application/json"}
         data = None
         if payload is not None:
@@ -164,7 +169,7 @@ class BridgeClient:
             headers["Content-Type"] = "application/json"
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        request = urllib.request.Request(self.base_url + path, data=data, method=method,
+        request = urllib.request.Request(base_url + path, data=data, method=method,
                                          headers=headers)
         try:
             with _OPENER.open(request, timeout=self.timeout_s) as response:
@@ -196,13 +201,18 @@ class BridgeClient:
                     pass
             raise
 
-    def start_virtual_mic(self, duration: int = 3600, language: str = "en-US") -> dict:
-        return self._start_or_release("/v1/virtual-mic/start",
-                                      {"duration": int(duration), "language": language},
-                                      self.stop_virtual_mic)
+    def start_virtual_mic(self, duration: int = 3600, language: str = "en-US",
+                          sid: str | None = None) -> dict:
+        session_sid = sid or str(uuid.uuid4())
+        return self._start_or_release(
+            "/v1/virtual-mic/start",
+            {"duration": int(duration), "language": language, "sid": session_sid},
+            lambda: self.stop_virtual_mic(session_sid),
+        )
 
-    def stop_virtual_mic(self) -> dict:
-        return self._request("POST", "/v1/virtual-mic/stop", {})
+    def stop_virtual_mic(self, sid: str | None = None) -> dict:
+        return self._request("POST", "/v1/virtual-mic/stop",
+                             {} if sid is None else {"sid": sid})
 
     def get_native_assistant(self) -> dict:
         return self._request("GET", "/v1/assistant/native")
@@ -315,6 +325,7 @@ class Dictator:
         self._thread: threading.Thread | None = None
         self.mode: str | None = None  # "ptt" | "crown"
         self.wake_id: str | None = None
+        self.session_sid: str | None = None
         self.last_text = ""
 
     @property
@@ -331,13 +342,15 @@ class Dictator:
         with self._lock:
             if self.busy:
                 return False
+            sid = str(uuid.uuid4())
             try:
-                self.client.start_virtual_mic(language=self.language)
+                status = self.client.start_virtual_mic(language=self.language, sid=sid)
             except BRIDGE_ERRORS as error:
                 if is_timeout(error) and not isinstance(self.client, BridgeClient):
-                    self._end_session("ptt", None)
+                    self._end_session("ptt", sid)
                 raise
-            self._begin("ptt", None)
+            active_sid = status.get("sid") if isinstance(status, dict) else None
+            self._begin("ptt", active_sid if isinstance(active_sid, str) and active_sid else sid)
             return True
 
     def start_crown(self, event: dict) -> bool:
@@ -369,29 +382,33 @@ class Dictator:
         if self._thread is not None:
             self._thread.join(timeout)
 
-    def _begin(self, mode: str, wake_id: str | None):
-        self.mode, self.wake_id = mode, wake_id
+    def _begin(self, mode: str, session_id: str | None):
+        self.mode = mode
+        self.wake_id = session_id if mode == "crown" else None
+        self.session_sid = session_id if mode == "ptt" else None
         self._stop_event = threading.Event()
-        self._thread = threading.Thread(target=self._capture, args=(mode, wake_id, self._stop_event),
+        self._thread = threading.Thread(target=self._capture, args=(mode, session_id, self._stop_event),
                                         name=f"rayneo-{mode}", daemon=True)
         self._thread.start()
 
-    def _end_session(self, mode: str, wake_id: str | None):
+    def _end_session(self, mode: str, session_id: str | None):
+        if not session_id:
+            return
         try:
             if mode == "ptt":
-                self.client.stop_virtual_mic()
+                self.client.stop_virtual_mic(session_id)
             else:
-                self.client.stop_native_assistant(wake_id)
+                self.client.stop_native_assistant(session_id)
         except BRIDGE_ERRORS as error:
             _log(f"stop {mode} failed: {error}")
 
-    def _capture(self, mode: str, wake_id: str | None, stop_event: threading.Event):
+    def _capture(self, mode: str, session_id: str | None, stop_event: threading.Event):
         active_recorder = self.crown_recorder if mode == "crown" else self.recorder
         try:
             try:
                 pcm = active_recorder.record(stop_event)
             finally:
-                self._end_session(mode, wake_id)
+                self._end_session(mode, session_id)
             text = self.transcriber.transcribe(pcm)
             self.last_text = text
             if text:
@@ -399,7 +416,7 @@ class Dictator:
         except Exception as error:  # surface in the daemon log, keep the daemon alive
             _log(f"{mode} capture failed: {error!r}")
         finally:
-            self.mode, self.wake_id = None, None
+            self.mode, self.wake_id, self.session_sid = None, None, None
 
 
 # --- Daemon control socket + CLI ---
