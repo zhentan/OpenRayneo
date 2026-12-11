@@ -581,7 +581,7 @@ def run_voice_agent_cli(
         chat_hub, ui_server = activate_companion_ui(staged_ui, agent=agent, state_tracker=state_tracker, log_fn=_log)
         staged_ui = None
         _log(f"voice agent ready (bridge {args.base_url}, backend {backend}, stt {args.stt_backend}, cmd {cmd_label}, "
-             f"next-round {args.next_round_mode}, endpoint {ep_status['label']}, timeout {timeout_s:g}s)")
+             f"next-round {args.next_round_mode}, endpoint {ep_status['label']}, timeout {f'{timeout_s:g}s' if timeout_s > 0 else 'none'})")
         run_loop(agent, client, interval_s=args.poll_interval_s, stop_event=stop, on_ready=on_ready)
     except KeyboardInterrupt: stop.set()
     finally:

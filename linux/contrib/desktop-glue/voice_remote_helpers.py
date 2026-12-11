@@ -446,21 +446,22 @@ def validate_voice_args(
         parser.error("--resume must not be empty")
     if args.resume and args.continue_last:
         parser.error("--resume and --continue are mutually exclusive")
-    timeout_s = args.timeout_s if args.timeout_s is not None else (
-        DEFAULT_AGY_TIMEOUT_S if backend == "agy-stream" else DEFAULT_AGENT_TIMEOUT_S
-    )
-    for name, val in (("--timeout-s", timeout_s), ("--poll-interval-s", args.poll_interval_s), ("--silence-s", args.silence_s)):
-        if not math.isfinite(float(val)) or float(val) <= 0:
-            parser.error(f"{name} must be finite and positive")
-    if args.max_reply_chars <= 0:
-        parser.error("--max-reply-chars must be positive")
-    if args.max_history < 0:
-        parser.error("--max-history must be non-negative")
-    if not (10 <= args.native_duration <= 600):
-        parser.error("--native-duration must be between 10 and 600")
+    env_to = (active.get("OPENRAYNEO_AGY_TIMEOUT_S") or "").strip() if backend == "agy-stream" else ""
+    try:
+        timeout_s = args.timeout_s if args.timeout_s is not None else (
+            (float(env_to) if env_to else DEFAULT_AGY_TIMEOUT_S) if backend == "agy-stream" else DEFAULT_AGENT_TIMEOUT_S
+        )
+    except ValueError:
+        parser.error(f"invalid OPENRAYNEO_AGY_TIMEOUT_S {env_to!r}")
+    if not math.isfinite(float(timeout_s)) or (float(timeout_s) < 0 if backend == "agy-stream" else float(timeout_s) <= 0):
+        parser.error("--timeout-s must be finite and >= 0 (0=unlimited)" if backend == "agy-stream" else "--timeout-s must be finite and positive")
+    for name, val in (("--poll-interval-s", args.poll_interval_s), ("--silence-s", args.silence_s)):
+        if not math.isfinite(float(val)) or float(val) <= 0: parser.error(f"{name} must be finite and positive")
+    if args.max_reply_chars <= 0: parser.error("--max-reply-chars must be positive")
+    if args.max_history < 0: parser.error("--max-history must be non-negative")
+    if not (10 <= args.native_duration <= 600): parser.error("--native-duration must be between 10 and 600")
     for name, val in (("--history-ttl-s", args.history_ttl_s), ("--no-speech-s", args.no_speech_s)):
-        if not math.isfinite(val) or val < 0:
-            parser.error(f"{name} must be finite and non-negative")
+        if not math.isfinite(val) or val < 0: parser.error(f"{name} must be finite and non-negative")
     validate_stt_args(args, parser)
     build_turn_detector(args, parser)
 

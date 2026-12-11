@@ -138,7 +138,7 @@ class AgySessionUnitAndProtocolTests(unittest.TestCase):
     def test_parsers_formatters_and_constructor_validation(self):
         self.assertTrue(agy.AgySession.manages_history)
         self.assertEqual(agy.AGY_MODES, ("accept-edits", "plan", "auto"))
-        self.assertEqual((agy.DEFAULT_AGY_MODE, agy.DEFAULT_AGY_TIMEOUT_S), ("accept-edits", 180.0))
+        self.assertEqual((agy.DEFAULT_AGY_MODE, agy.DEFAULT_AGY_TIMEOUT_S), ("accept-edits", 0.0))
 
         for bad in ("", "not json", "[1, 2]", '{"no_event": 1}'):
             self.assertIsNone(agy.parse_stream_event(bad))
@@ -191,9 +191,10 @@ class AgySessionUnitAndProtocolTests(unittest.TestCase):
         self.assertTrue(s3.is_subagent and (not s3.is_active) and s3.state == "done")
 
         for bad_kw in ({"agy_cmd": "  "}, {"mode": "bogus"}, {"resume_id": "c1", "continue_last": True},
-                       {"timeout_s": 0}, {"timeout_s": float("nan")}):
+                       {"timeout_s": -1}, {"timeout_s": float("nan")}, {"timeout_s": float("inf")}):
             with self.assertRaises(ValueError, msg=str(bad_kw)):
                 agy.AgySession(**bad_kw)
+        self.assertEqual((agy.AgySession(timeout_s=0).timeout_s, agy.AgySession(timeout_s=None).timeout_s), (0.0, 0.0))
         self.assertTrue(agy.AgySession().needs_initial_system_prompt)
         self.assertFalse(agy.AgySession(resume_id="cid-r").needs_initial_system_prompt)
         self.assertFalse(agy.AgySession(continue_last=True).needs_initial_system_prompt)

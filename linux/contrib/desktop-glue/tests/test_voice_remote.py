@@ -256,11 +256,11 @@ class ProductionCliMatrixAndIsolationTests(unittest.TestCase):
             self.assertEqual(rs.read_remote_state(state2).cwd, str(env_ws))
             stop2.set(); t2.join(4.0); self.assertEqual(rc2, [0])
 
-            # 4. Verify constructed responder types, default timeouts (180s vs 45s), meta_commands, and state ownership.
+            # 4. Verify constructed responder types, default timeouts (0s unlimited vs 45s), meta_commands, and state ownership.
             captured, orig_va = [], va.VoiceAgent
             with mock.patch.object(va, "VoiceAgent", side_effect=lambda *a, **kw: (captured.append(orig_va(*a, **kw)) or captured[-1])):
                 for extra, exp_cls, exp_to, exp_meta, exp_st in (
-                    ([], agy.AgySession, 180.0, True, True),
+                    ([], agy.AgySession, 0.0, True, True),
                     (["--backend", "oneshot"], va.AgentResponder, 45.0, False, False),
                     (["--preset", "claude"], va.AgentResponder, 45.0, False, False),
                 ):

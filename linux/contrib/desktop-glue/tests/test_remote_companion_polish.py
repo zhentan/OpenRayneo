@@ -403,6 +403,56 @@ class CompanionPolishEndToEndTests(unittest.TestCase):
             ("smart", True, True, False, "Smart Turn v3 + Silero VAD"),
         )
 
+    def test_agy_stream_unlimited_timeout_default_env_override_and_cancel(self):
+        import contextlib, io
+        parser = va.build_parser(env={})
+        # Default agy-stream timeout is 0.0 (unlimited), env OPENRAYNEO_AGY_TIMEOUT_S overrides it, explicit --timeout-s wins.
+        self.assertEqual(vrh.validate_voice_args(parser, parser.parse_args([]), env={})[1], 0.0)
+        self.assertEqual(vrh.validate_voice_args(parser, parser.parse_args(["--timeout-s", "0"]), env={})[1], 0.0)
+        self.assertEqual(vrh.validate_voice_args(parser, parser.parse_args([]), env={"OPENRAYNEO_AGY_TIMEOUT_S": "600"})[1], 600.0)
+        self.assertEqual(vrh.validate_voice_args(parser, parser.parse_args(["--timeout-s", "120"]), env={"OPENRAYNEO_AGY_TIMEOUT_S": "600"})[1], 120.0)
+        self.assertEqual(vrh.validate_voice_args(parser, parser.parse_args(["--backend", "oneshot"]), env={"OPENRAYNEO_AGY_TIMEOUT_S": "600"})[1], 45.0)
+        for bad_argv, bad_env in (
+            (["--timeout-s", "-1"], {}),
+            (["--backend", "oneshot", "--timeout-s", "0"], {}),
+            ([], {"OPENRAYNEO_AGY_TIMEOUT_S": "bogus"}),
+            ([], {"OPENRAYNEO_AGY_TIMEOUT_S": "-5"}),
+        ):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                vrh.validate_voice_args(parser, parser.parse_args(bad_argv), env=bad_env)
+            self.assertEqual(ctx.exception.code, 2, (bad_argv, bad_env))
+
+        # Live AgySession(timeout_s=0) waits across multiple poll ticks without timing out, and still cancels cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sig, gate = root / "s0", root / "g0"
+            plan = {"turns": [
+                {"events": [_ev_init("cid-inf-1"), {"_delay_s": 0.15}, _ev_res("slow ok")]},
+                {"events": [{"_signal_file": str(sig), "_wait_file": str(gate), "_timeout_s": 10.0}, _ev_res("never")]},
+            ]}
+            sess, _ = _make_persist_session(root, plan, "inf_to", timeout_s=0.0)
+            try:
+                self.assertEqual(sess.timeout_s, 0.0)
+                self.assertEqual(sess.respond("turn 1"), "slow ok")
+                cancel_ev = threading.Event()
+                err_box: list[BaseException] = []
+                def _run():
+                    try:
+                        sess.respond("turn 2", cancel_event=cancel_ev)
+                    except BaseException as exc:
+                        err_box.append(exc)
+                t = threading.Thread(target=_run, daemon=True)
+                t.start()
+                self.assertTrue(_wait_for(sig.exists, 4.0))
+                cancel_ev.set()
+                sess.cancel(cancel_event=cancel_ev)
+                t.join(3.0)
+                self.assertFalse(t.is_alive())
+                self.assertEqual(len(err_box), 1)
+                self.assertIsInstance(err_box[0], agy.TurnCancelledError)
+            finally:
+                sess.close()
+
 
 if __name__ == "__main__":
     unittest.main()

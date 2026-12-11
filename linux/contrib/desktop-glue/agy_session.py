@@ -14,7 +14,7 @@ from voice_agent_responder import (AGENT_POLL_S, AgentCommandError, AgentTimeout
                                    _child_env, _close_pipes, _decode, _stop_process_group)
 
 AGY_MODES: tuple[str, ...] = ("accept-edits", "plan", "auto")
-DEFAULT_AGY_MODE, DEFAULT_AGY_TIMEOUT_S = "accept-edits", 180.0
+DEFAULT_AGY_MODE, DEFAULT_AGY_TIMEOUT_S = "accept-edits", 0.0
 _NON_TOOL = frozenset({"agent_response", "thinking", "thought", "reasoning", "user", "system", "plan", "user_input", "system_message", "checkpoint", "ephemeral_message", "conversation_history"})
 _TERMINAL = frozenset({"done", "completed", "complete", "finished", "succeeded", "success", "failed", "failure", "error", "cancelled", "canceled", "denied", "skipped", "aborted"})
 _STATE_ALIAS = {"completed": "done", "complete": "done", "finished": "done", "succeeded": "done", "success": "done", "failed": "error", "failure": "error", "cancelled": "canceled"}
@@ -180,17 +180,17 @@ class AgySession:
         self, *, agy_cmd: Sequence[str] | str = ("agy",), cwd: str | os.PathLike[str] | None = None,
         mode: str = DEFAULT_AGY_MODE, project: str | None = None, model: str | None = None,
         resume_id: str | None = None, continue_last: bool = False, skip_permissions: bool = False,
-        timeout_s: float = DEFAULT_AGY_TIMEOUT_S,
+        timeout_s: float | None = DEFAULT_AGY_TIMEOUT_S,
         on_state: Callable[[AgySessionInfo], None] | None = None, on_activity: Callable[[ToolActivity], None] | None = None,
         log_fn: Callable[[str], None] | None = None, popen=subprocess.Popen,
     ) -> None:
         cmd = shlex.split(agy_cmd) if isinstance(agy_cmd, str) else [str(p) for p in agy_cmd]
         clean_resume = resume_id.strip() if isinstance(resume_id, str) and resume_id.strip() else None
-        timeout = float(timeout_s)
+        timeout = 0.0 if timeout_s is None else float(timeout_s)
         if not cmd: raise ValueError("agy_cmd must not be empty")
         if mode not in AGY_MODES: raise ValueError(f"invalid agy mode {mode!r}; expected one of {', '.join(AGY_MODES)}")
         if clean_resume and continue_last: raise ValueError("resume_id and continue_last are mutually exclusive")
-        if not math.isfinite(timeout) or timeout <= 0: raise ValueError("timeout_s must be finite and positive")
+        if not math.isfinite(timeout) or timeout < 0: raise ValueError("timeout_s must be finite and >= 0")
         self._agy_cmd, self.cwd, self.mode, self.timeout_s = tuple(cmd), (os.fspath(cwd) if cwd is not None else os.getcwd()), mode, timeout
         self._project = project.strip() if isinstance(project, str) and project.strip() else None
         self._model = validate_model_id(model)
@@ -459,7 +459,8 @@ class AgySession:
         is_cancelled: Callable[[], bool], on_delta: Callable[[str], None] | None,
         on_activity: Callable[[ToolActivity], None] | None, on_state: Callable[[AgySessionInfo], None] | None,
     ) -> str:
-        deadline, stdout_fd = time.monotonic() + self.timeout_s, (proc.stdout.fileno() if proc.stdout is not None else -1)
+        deadline = (time.monotonic() + self.timeout_s) if self.timeout_s > 0 else None
+        stdout_fd = proc.stdout.fileno() if proc.stdout is not None else -1
         step_texts, step_pos, seen_act, anon_active = [], {}, set(), {}
         epoch, anon_seq, last_emitted, saw_delta, first_raw = 0, 0, "", False, ""
         def _abort(exc_cls, msg: str, *, reap: bool = True, err_text: str = "") -> None:
@@ -551,11 +552,12 @@ class AgySession:
                 if is_cancelled(): _abort(TurnCancelledError, "turn cancelled during agent inference")
                 if done: return answer
             if is_cancelled(): _abort(TurnCancelledError, "turn cancelled during agent inference")
-            if (rem := deadline - time.monotonic()) <= 0:
+            if deadline is not None and (rem := deadline - time.monotonic()) <= 0:
                 _abort(AgentTimeoutError, msg := f"agy timed out after {self.timeout_s:g}s", err_text=msg)
-            if stdout_fd < 0 or not select.select([stdout_fd], [], [], min(AGENT_POLL_S, rem))[0]:
+            poll_s = AGENT_POLL_S if deadline is None else min(AGENT_POLL_S, max(0.0, rem))
+            if stdout_fd < 0 or not select.select([stdout_fd], [], [], poll_s)[0]:
                 if proc.poll() is not None and (stdout_fd < 0 or not select.select([stdout_fd], [], [], 0)[0]): break
-                if stdout_fd < 0: time.sleep(min(AGENT_POLL_S, rem))
+                if stdout_fd < 0: time.sleep(poll_s)
                 continue
             if not (chunk := _read_chunk(stdout_fd)): break
             buf.extend(chunk)

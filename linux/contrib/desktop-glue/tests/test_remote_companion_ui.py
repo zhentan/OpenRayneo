@@ -121,7 +121,7 @@ def _make_persist_session(tmp: Path, plan: dict, name: str, **kw) -> tuple[agy.A
     def _popen(argv, **pkw):
         pkw["env"] = {**(pkw.get("env") or os.environ), "AGY_STUB_PLAN": str(pp), "AGY_STUB_LOG": str(lp), "AGY_STUB_IDX": str(ip)}
         return rp(argv, **pkw)
-    return agy.AgySession(agy_cmd=f"{sys.executable} {stub}", cwd=tmp, timeout_s=8.0, popen=_popen, **kw), lp
+    return agy.AgySession(agy_cmd=f"{sys.executable} {stub}", cwd=tmp, timeout_s=kw.pop("timeout_s", 8.0), popen=_popen, **kw), lp
 
 @contextlib.contextmanager
 def _wired_stack(tmp: Path, plan: dict, name: str, *, transcripts=(), recorder=None, client=None, system_prompt: str = "",
