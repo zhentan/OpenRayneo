@@ -248,7 +248,8 @@ class _CompanionUIHandler(BaseHTTPRequestHandler):
                 self._send_json(202, {"ok": True, "turn_id": td["id"], "turn": td})
             elif path == "/api/cancel":
                 if (tid := body.get("target_id")) is not None and not isinstance(tid, str): return self._send_err(400, "invalid_request", "target_id must be a string")
-                cancelled, res_tid = self.server.hub.cancel(target_id=tid); self._send_json(200, {"ok": True, "cancelled": bool(cancelled), "target_id": res_tid})
+                if not isinstance(only_listening := body.get("only_listening", False), bool): return self._send_err(400, "invalid_request", "only_listening must be a boolean")
+                cancelled, res_tid = self.server.hub.cancel(target_id=tid, only_listening=only_listening); self._send_json(200, {"ok": True, "cancelled": bool(cancelled), "target_id": res_tid})
             elif path == "/api/reset": self._send_json(200, self.server.hub.reset())
             elif path == "/api/mode":
                 if not isinstance(mode := body.get("mode"), str) or mode not in AGY_MODES: return self._send_err(400, "invalid_request", f"mode must be one of {', '.join(AGY_MODES)}")
@@ -344,13 +345,14 @@ class StagedUI:
     def __exit__(self, *_exc: object) -> None: self.close()
 
 def prepare_companion_ui(args: argparse.Namespace, *, backend: str, responder: object, cwd: str, mode: str,
-                         hydrate_mode: str = "none", log_fn: Callable[[str], None] = _default_log) -> tuple[StagedUI | None, bool]:
+                         hydrate_mode: str = "none", endpoint_status: dict[str, Any] | None = None,
+                         log_fn: Callable[[str], None] = _default_log) -> tuple[StagedUI | None, bool]:
     if backend != "agy-stream" or bool(getattr(args, "no_ui", False)): return None, False
     ui_host, ui_port = validate_loopback_host(getattr(args, "ui_host", DEFAULT_UI_HOST)), _validate_port(getattr(args, "ui_port", DEFAULT_UI_PORT))
     ef = getattr(args, "_explicit_ui_flags", None)
     explicit = bool({"--ui-host", "--ui-port"} & set(ef)) if ef is not None else (ui_host != DEFAULT_UI_HOST or ui_port != DEFAULT_UI_PORT)
     from remote_chat_hub import RemoteChatHub
-    hub = RemoteChatHub(responder, cwd=cwd, mode=mode, hydrate_mode=hydrate_mode, log_fn=log_fn)
+    hub = RemoteChatHub(responder, cwd=cwd, mode=mode, hydrate_mode=hydrate_mode, endpoint=endpoint_status, log_fn=log_fn)
     server = RemoteUIServer(hub, host=ui_host, port=ui_port, token=getattr(args, "ui_token", None), log_fn=log_fn)
     try: server.bind()
     except OSError as err:

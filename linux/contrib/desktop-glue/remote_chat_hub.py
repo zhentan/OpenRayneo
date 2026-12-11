@@ -163,11 +163,12 @@ class RemoteChatHub:
     """Thread-safe shared hub mediating persistent ``AgySession``, voice turns, and companion SSE."""
     def __init__(self, responder: Any, *, cwd: str = "", mode: str = DEFAULT_AGY_MODE, hydrate_mode: str = "none",
                  brain_root: Path | None = None, log_fn: Callable[[str], None] | None = None, now_fn: Callable[[], float] = time.time,
-                 meta_cache: AgyMetaCache | None = None, fetch_meta: bool | None = None) -> None:
+                 meta_cache: AgyMetaCache | None = None, fetch_meta: bool | None = None, endpoint: dict[str, Any] | None = None) -> None:
         self._responder, self._cwd = responder, (cwd or getattr(responder, "cwd", "") or os.getcwd())
         self._cwd_display = shorten_home_path(self._cwd)
         self._mode = mode if mode in AGY_MODES else (getattr(responder, "mode", DEFAULT_AGY_MODE) or DEFAULT_AGY_MODE)
         self._repo_branch, self._brain_root, self._now_fn = detect_git_repo_branch(self._cwd), brain_root, now_fn
+        self._endpoint: dict[str, Any] | None = dict(endpoint) if isinstance(endpoint, dict) else None
         self._log_fn = log_fn or (lambda m: print(f"[remote_chat_hub] {m}", file=sys.stderr, flush=True))
         self._server_id, self._lock = secrets.token_hex(6), threading.Lock()
         self._rev, self._turn_seq, self._res_gen, self._reset_epoch, self._closing = 1, 0, 0, 0, False
@@ -211,7 +212,7 @@ class RemoteChatHub:
             "cwd": self._cwd, "cwd_display": self._cwd_display, "repo_branch": self._repo_branch,
             "mode": self._mode, "modes": list(AGY_MODES), "model": self._model, "models": [dict(m) for m in self._models],
             "permission_mode": self._permission_mode, "skip_permissions": self._skip_permissions,
-            "usage": json.loads(json.dumps(self._usage)),
+            "usage": json.loads(json.dumps(self._usage)), "endpoint": dict(self._endpoint) if self._endpoint else None,
             "active_tool": self._active_tool, "subagents": list(self._subagents), "busy": res is not None, "active_source": source, "active_target_id": target_id,
         }
         if full: snap.update(active_turn=active.to_dict() if active is not None else None, turns=[t.to_dict() for t in self._turns])
@@ -425,14 +426,15 @@ class RemoteChatHub:
             t = threading.Thread(target=self._run_text_turn, args=(res.token, turn.id, content, cancel_ev), name=f"remote-chat-{turn.id}", daemon=True)
             res.thread = t; self._active_workers.add(t); t.start()
         return turn_dict
-    def _cancel_active_locked(self, target_id: str | None, *, allow_closing: bool):
+    def _cancel_active_locked(self, target_id: str | None, *, allow_closing: bool, only_listening: bool = False):
         if not allow_closing and self._closing: raise HubClosingError("hub is closing")
         if (res := self._reservation) is None or res.kind == "control" or (target_id and target_id not in (res.turn_id, res.token)): return None
+        if only_listening and not (res.kind == "voice" and self._active_turn is None and self._state == "listening"): return None
         res.pre_cancel = True
         if (allow_closing or res.kind == "text" or self._cancel_voice_fn is None) and res.cancel_ev is not None: res.cancel_ev.set()
         return res.kind, res.cancel_ev, res.token, (res.turn_id or res.token), self._cancel_voice_fn
-    def cancel(self, target_id: str | None = None) -> tuple[bool, str | None]:
-        with self._lock: info = self._cancel_active_locked(target_id, allow_closing=False)
+    def cancel(self, target_id: str | None = None, *, only_listening: bool = False) -> tuple[bool, str | None]:
+        with self._lock: info = self._cancel_active_locked(target_id, allow_closing=False, only_listening=bool(only_listening))
         if info is None: return False, None
         kind, cancel_ev, token, matched_id, cancel_voice_fn = info
         if kind != "text" and cancel_voice_fn is not None:

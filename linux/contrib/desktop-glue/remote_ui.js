@@ -19,12 +19,14 @@
   const app = {
     connected: false, serverId: "", lastRev: -1, state: "disconnected", conversationId: "", cwd: "", cwdDisplay: "",
     repoBranch: "", mode: "accept-edits", modes: ["accept-edits", "plan", "auto"], model: "", models: [],
-    permissionMode: "request-review", skipPermissions: false,
+    permissionMode: "request-review", skipPermissions: false, endpoint: null,
     usage: { available: false, groups: [], fetched_at: null, loading: false, error: "" },
     activeTool: "", subagents: [], busy: false, activeSource: null, activeTargetId: null, activeTurn: null, turns: [],
   };
   const turnEls = new Map();
-  let connGen = 0, activeAbort = null, reconnectTimer = null, backoffMs = 500, stickToBottom = true, sending = false, draftGen = 0, refreshingQuota = false;
+  let connGen = 0, activeAbort = null, reconnectTimer = null, backoffMs = 500, stickToBottom = true, sending = false, draftGen = 0, refreshingQuota = false, autoCancelId = null, idleWaiters = [];
+  const isListeningOnly = () => app.connected && app.busy && app.state === "listening" && !app.activeTurn;
+  const notifyIdleWaiters = () => { if (!idleWaiters.length) return; const ws = idleWaiters; idleWaiters = []; for (const fn of ws) fn(); };
 
   const mk = (tag, cls, text, attrs) => {
     const n = document.createElement(tag);
@@ -53,13 +55,9 @@
     const d = Math.round((ms - Date.now()) / 1000);
     if (d <= 60) return "Resets soon";
     const mins = Math.floor(d / 60), hrs = Math.floor(mins / 60), days = Math.floor(hrs / 24);
-    return days >= 1 ? "Resets in " + days + "d " + (hrs % 24) + "h" : (hrs >= 1 ? "Resets in " + hrs + "h " + (mins % 60) + "m" : "Resets in " + mins + "m");
+    return days >= 1 ? `Resets in ${days}d ${hrs % 24}h` : (hrs >= 1 ? `Resets in ${hrs}h ${mins % 60}m` : `Resets in ${mins}m`);
   }
-  function fmtAge(ts) {
-    if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return "never";
-    const s = Math.max(0, Math.round(Date.now() / 1000 - ts));
-    return s < 5 ? "just now" : (s < 60 ? s + "s ago" : Math.floor(s / 60) + "m ago");
-  }
+  const fmtAge = (ts) => (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0 ? "never" : ((s) => (s < 5 ? "just now" : (s < 60 ? s + "s ago" : Math.floor(s / 60) + "m ago")))(Math.max(0, Math.round(Date.now() / 1000 - ts))));
   function loadHashToken() {
     if (location.hash.length <= 1) return;
     const params = new URLSearchParams(location.hash.slice(1));
@@ -124,11 +122,12 @@
     } else bodyFrag.appendChild(mk("p", "quota-empty", u.error ? "Quota unavailable: " + u.error : (u.loading ? "Loading account quota…" : "Click Refresh to query agy usage.")));
     dom.quotaBody.replaceChildren(bodyFrag);
 
-    const metaFrag = document.createDocumentFragment();
+    const metaFrag = document.createDocumentFragment(), ep = app.endpoint, epLabel = ep && ep.label ? ep.label : "";
     for (const [k, v, title] of [
       ["Folder", app.cwdDisplay || app.cwd || "—", app.cwd || ""],
       ["Model", modelLabel(app.model), app.model || "default"],
       ["Permission", app.skipPermissions ? "always-proceed (skip-perms)" : (app.permissionMode || "request-review"), ""],
+      ...(epLabel ? [["Voice VAD", epLabel, (ep && ep.reason) || epLabel]] : []),
       ["Session", app.conversationId ? shortCid(app.conversationId) : "none", app.conversationId || ""],
       ["Updated", fmtAge(u.fetched_at), ""],
     ]) metaFrag.append(mk("dt", "", k), mk("dd", "", v, title ? { title } : null));
@@ -167,9 +166,10 @@
     dom.copyCidBtn.disabled = !app.conversationId;
     if (!dom.copyCidBtn._copyTimer) dom.copyCidBtn.textContent = cidLabel();
     dom.copyCidBtn.title = app.conversationId ? "Copy: agy -r " + app.conversationId : "No active conversation";
-    dom.sendBtn.type = app.busy ? "button" : "submit"; dom.sendBtn.dataset.kind = app.busy ? "stop" : "send";
-    dom.sendLabel.textContent = app.busy ? "Stop" : "Send"; dom.sendBtn.setAttribute("aria-label", app.busy ? "Stop current turn" : "Send message");
-    dom.sendBtn.disabled = !app.connected || (app.busy ? !app.activeTargetId : sending);
+    const stopMode = app.busy && !(isListeningOnly() && (dom.composer.value.trim() || sending));
+    dom.sendBtn.type = stopMode ? "button" : "submit"; dom.sendBtn.dataset.kind = stopMode ? "stop" : "send";
+    dom.sendLabel.textContent = stopMode ? "Stop" : "Send"; dom.sendBtn.setAttribute("aria-label", stopMode ? "Stop current turn" : "Send message");
+    dom.sendBtn.disabled = !app.connected || (stopMode ? !app.activeTargetId : sending);
     renderQuota();
   }
 
@@ -198,14 +198,11 @@
   const isTableSep = (l) => l.includes("|") && splitRow(l).every((c) => /^:?-{1,}:?$/.test(c));
 
   function buildCodeBlock(lang, codeText) {
-    const wrap = mk("div", "code-block"), head = mk("div", "code-head");
-    const pre = mk("pre", "scroller", null, { role: "region", tabindex: "0", "aria-label": (lang || "code") + " block" });
+    const wrap = mk("div", "code-block"), head = mk("div", "code-head"), pre = mk("pre", "scroller", null, { role: "region", tabindex: "0", "aria-label": (lang || "code") + " block" });
     const btn = mk("button", "mini-btn", "Copy", { type: "button" });
     btn.addEventListener("click", () => copyText(codeText, btn, () => { btn._copyTimer = null; btn.textContent = "Copy"; }));
-    head.append(mk("span", "", lang || "code"), btn); pre.appendChild(mk("code", "", codeText)); wrap.append(head, pre);
-    return wrap;
+    head.append(mk("span", "", lang || "code"), btn); pre.appendChild(mk("code", "", codeText)); wrap.append(head, pre); return wrap;
   }
-
   function buildTable(headers, rows) {
     const wrap = mk("div", "table-wrap scroller", null, { role: "region", tabindex: "0", "aria-label": "Table" });
     const table = mk("table"), thead = mk("thead"), htr = mk("tr"), tbody = mk("tbody");
@@ -267,9 +264,8 @@
   }
 
   function renderBanner(banner, turn) {
-    const isErr = turn.status === "error", isCancel = turn.status === "cancelled";
+    const isErr = turn.status === "error", isCancel = turn.status === "cancelled", frag = document.createDocumentFragment();
     banner.hidden = !isErr && !isCancel; banner.dataset.kind = isErr ? "error" : "cancelled";
-    const frag = document.createDocumentFragment();
     if (!isErr && !isCancel) { banner.replaceChildren(frag); return; }
     frag.appendChild(mk("div", "", isErr ? (turn.error ? "Error: " + turn.error : "Turn failed.") : (turn.error || "Turn cancelled.")));
     if (isErr && /denied action/i.test(turn.error || "")) {
@@ -278,21 +274,19 @@
       if (app.mode !== "auto") {
         const autoBtn = mk("button", "mini-btn", "Switch to auto", { type: "button" });
         autoBtn.addEventListener("click", async () => {
-          autoBtn.disabled = true;
-          const res = await apiPost("/api/mode", { mode: "auto" });
-          if (res.ok) { autoBtn.textContent = "Mode: auto"; showNotice(""); }
-          else { autoBtn.disabled = false; if (res.status !== 401) showNotice((res.data && res.data.message) || "Mode switch failed."); }
+          autoBtn.disabled = true; const res = await apiPost("/api/mode", { mode: "auto" });
+          if (res.ok) { autoBtn.textContent = "Mode: auto"; showNotice(""); } else { autoBtn.disabled = false; if (res.status !== 401) showNotice((res.data && res.data.message) || "Mode switch failed."); }
         });
         acts.appendChild(autoBtn);
       }
       if (app.conversationId) {
-        const handoff = mk("button", "mini-btn", "Copy agy -r", { type: "button" });
-        handoff.addEventListener("click", () => copyText("agy -r " + app.conversationId, handoff, () => { handoff._copyTimer = null; handoff.textContent = "Copy agy -r"; }));
-        acts.appendChild(handoff);
+        const b = mk("button", "mini-btn", "Copy agy -r", { type: "button" });
+        b.addEventListener("click", () => copyText("agy -r " + app.conversationId, b, () => { b._copyTimer = null; b.textContent = "Copy agy -r"; }));
+        acts.appendChild(b);
       }
-      const flagBtn = mk("button", "mini-btn", "Copy skip-perms flag", { type: "button" });
-      flagBtn.addEventListener("click", () => copyText("--dangerously-skip-permissions", flagBtn, () => { flagBtn._copyTimer = null; flagBtn.textContent = "Copy skip-perms flag"; }));
-      acts.appendChild(flagBtn); frag.appendChild(acts);
+      const fb = mk("button", "mini-btn", "Copy skip-perms flag", { type: "button" });
+      fb.addEventListener("click", () => copyText("--dangerously-skip-permissions", fb, () => { fb._copyTimer = null; fb.textContent = "Copy skip-perms flag"; }));
+      acts.appendChild(fb); frag.appendChild(acts);
     }
     banner.replaceChildren(frag);
   }
@@ -366,7 +360,7 @@
     const starters = mk("div", "starter-row");
     for (const prompt of STARTERS) {
       const b = mk("button", "starter-chip", prompt, { type: "button" });
-      b.addEventListener("click", () => { dom.composer.value = prompt; draftGen += 1; syncComposerSize(); dom.composer.focus(); });
+      b.addEventListener("click", () => { dom.composer.value = prompt; draftGen += 1; syncComposerSize(); stopListeningForTyping(); renderHeader(); dom.composer.focus(); });
       starters.appendChild(b);
     }
     box.append(emb, mk("h1", "", "Antigravity Companion"), mk("p", "empty-sub", "Speak to your RayNeo glasses or type below — both share one live session."), mk("div", "empty-ws", wsLine), starters);
@@ -406,11 +400,14 @@
     if (typeof d.model === "string") app.model = d.model;
     if (Array.isArray(d.models)) app.models = d.models.filter((m) => m && typeof m.id === "string").map((m) => ({ id: m.id, label: m.label || m.id }));
     if (typeof d.skip_permissions === "boolean") app.skipPermissions = d.skip_permissions;
+    if ("endpoint" in d) app.endpoint = d.endpoint && typeof d.endpoint === "object" ? { ...d.endpoint } : null;
     if (d.usage && typeof d.usage === "object") app.usage = { ...d.usage, groups: Array.isArray(d.usage.groups) ? d.usage.groups : [] };
     if (Array.isArray(d.subagents)) app.subagents = d.subagents.slice();
     if (typeof d.busy === "boolean") app.busy = d.busy;
     if ("active_source" in d) app.activeSource = d.active_source;
     if ("active_target_id" in d) app.activeTargetId = d.active_target_id;
+    if (!isListeningOnly()) autoCancelId = null;
+    if (!app.busy || !isListeningOnly()) notifyIdleWaiters();
   }
 
   function handleSseEvent(eventName, rawData, ctx) {
@@ -436,7 +433,7 @@
       app.activeTurn = cloneTurn(data.turn); app.turns = app.turns.filter((t) => t.id !== app.activeTurn.id);
       app.busy = true; app.activeSource = app.activeTurn.source || null; app.activeTargetId = app.activeTurn.id || null;
       if (app.state === "idle") app.state = "thinking";
-      renderHeader(); upsertTurnDom(app.activeTurn);
+      autoCancelId = null; notifyIdleWaiters(); renderHeader(); upsertTurnDom(app.activeTurn);
     } else if (eventName === "tool" && data.tool) {
       if (typeof data.active_tool === "string") app.activeTool = data.active_tool;
       if (Array.isArray(data.subagents)) app.subagents = data.subagents.slice();
@@ -471,7 +468,7 @@
   }
 
   const disconnectSSE = () => { connGen += 1; if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; } if (activeAbort) { activeAbort.abort(); activeAbort = null; } };
-  const setDisconnected = () => { app.connected = false; app.state = "disconnected"; renderHeader(); };
+  const setDisconnected = () => { app.connected = false; app.state = "disconnected"; notifyIdleWaiters(); renderHeader(); };
   const handleUnauthorized = () => { disconnectSSE(); setDisconnected(); openAuthDialog("Token rejected (401). Please paste a valid Bearer token."); };
 
   async function connectSSE(resetBackoff) {
@@ -522,53 +519,65 @@
     } catch (err) { return { ok: false, status: 0, data: { message: "Network error: " + err.message } }; }
   }
 
+  async function stopListeningForTyping() {
+    if (!isListeningOnly() || !app.activeTargetId || autoCancelId === app.activeTargetId) return;
+    const tid = app.activeTargetId; autoCancelId = tid;
+    const res = await apiPost("/api/cancel", { target_id: tid, only_listening: true });
+    if (!res.ok && autoCancelId === tid) autoCancelId = null;
+  }
+  function waitForListeningClear(timeoutMs) {
+    if (!app.busy) return Promise.resolve(true);
+    if (!isListeningOnly()) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const done = () => { clearTimeout(timer); resolve(!app.busy); };
+      const timer = setTimeout(() => { idleWaiters = idleWaiters.filter((fn) => fn !== check); resolve(!app.busy); }, timeoutMs);
+      const check = () => { if (!app.busy || !isListeningOnly()) done(); else idleWaiters.push(check); };
+      idleWaiters.push(check);
+    });
+  }
   async function sendMessage() {
-    if (sending || app.busy) return;
+    if (sending || (app.busy && !isListeningOnly())) return;
     const content = dom.composer.value, gen = draftGen;
     if (!content.trim()) return;
     sending = true; renderHeader();
-    const res = await apiPost("/api/message", { content });
-    sending = false;
+    if (isListeningOnly()) {
+      await stopListeningForTyping();
+      if (!(await waitForListeningClear(2500))) {
+        sending = false; showNotice(app.busy ? "Agent is busy (voice turn active). Draft kept." : "Still stopping voice listen; please retry.");
+        renderHeader(); return;
+      }
+    }
+    const res = await apiPost("/api/message", { content }); sending = false;
     if (res.ok) { if (draftGen === gen && dom.composer.value === content) { dom.composer.value = ""; syncComposerSize(); } showNotice(""); stickToBottom = true; }
     else if (res.status === 409) showNotice((res.data && res.data.message) || "Agent is busy (voice turn active). Draft kept.");
     else if (res.status !== 401) showNotice((res.data && res.data.message) || "Failed to send (" + res.status + ").");
     renderHeader();
   }
-
   async function postControl(path, payload, errMsg, onFail) {
     const res = await apiPost(path, payload);
-    if (!res.ok) { if (onFail) onFail(); if (res.status !== 401) showNotice((res.data && res.data.message) || errMsg); }
-    else showNotice("");
+    if (!res.ok) { if (onFail) onFail(); if (res.status !== 401) showNotice((res.data && res.data.message) || errMsg); } else showNotice("");
     return res;
   }
-
   dom.timeline.addEventListener("scroll", () => { stickToBottom = dom.timeline.scrollHeight - dom.timeline.scrollTop - dom.timeline.clientHeight < 48; });
-  dom.composer.addEventListener("input", () => { draftGen += 1; syncComposerSize(); });
-  dom.composer.addEventListener("keydown", (e) => { if (!e.isComposing && e.keyCode !== 229 && e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!app.busy) dom.form.requestSubmit(); } });
+  dom.composer.addEventListener("input", () => { draftGen += 1; syncComposerSize(); if (dom.composer.value.trim()) stopListeningForTyping(); renderHeader(); });
+  dom.composer.addEventListener("keydown", (e) => { if (!e.isComposing && e.keyCode !== 229 && e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!app.busy || isListeningOnly()) dom.form.requestSubmit(); } });
   dom.form.addEventListener("submit", (e) => { e.preventDefault(); sendMessage(); });
-  dom.sendBtn.addEventListener("click", () => { if (app.busy && app.activeTargetId) postControl("/api/cancel", { target_id: app.activeTargetId }, "Cancel failed."); });
+  dom.sendBtn.addEventListener("click", () => { if (dom.sendBtn.dataset.kind === "stop" && app.busy && app.activeTargetId) postControl("/api/cancel", { target_id: app.activeTargetId }, "Cancel failed."); });
   dom.modelSelect.addEventListener("change", () => postControl("/api/model", { model: dom.modelSelect.value }, "Model switch failed.", () => { dom.modelSelect.value = app.model || ""; }));
   dom.modeSelect.addEventListener("change", () => postControl("/api/mode", { mode: dom.modeSelect.value }, "Mode switch failed.", () => { dom.modeSelect.value = app.mode; }));
   dom.resetBtn.addEventListener("click", () => postControl("/api/reset", {}, "Reset failed."));
   dom.quotaRefresh.addEventListener("click", async () => {
     if (refreshingQuota) return;
-    refreshingQuota = true; renderQuota();
-    const res = await apiPost("/api/usage/refresh", {});
-    refreshingQuota = false;
-    if (res.ok && res.data) {
-      if (res.data.usage) app.usage = res.data.usage;
-      if (Array.isArray(res.data.models)) app.models = res.data.models;
-      renderHeader();
-    } else { renderQuota(); if (res.status !== 401) showNotice((res.data && res.data.message) || "Quota refresh failed."); }
+    refreshingQuota = true; renderQuota(); const res = await apiPost("/api/usage/refresh", {}); refreshingQuota = false;
+    if (res.ok && res.data) { if (res.data.usage) app.usage = res.data.usage; if (Array.isArray(res.data.models)) app.models = res.data.models; renderHeader(); }
+    else { renderQuota(); if (res.status !== 401) showNotice((res.data && res.data.message) || "Quota refresh failed."); }
   });
   dom.quotaPop.addEventListener("beforetoggle", (e) => {
     if (e.newState !== "open") return;
     renderQuota();
     if (!CSS.supports("position-area: block-end")) {
       const r = dom.quotaBtn.getBoundingClientRect();
-      dom.quotaPop.style.top = Math.round(r.bottom + 8) + "px";
-      dom.quotaPop.style.right = Math.max(12, Math.round(window.innerWidth - r.right)) + "px";
-      dom.quotaPop.style.left = "auto";
+      dom.quotaPop.style.top = Math.round(r.bottom + 8) + "px"; dom.quotaPop.style.right = Math.max(12, Math.round(window.innerWidth - r.right)) + "px"; dom.quotaPop.style.left = "auto";
     }
   });
   dom.cwdBtn.addEventListener("click", () => { if (app.cwd) copyText(app.cwd, dom.cwdBtn, () => { dom.cwdBtn._copyTimer = null; dom.cwdText.textContent = app.cwdDisplay || app.cwd || "—"; }); });
@@ -579,6 +588,5 @@
     const rv = dom.authDialog.returnValue; dom.authDialog.returnValue = "";
     if (rv === "connect") { const tok = dom.tokenInput.value.trim(); dom.tokenInput.value = ""; if (tok) { setToken(tok); showNotice(""); connectSSE(true); } }
   });
-
   loadHashToken(); syncComposerSize(); renderHeader(); renderAllTurns(); connectSSE(true);
 })();

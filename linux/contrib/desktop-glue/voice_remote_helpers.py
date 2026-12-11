@@ -11,7 +11,7 @@ from typing import Callable, Literal, Mapping
 from agy_session import AGY_MODES, DEFAULT_AGY_MODE, DEFAULT_AGY_TIMEOUT_S
 from rayneo_dictate import BRIDGE_ERRORS, BridgeClient, BridgeHTTPError, CrownPoller, POLL_INTERVAL_S
 from stt_backends import add_stt_flags, build_transcriber, validate_stt_args
-from turn_detector import add_endpoint_flags, build_recorder_endpoint_kwargs, build_turn_detector
+from turn_detector import add_endpoint_flags, build_recorder_endpoint_kwargs, build_turn_detector, effective_fallback_silence_s
 from voice_agent_responder import (
     AGENT_PRESETS, DEFAULT_AGENT_TIMEOUT_S, DEFAULT_HUD_SYSTEM_PROMPT,
     MAX_REPLY_CHARS, THINKING_TEXT, clip_reply, is_filler_phrase, normalize_voice_phrase, resolve_agent_argv,
@@ -172,9 +172,10 @@ def build_cli_io(
     if recorder_factory is None:
         turn_detector = build_turn_detector(args, parser)
         ep_kw = build_recorder_endpoint_kwargs(args, turn_detector, preload=not args.no_preload, log_fn=log_fn)
-        recorder = recorder_cls(silence_s=args.silence_s, no_speech_s=args.no_speech_s if args.no_speech_s > 0 else None,
+        eff_silence_s = effective_fallback_silence_s(args, ep_kw["turn_detector"])
+        recorder = recorder_cls(silence_s=eff_silence_s, no_speech_s=args.no_speech_s if args.no_speech_s > 0 else None,
                                 max_s=float(args.native_duration), internal_native=True, **ep_kw)
-        follow_up = recorder_cls(silence_s=args.silence_s, no_speech_s=None, max_s=float(args.native_duration),
+        follow_up = recorder_cls(silence_s=eff_silence_s, no_speech_s=None, max_s=float(args.native_duration),
                                  internal_native=True, **ep_kw)
     else:
         rec_val = call_factory(recorder_factory, args)

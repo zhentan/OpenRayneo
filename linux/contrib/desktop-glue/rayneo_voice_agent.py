@@ -38,6 +38,7 @@ from remote_ui_server import (  # noqa: E402
     RemoteUIServer, activate_companion_ui, add_ui_flags, prepare_companion_ui,
     shutdown_companion_ui, validate_ui_args,
 )
+from turn_detector import describe_endpoint_status  # noqa: E402
 from voice_agent_responder import (  # noqa: E402
     AGENT_POLL_S, AGENT_PRESETS, AgentCommandError, AgentResponder, AgentTimeoutError,
     DEFAULT_AGENT_TIMEOUT_S, DEFAULT_HUD_SYSTEM_PROMPT, DISMISS_PHRASES, MAX_REPLY_CHARS,
@@ -538,6 +539,7 @@ def run_voice_agent_cli(
         client_cls=VoiceBridgeClient, transcriber_cls=WhisperTranscriber, recorder_cls=PipeWireRecorder,
         client_factory=client_factory, transcriber_factory=transcriber_factory, recorder_factory=recorder_factory, log_fn=_log,
     )
+    ep_status = describe_endpoint_status(args, recorder)
     responder = state_tracker = agent = staged_ui = chat_hub = ui_server = None
     stop = stop_event if stop_event is not None else threading.Event()
     prev_sigterm = prev_sigint = None
@@ -556,7 +558,8 @@ def run_voice_agent_cli(
             hydrate_mode = "resume" if args.resume else ("continue" if args.continue_last else "none")
             try:
                 staged_ui, port_fallback = prepare_companion_ui(
-                    args, backend=backend, responder=responder, cwd=cwd, mode=args.mode, hydrate_mode=hydrate_mode, log_fn=_log,
+                    args, backend=backend, responder=responder, cwd=cwd, mode=args.mode,
+                    hydrate_mode=hydrate_mode, endpoint_status=ep_status, log_fn=_log,
                 )
             except OSError as error: parser.error(f"companion UI failed to bind {args.ui_host}:{args.ui_port}: {error}")
             state_tracker = RemoteStateTracker(
@@ -578,7 +581,7 @@ def run_voice_agent_cli(
         chat_hub, ui_server = activate_companion_ui(staged_ui, agent=agent, state_tracker=state_tracker, log_fn=_log)
         staged_ui = None
         _log(f"voice agent ready (bridge {args.base_url}, backend {backend}, stt {args.stt_backend}, cmd {cmd_label}, "
-             f"next-round {args.next_round_mode}, endpoint {args.endpoint_mode}, timeout {timeout_s:g}s)")
+             f"next-round {args.next_round_mode}, endpoint {ep_status['label']}, timeout {timeout_s:g}s)")
         run_loop(agent, client, interval_s=args.poll_interval_s, stop_event=stop, on_ready=on_ready)
     except KeyboardInterrupt: stop.set()
     finally:

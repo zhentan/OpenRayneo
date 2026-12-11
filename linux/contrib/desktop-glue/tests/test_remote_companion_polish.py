@@ -16,8 +16,11 @@ from test_remote_companion_ui import _SseStream, _make_persist_session, _raw_htt
 from test_voice_remote import _ev_delta, _ev_init, _ev_res, _ev_tool, _read_jsonl, _wait_dead, _wait_for  # noqa: E402
 import agy_meta as meta  # noqa: E402
 import agy_session as agy  # noqa: E402
+import rayneo_voice_agent as va  # noqa: E402
 import remote_chat_hub as hub_mod  # noqa: E402
 import remote_ui_server as ui  # noqa: E402
+import turn_detector as td  # noqa: E402
+import voice_remote_helpers as vrh  # noqa: E402
 
 _SAMPLE_MODELS = (
     "\r⠋ Fetching available models...\r\x1b[2K"
@@ -249,6 +252,156 @@ class CompanionPolishEndToEndTests(unittest.TestCase):
             hub.begin_close()
             sess.close()
             self.assertTrue(any("models" in c for c in calls) and any("usage" in c for c in calls))
+
+    def test_cancel_only_listening_guard_and_voice_agent_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t_sig, t_gate = root / "t_sig", root / "t_gate"
+            v_sig, v_gate = root / "v_sig", root / "v_gate"
+            plan = {"turns": [
+                {"events": [_ev_init("cid-ol-1"), {"_signal_file": str(t_sig), "_wait_file": str(t_gate), "_timeout_s": 8.0}, _ev_res("text done")]},
+                {"events": [_ev_res("handoff ok")]},
+                {"events": [{"_signal_file": str(v_sig), "_wait_file": str(v_gate), "_timeout_s": 8.0}, _ev_res("voice done")]},
+            ]}
+            sess, _ = _make_persist_session(root, plan, "only_listen")
+            ep_sample = {"requested": "smart", "active": "smart", "smart_turn": True, "silero_vad": True, "silence_s": 0.7, "degraded": False, "reason": "", "label": "Smart Turn v3 + Silero VAD"}
+            hub = hub_mod.RemoteChatHub(sess, cwd=str(root), mode="accept-edits", endpoint=ep_sample)
+
+            class _FakeBridge:
+                def __init__(self) -> None:
+                    self.exits: list[str] = []
+                def start_native_assistant(self, wake_id: str, duration: int = 120) -> dict: return {"ok": True}
+                def stop_native_assistant(self, wake_id: str) -> dict: return {"ok": True}
+                def exit_native(self, wake_id: str | None = None) -> dict: self.exits.append(str(wake_id)); return {"ok": True}
+                def post_native_asr(self, wake_id: str, text: str, final: bool = True) -> dict: return {"ok": True}
+                def post_native_reply(self, wake_id: str, text: str, query: str = "", final: bool = True) -> dict: return {"ok": True}
+
+            rec_started, rec_mode = threading.Event(), {"block": True}
+
+            class _ToggleRecorder:
+                def record(self, stop_ev: threading.Event) -> bytes:
+                    rec_started.set()
+                    if rec_mode["block"]:
+                        stop_ev.wait(5.0)
+                        return b""
+                    return b"\x01\x00" * 1600
+
+            bridge = _FakeBridge()
+            agent = va.VoiceAgent(
+                bridge, _ToggleRecorder(), (lambda _pcm: "hello from voice"), sess,
+                chat_hub=hub, show_thinking=False, stream_replies=False, enable_meta_commands=True, cwd=str(root),
+            )
+            hub.attach_voice_hooks(cancel_voice_fn=agent.cancel_voice_turn)
+            with ui.RemoteUIServer(hub, host="127.0.0.1", port=0, log_fn=lambda _m: None) as srv:
+                srv.start()
+                # Endpoint status exposed in /api/state.
+                self.assertEqual(_req(srv, "GET", "/api/state")[2]["endpoint"], ep_sample)
+                # Invalid non-boolean only_listening rejected with 400.
+                self.assertEqual(_req(srv, "POST", "/api/cancel", {"only_listening": "yes"})[0], 400)
+                self.assertEqual(_req(srv, "POST", "/api/cancel", {"only_listening": 1})[0], 400)
+
+                # 1. Active text turn: only_listening=True must NOT cancel it.
+                self.assertEqual(_req(srv, "POST", "/api/message", {"content": "keep running"})[0], 202)
+                self.assertTrue(_wait_for(t_sig.exists, 4.0))
+                st_c, _, res_c = _req(srv, "POST", "/api/cancel", {"only_listening": True})
+                self.assertEqual((st_c, res_c["ok"], res_c["cancelled"]), (200, True, False))
+                t_gate.write_text("go")
+                self.assertTrue(_wait_idle(hub, 1))
+                self.assertEqual(hub.snapshot()["turns"][-1]["status"], "done")
+
+                # 2. Voice listening (before transcript/LLM): only_listening=True cancels cleanly and hands off to text.
+                rec_started.clear()
+                rec_mode["block"] = True
+                self.assertTrue(agent.start_turn({"wakeID": "w-listen-1", "kind": "wake"}))
+                self.assertTrue(rec_started.wait(3.0))
+                self.assertTrue(_wait_for(lambda: hub.snapshot()["state"] == "listening", 3.0))
+                tid = hub.snapshot()["active_target_id"]
+                self.assertTrue(tid)
+                st_l, _, res_l = _req(srv, "POST", "/api/cancel", {"target_id": tid, "only_listening": True})
+                self.assertEqual((st_l, res_l["ok"], res_l["cancelled"], res_l["target_id"]), (200, True, True, tid))
+                self.assertTrue(_wait_for(lambda: not hub.snapshot()["busy"] and hub.snapshot()["state"] == "idle", 4.0))
+                self.assertIn("w-listen-1", bridge.exits)
+                # Immediate text message succeeds right after listening teardown.
+                self.assertEqual(_req(srv, "POST", "/api/message", {"content": "typed after listen"})[0], 202)
+                self.assertTrue(_wait_idle(hub, 2))
+                self.assertEqual(hub.snapshot()["turns"][-1]["reply"], "handoff ok")
+
+                # 3. Voice turn already in LLM inference (thinking): only_listening=True must NOT cancel it.
+                rec_started.clear()
+                rec_mode["block"] = False
+                self.assertTrue(agent.start_turn({"wakeID": "w-llm-2", "kind": "wake"}))
+                self.assertTrue(_wait_for(v_sig.exists, 4.0))
+                self.assertTrue(_wait_for(lambda: hub.snapshot()["active_turn"] is not None, 3.0))
+                v_tid = hub.snapshot()["active_target_id"]
+                st_v, _, res_v = _req(srv, "POST", "/api/cancel", {"target_id": v_tid, "only_listening": True})
+                self.assertEqual((st_v, res_v["ok"], res_v["cancelled"]), (200, True, False))
+                v_gate.write_text("go")
+                self.assertTrue(_wait_idle(hub, 3))
+                self.assertEqual(hub.snapshot()["turns"][-1]["status"], "done")
+                self.assertEqual(hub.snapshot()["turns"][-1]["reply"], "voice done")
+            agent.stop()
+            hub.begin_close()
+            sess.close()
+
+    def test_smart_turn_missing_deps_fallback_floor_and_endpoint_status(self):
+        class _Rec:
+            def __init__(self, **kw) -> None:
+                self.__dict__.update(kw)
+
+        parser = va.build_parser(env={})
+        logs: list[str] = []
+
+        # 1. Missing faster_whisper/onnxruntime under default --endpoint-mode smart logs actionable hint & raises silence_s floor to 1.8s.
+        def _fake_find_spec(name: str, *_a, **_k):
+            return None if name in ("faster_whisper", "onnxruntime", "huggingface_hub", "numpy") else object()
+
+        with mock.patch.object(td.importlib.util, "find_spec", side_effect=_fake_find_spec), \
+             mock.patch.object(td, "_default_model_resolver", side_effect=ModuleNotFoundError("No module named 'huggingface_hub'")):
+            args = parser.parse_args([])
+            _, _, rec, fu = vrh.build_cli_io(
+                parser, args, validate_url=lambda u: u, read_token=lambda: "tok",
+                client_cls=lambda u, t: (u, t), transcriber_cls=lambda *_a: object(),
+                recorder_cls=_Rec, transcriber_factory=lambda _a: object(), log_fn=logs.append,
+            )
+            self.assertIsNone(rec.turn_detector)
+            self.assertIsNone(rec.vad)
+            self.assertEqual(rec.silence_s, 1.8)
+            self.assertEqual(fu.silence_s, 1.8)
+            self.assertTrue(any("--with faster-whisper" in m and "Smart Turn v3 & Silero VAD" in m and "1.8s" in m for m in logs), logs)
+            st = td.describe_endpoint_status(args, rec)
+            self.assertEqual((st["requested"], st["active"], st["smart_turn"], st["silero_vad"], st["degraded"]), ("smart", "timer", False, False, True))
+            self.assertEqual(st["silence_s"], 1.8)
+            self.assertIn("timer fallback 1.8s", str(st["label"]))
+            self.assertIn("--with faster-whisper", str(st["reason"]))
+
+            # Higher explicit --silence-s is preserved even on fallback.
+            args_hi = parser.parse_args(["--silence-s", "2.4"])
+            _, _, rec_hi, fu_hi = vrh.build_cli_io(
+                parser, args_hi, validate_url=lambda u: u, read_token=lambda: "tok",
+                client_cls=lambda u, t: (u, t), transcriber_cls=lambda *_a: object(),
+                recorder_cls=_Rec, transcriber_factory=lambda _a: object(), log_fn=lambda _m: None,
+            )
+            self.assertEqual((rec_hi.silence_s, fu_hi.silence_s), (2.4, 2.4))
+
+            # Explicit --endpoint-mode timer keeps default 0.7s silence_s and is not marked degraded.
+            timer_logs: list[str] = []
+            args_tm = parser.parse_args(["--endpoint-mode", "timer"])
+            _, _, rec_tm, fu_tm = vrh.build_cli_io(
+                parser, args_tm, validate_url=lambda u: u, read_token=lambda: "tok",
+                client_cls=lambda u, t: (u, t), transcriber_cls=lambda *_a: object(),
+                recorder_cls=_Rec, transcriber_factory=lambda _a: object(), log_fn=timer_logs.append,
+            )
+            self.assertEqual((rec_tm.silence_s, fu_tm.silence_s, timer_logs), (0.7, 0.7, []))
+            st_tm = td.describe_endpoint_status(args_tm, rec_tm)
+            self.assertEqual((st_tm["active"], st_tm["degraded"]), ("timer", False))
+
+        # 2. Healthy Smart Turn + Silero VAD reports clean non-degraded status.
+        healthy_rec = _Rec(turn_detector=object(), vad=object(), silence_s=0.7)
+        st_ok = td.describe_endpoint_status(parser.parse_args([]), healthy_rec)
+        self.assertEqual(
+            (st_ok["active"], st_ok["smart_turn"], st_ok["silero_vad"], st_ok["degraded"], st_ok["label"]),
+            ("smart", True, True, False, "Smart Turn v3 + Silero VAD"),
+        )
 
 
 if __name__ == "__main__":
