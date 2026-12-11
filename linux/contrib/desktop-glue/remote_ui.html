@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Antigravity · OpenRayneo Companion</title>
+  <link rel="stylesheet" href="/remote_ui.css" nonce="__CSP_NONCE__">
+  <script src="/remote_ui.js" nonce="__CSP_NONCE__" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand-mark">
+        <svg class="icon brand-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3L4 19h4.2l1.6-3.4h4.4L15.8 19H20L12 3z"/>
+          <path d="M10.8 12.6L12 9.8l1.2 2.8"/>
+        </svg>
+        <span class="brand-name">Antigravity</span>
+        <span class="brand-sub">RayNeo</span>
+      </span>
+      <span id="status-pill" class="status-pill" data-state="disconnected" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="status-text">Disconnected</span>
+      </span>
+      <div class="workspace-crumb">
+        <button type="button" id="cwd-btn" class="crumb-btn" title="Copy workspace folder path">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>
+          </svg>
+          <span id="cwd-text">—</span>
+        </button>
+        <span id="branch-pill" class="branch-pill" hidden>
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/>
+            <path d="M6 8.5v7M18 8.5c0 4-3 5-12 5"/>
+          </svg>
+          <span id="branch-text"></span>
+        </span>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <button type="button" id="quota-btn" class="pill-btn quota-trigger" data-level="muted" popovertarget="quota-popover" aria-label="Account quota remaining">
+        <span class="quota-dot" aria-hidden="true"></span>
+        <span id="quota-summary">Quota</span>
+        <svg class="icon chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 9l6 6 6-6"/>
+        </svg>
+      </button>
+      <button type="button" id="copy-cid-btn" class="pill-btn mono-btn" disabled title="No active conversation">agy -r</button>
+      <button type="button" id="reset-btn" class="pill-btn" disabled title="Start a new conversation">+ New</button>
+      <button type="button" id="token-btn" class="icon-btn" aria-label="Configure Bearer token" title="Bearer token">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l2 2M14.5 8.5l2 2"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="quota-popover" popover="auto" class="popover-panel" aria-label="Quota and session details">
+    <div class="pop-head">
+      <span class="pop-title">Quota Remaining</span>
+      <button type="button" id="quota-refresh-btn" class="mini-btn">Refresh</button>
+    </div>
+    <div id="quota-body" class="quota-body"></div>
+    <dl id="quota-meta" class="pop-meta"></dl>
+  </div>
+
+  <main id="timeline" class="timeline scroller" aria-label="Conversation">
+    <div id="timeline-inner" class="timeline-inner"></div>
+  </main>
+
+  <footer class="composer-dock">
+    <div class="composer-shell">
+      <div id="notice" class="notice" role="alert" hidden></div>
+      <form id="composer-form" class="composer-card">
+        <label for="composer" class="visually-hidden">Message</label>
+        <div class="growable-textarea" id="composer-wrap" data-replicated-value="">
+          <textarea id="composer" class="scroller" rows="1" placeholder="Ask anything, or speak to your glasses… (Enter to send, Shift+Enter for newline)"></textarea>
+        </div>
+        <div class="composer-bar">
+          <div class="composer-controls">
+            <label class="select-pill" title="Active model">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z"/>
+              </svg>
+              <select id="model-select" aria-label="Active Model" disabled>
+                <option value="">Default (agy)</option>
+              </select>
+            </label>
+            <label class="select-pill" title="Execution mode">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3v18M4 8h16M4 16h16"/>
+              </svg>
+              <select id="mode-select" aria-label="Execution Mode" disabled>
+                <option value="accept-edits">accept-edits</option>
+                <option value="plan">plan</option>
+                <option value="auto">auto</option>
+              </select>
+            </label>
+            <span id="perm-badge" class="perm-badge" data-perm="review" title="Permission policy">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z"/>
+              </svg>
+              <span id="perm-text">Review</span>
+            </span>
+          </div>
+          <div class="composer-right">
+            <span id="activity-note" class="activity-note" hidden></span>
+            <button type="submit" id="send-btn" class="send-btn" aria-label="Send message">
+              <span id="send-label">Send</span>
+              <svg class="icon send-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 19V5M5 12l7-7 7 7"/>
+              </svg>
+              <svg class="icon stop-svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <rect x="6" y="6" width="12" height="12" rx="2"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </footer>
+
+  <dialog id="auth-dialog" aria-labelledby="auth-title">
+    <h1 id="auth-title">Connect to Antigravity Companion</h1>
+    <p>Paste the Bearer token printed by the local voice agent to authenticate this browser tab.</p>
+    <p id="auth-err" class="auth-err" hidden></p>
+    <form id="auth-form" method="dialog">
+      <label for="token-input" class="visually-hidden">Bearer token</label>
+      <input id="token-input" type="password" autocomplete="off" spellcheck="false" placeholder="Bearer token" required autofocus>
+      <div class="dialog-actions">
+        <button type="button" id="auth-cancel" class="pill-btn">Cancel</button>
+        <button type="submit" value="connect" class="pill-btn pill-primary">Connect</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

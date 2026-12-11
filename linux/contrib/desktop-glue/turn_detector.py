@@ -48,6 +48,10 @@ DEFAULT_SILENCE_RMS = 0.005
 DEFAULT_VAD_THRESHOLD = 0.35
 SILERO_FRAME_SAMPLES = 512
 SILERO_CONTEXT_SAMPLES = 64
+SMART_FALLBACK_SILENCE_S = 1.8
+SILERO_VAD_DEPS = ("numpy", "onnxruntime", "faster_whisper")
+SMART_TURN_DEPS = ("numpy", "onnxruntime", "huggingface_hub", "faster_whisper")
+ENDPOINT_INSTALL_HINT = "run via 'uv run --no-project --with faster-whisper' (CPU-only; works with --stt-backend http)"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -326,53 +330,29 @@ class SileroSpeechDetector:
 
 
 def add_endpoint_flags(
-    parser: argparse.ArgumentParser,
-    *,
-    env: dict | None = None,
-    default_mode: str | None = None,
-    default_min_silence_s: float = DEFAULT_MIN_SILENCE_S,
-    default_max_pause_s: float = DEFAULT_MAX_PAUSE_S,
+    parser: argparse.ArgumentParser, *, env: dict | None = None, default_mode: str | None = None,
+    default_min_silence_s: float = DEFAULT_MIN_SILENCE_S, default_max_pause_s: float = DEFAULT_MAX_PAUSE_S,
 ) -> None:
     """Attach shared adaptive-endpointing CLI flags to a voice/dictate parser."""
     env = os.environ if env is None else env
-    env_mode = (env.get("OPENRAYNEO_ENDPOINT_MODE") or "").strip().lower()
-    mode_default = env_mode or default_mode or "timer"
-    parser.add_argument(
-        "--endpoint-mode", choices=ENDPOINT_MODES, default=mode_default,
-        help="end-of-speech mode: timer (fixed --silence-s) or smart (Smart Turn v3 ONNX)",
-    )
-    parser.add_argument(
-        "--turn-threshold", type=float, default=DEFAULT_TURN_THRESHOLD,
-        help=f"Smart Turn completion probability threshold in (0, 1) (default {DEFAULT_TURN_THRESHOLD})",
-    )
-    parser.add_argument(
-        "--min-silence-s", type=float, default=default_min_silence_s,
-        help=f"pause duration before first Smart Turn check (default {default_min_silence_s}s)",
-    )
-    parser.add_argument(
-        "--max-pause-s", type=float, default=default_max_pause_s,
-        help=f"hard patience ceiling while Smart Turn predicts incomplete (default {default_max_pause_s}s)",
-    )
-    parser.add_argument(
-        "--turn-recheck-s", type=float, default=DEFAULT_RECHECK_S,
-        help=f"deprecated/compat pause re-check interval; Smart Turn evaluates once per pause (default {DEFAULT_RECHECK_S}s)",
-    )
-    parser.add_argument(
-        "--short-silence-s", type=float, default=DEFAULT_SHORT_SILENCE_S,
-        help=f"pause grace before stopping on brief <{DEFAULT_SHORT_SPEECH_S:g}s starter speech (default {DEFAULT_SHORT_SILENCE_S}s)",
-    )
-    parser.add_argument(
-        "--silence-rms", type=float, default=DEFAULT_SILENCE_RMS,
-        help=f"fallback RMS speech gate when Silero VAD is disabled/unavailable (default {DEFAULT_SILENCE_RMS})",
-    )
-    parser.add_argument(
-        "--no-silero-vad", action="store_true",
-        help="disable bundled Silero VAD and use --silence-rms threshold only",
-    )
-    parser.add_argument(
-        "--turn-model-path", default=env.get("OPENRAYNEO_SMART_TURN_MODEL"),
-        help="optional local path to smart-turn-v3*.onnx (auto-downloads from HF when omitted)",
-    )
+    mode_default = (env.get("OPENRAYNEO_ENDPOINT_MODE") or "").strip().lower() or default_mode or "timer"
+    parser.add_argument("--endpoint-mode", choices=ENDPOINT_MODES, default=mode_default,
+                        help="end-of-speech mode: timer (fixed --silence-s) or smart (Smart Turn v3 ONNX)")
+    parser.add_argument("--turn-threshold", type=float, default=DEFAULT_TURN_THRESHOLD,
+                        help=f"Smart Turn completion probability threshold in (0, 1) (default {DEFAULT_TURN_THRESHOLD})")
+    parser.add_argument("--min-silence-s", type=float, default=default_min_silence_s,
+                        help=f"pause duration before first Smart Turn check (default {default_min_silence_s}s)")
+    parser.add_argument("--max-pause-s", type=float, default=default_max_pause_s,
+                        help=f"hard patience ceiling while Smart Turn predicts incomplete (default {default_max_pause_s}s)")
+    parser.add_argument("--turn-recheck-s", type=float, default=DEFAULT_RECHECK_S,
+                        help=f"deprecated/compat pause re-check interval; Smart Turn evaluates once per pause (default {DEFAULT_RECHECK_S}s)")
+    parser.add_argument("--short-silence-s", type=float, default=DEFAULT_SHORT_SILENCE_S,
+                        help=f"pause grace before stopping on brief <{DEFAULT_SHORT_SPEECH_S:g}s starter speech (default {DEFAULT_SHORT_SILENCE_S}s)")
+    parser.add_argument("--silence-rms", type=float, default=DEFAULT_SILENCE_RMS,
+                        help=f"fallback RMS speech gate when Silero VAD is disabled/unavailable (default {DEFAULT_SILENCE_RMS})")
+    parser.add_argument("--no-silero-vad", action="store_true", help="disable bundled Silero VAD and use --silence-rms threshold only")
+    parser.add_argument("--turn-model-path", default=env.get("OPENRAYNEO_SMART_TURN_MODEL"),
+                        help="optional local path to smart-turn-v3*.onnx (auto-downloads from HF when omitted)")
 
 
 def build_turn_detector(
@@ -412,29 +392,50 @@ def build_turn_detector(
     )
 
 
+def missing_deps(pkgs: tuple[str, ...]) -> list[str]:
+    return [pkg for pkg in pkgs if importlib.util.find_spec(pkg) is None]
+
+
+def _smart_turn_deps(det: object | None) -> tuple[str, ...]:
+    return SILERO_VAD_DEPS if getattr(det, "model_path", None) else SMART_TURN_DEPS
+
+
+def effective_fallback_silence_s(args: argparse.Namespace, turn_detector: object | None) -> float:
+    """Raise timer fallback silence floor when ``--endpoint-mode smart`` degrades to timer."""
+    base = float(getattr(args, "silence_s", 0.7))
+    if getattr(args, "endpoint_mode", "timer") == "smart" and turn_detector is None:
+        return max(base, SMART_FALLBACK_SILENCE_S)
+    return base
+
+
 def build_speech_vad(args: argparse.Namespace) -> SileroSpeechDetector | None:
     """Return a bundled ``SileroSpeechDetector`` when enabled and optional deps are installed."""
-    if getattr(args, "no_silero_vad", False):
-        return None
-    if importlib.util.find_spec("faster_whisper") is None or importlib.util.find_spec("onnxruntime") is None:
+    if getattr(args, "no_silero_vad", False) or missing_deps(SILERO_VAD_DEPS):
         return None
     return SileroSpeechDetector()
 
 
 def build_recorder_endpoint_kwargs(
-    args: argparse.Namespace,
-    turn_detector: object | None,
-    *,
-    preload: bool = True,
-    log_fn: Callable[[str], None] = lambda _m: None,
+    args: argparse.Namespace, turn_detector: object | None, *,
+    preload: bool = True, log_fn: Callable[[str], None] = lambda _m: None,
 ) -> dict:
     """Preload Smart Turn & optional Silero VAD and return shared ``PipeWireRecorder`` kwargs."""
     det, vad = turn_detector, build_speech_vad(args)
+    no_vad = bool(getattr(args, "no_silero_vad", False))
     if preload and det is not None:
         try:
             det.preload()
         except TurnDetectorError as error:
-            log_fn(f"Smart Turn preload failed ({error}); falling back to timer endpointing")
+            fb_s = effective_fallback_silence_s(args, None)
+            is_dep_err = isinstance(error.__cause__, ModuleNotFoundError) or (
+                isinstance(det, SmartTurnDetector) and getattr(det, "_session_factory", None) is _default_session_factory
+            )
+            miss = missing_deps(_smart_turn_deps(det)) if is_dep_err else []
+            if miss:
+                both = " & Silero VAD" if vad is None and not no_vad else ""
+                log_fn(f"Smart Turn v3{both} unavailable (missing {', '.join(miss)}); falling back to timer endpointing ({fb_s:g}s) — {ENDPOINT_INSTALL_HINT}")
+            else:
+                log_fn(f"Smart Turn preload failed ({error}); falling back to timer endpointing ({fb_s:g}s)")
             det = None
     if preload and vad is not None:
         try:
@@ -442,16 +443,51 @@ def build_recorder_endpoint_kwargs(
         except TurnDetectorError as error:
             log_fn(f"Silero VAD preload failed ({error}); falling back to RMS gate")
             vad = None
+    elif preload and vad is None and det is not None and not no_vad and isinstance(det, SmartTurnDetector):
+        if miss := missing_deps(SILERO_VAD_DEPS):
+            log_fn(f"Silero VAD unavailable (missing {', '.join(miss)}); falling back to RMS gate — {ENDPOINT_INSTALL_HINT}")
     return dict(
-        silence_rms=getattr(args, "silence_rms", DEFAULT_SILENCE_RMS),
-        turn_detector=det,
+        silence_rms=getattr(args, "silence_rms", DEFAULT_SILENCE_RMS), turn_detector=det,
         min_silence_s=getattr(args, "min_silence_s", DEFAULT_MIN_SILENCE_S),
         max_pause_s=getattr(args, "max_pause_s", DEFAULT_MAX_PAUSE_S),
         recheck_s=getattr(args, "turn_recheck_s", DEFAULT_RECHECK_S),
-        short_silence_s=getattr(args, "short_silence_s", DEFAULT_SHORT_SILENCE_S),
-        vad=vad,
+        short_silence_s=getattr(args, "short_silence_s", DEFAULT_SHORT_SILENCE_S), vad=vad,
         on_turn_eval=make_turn_eval_logger(det, getattr(args, "max_pause_s", DEFAULT_MAX_PAUSE_S), log_fn),
     )
+
+
+def describe_endpoint_status(args: argparse.Namespace, recorder: object | None) -> dict[str, object]:
+    """Return effective endpoint/VAD runtime status for logs and Companion UI."""
+    requested = str(getattr(args, "endpoint_mode", "timer") or "timer")
+    no_vad = bool(getattr(args, "no_silero_vad", False))
+    det = getattr(recorder, "turn_detector", None) if recorder is not None else None
+    vad = getattr(recorder, "vad", None) if recorder is not None else None
+    sil_s = getattr(recorder, "silence_s", None)
+    eff_sil = float(sil_s) if isinstance(sil_s, (int, float)) else effective_fallback_silence_s(args, det)
+    has_st, has_vad = det is not None, vad is not None
+    st_degraded = requested == "smart" and not has_st
+    vad_degraded = requested == "smart" and not no_vad and not has_vad
+    degraded = st_degraded or vad_degraded
+    vad_txt = "Silero VAD" if has_vad else ("RMS gate (disabled)" if no_vad else "RMS gate")
+    if has_st:
+        label = f"Smart Turn v3 + {vad_txt}"
+    elif st_degraded:
+        label = f"timer fallback {eff_sil:g}s + {vad_txt}"
+    else:
+        label = f"timer {eff_sil:g}s + {vad_txt}"
+    reason = ""
+    if degraded:
+        miss = missing_deps(_smart_turn_deps(det) if st_degraded else SILERO_VAD_DEPS)
+        if miss:
+            reason = f"missing {', '.join(miss)}; {ENDPOINT_INSTALL_HINT}"
+        elif st_degraded:
+            reason = f"Smart Turn v3 preload failed; using {eff_sil:g}s timer fallback"
+        else:
+            reason = "Silero VAD unavailable; using RMS speech gate"
+    return {
+        "requested": requested, "active": "smart" if has_st else "timer", "smart_turn": has_st,
+        "silero_vad": has_vad, "silence_s": eff_sil, "degraded": degraded, "reason": reason, "label": label,
+    }
 
 
 def make_turn_eval_logger(
@@ -480,89 +516,59 @@ def _run_live_test(args: argparse.Namespace, detector: SmartTurnDetector | None)
     if glue_dir not in sys.path:
         sys.path.insert(0, glue_dir)
     from dictate_backends import CHANNEL1_NODE, PipeWireRecorder, WhisperTranscriber
-
     if detector is not None:
-        print("Loading Smart Turn v3 ONNX...", flush=True)
-        detector.preload()
+        print("Loading Smart Turn v3 ONNX...", flush=True); detector.preload()
         print(f"Smart Turn ready ({detector.resolved_path})", flush=True)
     else:
         print(f"Timer endpoint mode (silence_s={args.silence_s}s)", flush=True)
-
     transcriber = None
     if not args.no_whisper:
         transcriber = WhisperTranscriber(args.model, args.device, args.compute_type, args.whisper_language or None)
-        print(f"Loading faster-whisper {args.model} ({args.device})...", flush=True)
-        transcriber.preload()
-
+        print(f"Loading faster-whisper {args.model} ({args.device})...", flush=True); transcriber.preload()
     client = None
     if args.open_glasses_mic:
         from rayneo_dictate import BridgeClient, DEFAULT_BASE_URL, _read_token
-
         client = BridgeClient(args.base_url or DEFAULT_BASE_URL, _read_token())
-
     def _on_eval(pred: TurnPrediction, silent_for: float) -> None:
         tag = "COMPLETE -> stop" if pred.complete else "INCOMPLETE -> keep waiting"
         print(f"  [pause {silent_for:.1f}s] prob={pred.probability:.3f} ({pred.elapsed_ms:.1f}ms) {tag}", flush=True)
-
     vad = build_speech_vad(args)
     if vad is not None:
-        try:
-            vad.preload()
+        try: vad.preload()
         except TurnDetectorError as err:
-            print(f"Silero VAD unavailable ({err}); using RMS threshold {args.silence_rms:g}", flush=True)
-            vad = None
-
+            print(f"Silero VAD unavailable ({err}); using RMS threshold {args.silence_rms:g}", flush=True); vad = None
     target = CHANNEL1_NODE if args.open_glasses_mic else args.target
     recorder = PipeWireRecorder(
-        target=target,
-        silence_rms=args.silence_rms,
-        silence_s=args.silence_s,
-        max_s=115.0 if args.open_glasses_mic else 120.0,
-        turn_detector=detector,
-        min_silence_s=args.min_silence_s,
-        max_pause_s=args.max_pause_s,
-        recheck_s=args.turn_recheck_s,
-        short_silence_s=args.short_silence_s,
-        vad=vad,
-        on_turn_eval=_on_eval,
+        target=target, silence_rms=args.silence_rms, silence_s=args.silence_s,
+        max_s=115.0 if args.open_glasses_mic else 120.0, turn_detector=detector,
+        min_silence_s=args.min_silence_s, max_pause_s=args.max_pause_s, recheck_s=args.turn_recheck_s,
+        short_silence_s=args.short_silence_s, vad=vad, on_turn_eval=_on_eval,
     )
     print(f"Speak into {target} (try pausing/stuttering mid-sentence, then finish). Ctrl+C to quit.\n", flush=True)
     cleanup_failed = False
     try:
         while True:
-            print(">>> Listening...", flush=True)
-            active_sid = None
+            print(">>> Listening...", flush=True); active_sid = None
             if client is not None:
-                turn_sid = str(uuid.uuid4())
-                started = client.start_virtual_mic(duration=120, sid=turn_sid)
+                turn_sid = str(uuid.uuid4()); started = client.start_virtual_mic(duration=120, sid=turn_sid)
                 returned_sid = started.get("sid") if isinstance(started, dict) else None
                 active_sid = returned_sid if isinstance(returned_sid, str) and returned_sid else turn_sid
-            try:
-                pcm = recorder.record(threading.Event())
+            try: pcm = recorder.record(threading.Event())
             finally:
                 if client is not None and active_sid:
-                    try:
-                        client.stop_virtual_mic(active_sid)
+                    try: client.stop_virtual_mic(active_sid)
                     except Exception as err:
                         cleanup_failed = True
                         print(f"[turn_detector] failed to stop glasses virtual mic: {err}", file=sys.stderr, flush=True)
-            dur = len(pcm) / 2 / SMART_TURN_SAMPLE_RATE
-            print(f"<<< Captured {dur:.2f}s of audio", flush=True)
-            if transcriber is not None and pcm:
-                text = transcriber.transcribe(pcm)
-                print(f"    Whisper: {text!r}\n", flush=True)
-            if cleanup_failed or args.once:
-                break
-    except KeyboardInterrupt:
-        print("\nStopped.", flush=True)
+            print(f"<<< Captured {len(pcm) / 2 / SMART_TURN_SAMPLE_RATE:.2f}s of audio", flush=True)
+            if transcriber is not None and pcm: print(f"    Whisper: {transcriber.transcribe(pcm)!r}\n", flush=True)
+            if cleanup_failed or args.once: break
+    except KeyboardInterrupt: print("\nStopped.", flush=True)
     return 1 if cleanup_failed else 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="turn_detector.py",
-        description="Smart Turn v3 local semantic turn detector + live mic tuner.",
-    )
+    parser = argparse.ArgumentParser(prog="turn_detector.py", description="Smart Turn v3 local semantic turn detector + live mic tuner.")
     parser.add_argument("--live-test", action="store_true", help="interactive mic loop printing pause probabilities")
     parser.add_argument("--open-glasses-mic", action="store_true", help="open 0x17 virtual mic per turn on openrayneo-linux")
     parser.add_argument("--base-url", default=None, help="openrayneo-linux loopback URL")
@@ -570,19 +576,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--silence-s", type=float, default=1.2, help="silence timer for --endpoint-mode timer or fallback")
     parser.add_argument("--once", action="store_true", help="capture one turn and exit")
     parser.add_argument("--no-whisper", action="store_true", help="skip Whisper transcription in --live-test")
-    parser.add_argument("--model", default="large-v3-turbo")
-    parser.add_argument("--device", default="cuda")
-    parser.add_argument("--compute-type", default="float16")
-    parser.add_argument("--whisper-language", default="en")
+    parser.add_argument("--model", default="large-v3-turbo"); parser.add_argument("--device", default="cuda")
+    parser.add_argument("--compute-type", default="float16"); parser.add_argument("--whisper-language", default="en")
     add_endpoint_flags(parser, default_mode="smart")
     args = parser.parse_args(argv)
     if args.live_test:
-        if not math.isfinite(args.silence_s) or args.silence_s <= 0:
-            parser.error("--silence-s must be finite and positive")
-        detector = build_turn_detector(args, parser)
-        return _run_live_test(args, detector)
-    parser.print_help()
-    return 0
+        if not math.isfinite(args.silence_s) or args.silence_s <= 0: parser.error("--silence-s must be finite and positive")
+        return _run_live_test(args, build_turn_detector(args, parser))
+    parser.print_help(); return 0
 
 
 if __name__ == "__main__":

@@ -28,6 +28,12 @@ DEFAULT_HUD_SYSTEM_PROMPT = (
     "(no markdown tables, headings, or code fences)."
 )
 
+VOICE_TURN_HINT = (
+    "[Voice turn: reply concisely in 1-3 short plain-text sentences for smart glasses HUD "
+    "(no markdown tables, headings, or code fences) for this reply only; "
+    "full markdown is welcome on later typed turns.]"
+)
+
 THINKING_TEXT = "Thinking...\n"
 
 DISMISS_PHRASES: frozenset[str] = frozenset({
@@ -296,6 +302,7 @@ def _child_env() -> dict[str, str]:
     env = dict(os.environ)
     env.pop("OPENRAYNEO_STT_API_KEY", None)
     env.pop("VLLM_API_KEY", None)
+    env.pop("OPENRAYNEO_UI_TOKEN", None)
     env["OPENRAYNEO_VOICE_AGENT"] = "1"
     return env
 

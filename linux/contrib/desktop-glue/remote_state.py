@@ -206,12 +206,23 @@ def _ensure_parent_dir(target: Path) -> None:
             os.chmod(directory, 0o700)
 
 @contextmanager
-def _file_lock(target: Path) -> Iterator[None]:
+def _file_lock(target: Path, *, timeout_s: float | None = None) -> Iterator[None]:
     _ensure_parent_dir(target)
     fd = os.open(target.with_name(f"{target.name}.lock"), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if timeout_s is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            deadline = time.monotonic() + max(0.0, float(timeout_s))
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("state file lock timed out") from None
+                    time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
         try:
             yield
         finally:
@@ -241,10 +252,15 @@ def _atomic_write_json(target: Path, payload: object) -> None:
 
 
 def write_remote_state(state: RemoteState, path: PathArg = None, *, env: EnvMap = None,
-                       expected_owner: tuple[int, str] | None = None, force_claim: bool = False) -> bool:
-    """Atomically write ``state`` under flock, honoring optional ownership guard."""
+                       expected_owner: tuple[int, str] | None = None, force_claim: bool = False,
+                       skip_if_live: bool = False) -> bool:
+    """Atomically write ``state`` under flock, honoring optional ownership/liveness guards."""
     target = state_file_path(env=env, explicit=path)
     with _file_lock(target):
+        if skip_if_live:
+            existing = RemoteState.from_dict(_read_json_file(target))
+            if existing is not None and is_state_live(existing):
+                return False
         if expected_owner is not None and not force_claim:
             existing = RemoteState.from_dict(_read_json_file(target))
             if existing is None or (existing.pid, existing.owner_token) != expected_owner:
@@ -264,12 +280,13 @@ def read_remote_state(path: PathArg = None, *, env: EnvMap = None, require_live:
     return state
 
 def clear_remote_state(path: PathArg = None, *, env: EnvMap = None,
-                       pid: int | None = None, owner_token: str | None = None) -> bool:
+                       pid: int | None = None, owner_token: str | None = None,
+                       timeout_s: float | None = None) -> bool:
     """Unlink the remote state file under flock only when it exists and owner matches."""
     target = state_file_path(env=env, explicit=path)
     if not (target.exists() or target.is_symlink()):
         return False
-    with _file_lock(target):
+    with _file_lock(target, timeout_s=timeout_s):
         if not (target.exists() or target.is_symlink()):
             return False
         if pid is not None or owner_token is not None:
@@ -286,10 +303,11 @@ class RemoteStateTracker:
     def __init__(self, path: PathArg = None, *, env: EnvMap = None, cwd: str = "",
                  mode: str = "accept-edits", conversation_id: str = "", state: str = "idle",
                  pid: int | None = None, owner_token: str | None = None,
-                 identity_fn: IdentityFn = process_identity, now_fn: Callable[[], float] = time.time) -> None:
+                 identity_fn: IdentityFn = process_identity, now_fn: Callable[[], float] = time.time,
+                 claim_if_live: bool = True) -> None:
         self.path, self.pid = state_file_path(env=env, explicit=path), (os.getpid() if pid is None else int(pid))
         self.owner_token = owner_token or uuid.uuid4().hex
-        self._now_fn, self._displaced, self._closed = now_fn, False, False
+        self._now_fn, self._displaced, self._closed, self._cleaned = now_fn, False, False, False
         ident = identity_fn(self.pid)
         self.boot_id, self.start_ticks = (ident[0], ident[1]) if ident is not None else ("", None)
         self._current = RemoteState(
@@ -298,7 +316,8 @@ class RemoteStateTracker:
             owner_token=self.owner_token, boot_id=self.boot_id, start_ticks=self.start_ticks,
         )
         try:
-            write_remote_state(self._current, self.path, force_claim=True)
+            if not write_remote_state(self._current, self.path, force_claim=claim_if_live, skip_if_live=not claim_if_live):
+                self._displaced = True
         except OSError:
             pass
 
@@ -334,16 +353,17 @@ class RemoteStateTracker:
         self._current = candidate
         return True
 
-    def close(self) -> bool:
+    def close(self, *, timeout_s: float | None = None) -> bool:
         """Remove the state file only if this tracker still owns it."""
-        was_inactive = self._closed or self._displaced
         self._closed = True
-        if was_inactive:
+        if self._cleaned or self._displaced:
             return False
         try:
-            return clear_remote_state(self.path, pid=self.pid, owner_token=self.owner_token)
-        except OSError:
+            removed = clear_remote_state(self.path, pid=self.pid, owner_token=self.owner_token, timeout_s=timeout_s)
+        except (OSError, TimeoutError):
             return False
+        self._cleaned = True
+        return removed
 
     def __enter__(self) -> RemoteStateTracker: return self
     def __exit__(self, *_exc: object) -> None: self.close()

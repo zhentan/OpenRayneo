@@ -33,7 +33,7 @@ use std::{
 const STRIP_ENV: &[&str] = &[
     "OPENRAYNEO_REMOTE_STATE", "OPENRAYNEO_HOOKS_STATE", "OPENRAYNEO_FALLBACK_URL",
     "OPENRAYNEO_FALLBACK_TOKEN", "OPENRAYNEO_AGY_CWD", "OPENRAYNEO_AGY_MODE",
-    "OPENRAYNEO_AGY_MODEL", "OPENRAYNEO_AGY_CMD", "OPENRAYNEO_VOICE_AGENT",
+    "OPENRAYNEO_AGY_MODEL", "OPENRAYNEO_AGY_CMD", "OPENRAYNEO_VOICE_AGENT", "OPENRAYNEO_UI_TOKEN",
 ];
 
 const AGY_STUB_PY: &str = r#"import json, os, sys, time
@@ -78,7 +78,7 @@ class Spy(va.VoiceBridgeClient):
 sc = f"{shlex.quote(sys.executable)} {shlex.quote(cfg['stub'])}"
 sys.exit(va.run_voice_agent_cli(
     ["--backend", "agy-stream", "--cwd", cfg["ws"], "--agy-cmd", sc,
-     "--poll-interval-s", "0.05", "--no-preload"],
+     "--poll-interval-s", "0.05", "--no-preload", "--no-ui"],
     recorder_factory=lambda: (lambda _s: b"\x00\x00" * 320),
     transcriber_factory=lambda: (lambda _p: next(it, "")),
     client_factory=lambda u, t: Spy(u, t),
